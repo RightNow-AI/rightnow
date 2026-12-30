@@ -8,7 +8,7 @@
  * was charged and what came back, so no line here says either: that is for the order's own amounts.
  */
 import { readBetterSettings, type BetterSettings } from "./better-settings.ts";
-import { atLoad, requestLoad } from "./core/load.ts";
+import { measuredLoad, requestLoad } from "./core/load.ts";
 import { usd } from "./core/money.ts";
 import { gainSentence, HOLDS_ON, HOLDS_ON_SAYS, timesAt, timesFast, timesOnTop } from "./core/times.ts";
 import { kitInputsSaid, type KitInput } from "./kit-inputs.ts";
@@ -87,8 +87,17 @@ export interface AgentVersion { n: number; outcome: (typeof VERSION_OUTCOMES)[nu
  * How fast a kept version is beside the original, as the judge is sure of it: cut and never rounded up. The same figure
  * stands in percent and as so many times as fast, and people read the second (core/times.ts).
  */
-export interface AgentGain { gain_pct_at_least: number; times_at_least: number; gain_pct_middle: number | null; times_middle: number | null; /** Absent for a word of RightNow's that this version does not know: then its page says it, and no other thing is named in its place. */ beside?: (typeof BESIDE)[number];
-  /** How many requests at once it was judged with: it counts at that number. Absent where RightNow did not say it. */
+const MEASURED_CALL = {
+  recorded: "Measured on the recorded call.",
+  example: "Measured on an example call.",
+  standard: "Measured on RightNow's standard call.",
+} as const;
+export function measuredCall(v: unknown): keyof typeof MEASURED_CALL | undefined {
+  return typeof v === "string" && Object.hasOwn(MEASURED_CALL, v) ? v as keyof typeof MEASURED_CALL : undefined;
+}
+export const measuredCallSays = (g: Pick<AgentGain, "measured_call">) => g.measured_call ? MEASURED_CALL[g.measured_call] : null;
+export interface AgentGain { measured_call?: keyof typeof MEASURED_CALL; gain_pct_at_least: number; times_at_least: number; gain_pct_middle: number | null; times_middle: number | null; /** Absent for a word of RightNow's that this version does not know: then its page says it, and no other thing is named in its place. */ beside?: (typeof BESIDE)[number];
+  /** The measured load. Without a known comparison, keep the number and leave its unit unknown. */
   load?: number;
   /** Of a run on the person's own GPU, beside the model's own library: the computers that the figure holds on. */
   holds_on?: typeof HOLDS_ON;
@@ -151,8 +160,13 @@ export function withoutOriginal(work: AgentWork): void { delete work.set_aside; 
 export function withoutExam(work: AgentWork): void { delete work.settings_judged; delete work.settings_proof; delete work.settings_proof_says; }
 
 /** The states an order stands at with each kind of end. The order's state wins: a word it does not bear is no word. */
-const OURS: readonly AgentEnd[] = ["answers_too_alike", "brain_refused", "our_fault", "cannot_start"];
-const standsAt = (w: AgentEnd): readonly string[] => w === "kept" ? ["result_confirmed", "kit_paid", "kit_delivered", "verified"] : OURS.includes(w) ? ["run_failed"] : ["no_gain"];
+const END_KIND = {
+  kept: "gain", settings_only: "settings", no_gain: "compared", different_answers: "compared", cannot_ship: "compared",
+  out_of_money: "limit", out_of_time: "limit", stock_not_repeatable: "other", answers_too_alike: "failed",
+  brain_refused: "failed", machine_full: "full", our_fault: "failed", cannot_start: "failed", gain_no_kit: "gain_no_kit",
+  no_room: "other", access_narrowed: "other",
+} as const satisfies Record<AgentEnd, string>;
+const standsAt = (w: AgentEnd): readonly string[] => END_KIND[w] === "gain" ? ["result_confirmed", "kit_paid", "kit_delivered", "verified"] : END_KIND[w] === "failed" ? ["run_failed"] : ["no_gain"];
 /** The order's state where a list gives a run's state alone. */
 const READ_AS: Readonly<Record<string, string>> = { no_gain: "no_gain", failed: "run_failed", confirmed: "result_confirmed", verified: "verified" };
 export function readAgentEnd(b: Record<string, unknown>): AgentEnd | null {
@@ -170,7 +184,7 @@ export const readCannotStart = (v: unknown, end: AgentEnd | null): CannotStart |
 export const endOnPage = (run?: string): string => `This run ended. Its page says why${run ? `: ${runPage(run)}` : "."}`;
 
 /** Only of a version that passed, with a kit or without one, and only with what it was measured beside. */
-export function readAgentGain(v: unknown, end: AgentEnd | null): AgentGain | null {
+export function readAgentGain(v: unknown, end: AgentEnd | null, call?: unknown): AgentGain | null {
   const o = obj(v), share = (x: unknown): number | null => (typeof x === "number" && x >= 0.001 && x <= 1e4 ? x : null);
   const least = share(o?.at_least), middle = share(o?.middle), beside = oneOf(o?.beside, BESIDE), later = beside === null && typeof o?.beside === "string" && /^[a-z_]{1,40}$/.test(o.beside);
   if ((end !== "kept" && end !== "gain_no_kit") || least === null || (beside === null && !later)) return null;
@@ -178,7 +192,8 @@ export function readAgentGain(v: unknown, end: AgentEnd | null): AgentGain | nul
   const said = typeof o?.times === "number" && o.times > 1 && o.times <= 1e4 + 1 && Math.round(o.times * 100) / 100 === o.times ? o.times : timesOnTop(least);
   // Settings of which none was faster are a word of the model's own library alone: beside a serving engine it says nothing.
   const told = beside === "as_it_comes" ? null : readParts(o?.parts), parts = told?.settings === 1 && o?.beside !== "library" ? null : told, at = count(o?.load), load = at !== null && at >= 1 && at <= LOAD_MAX ? at : undefined, mid = middle !== null && middle >= least ? middle : null;
-  return { gain_pct_at_least: pctOf(least), times_at_least: said, gain_pct_middle: mid === null ? null : pctOf(mid), times_middle: mid === null ? null : timesOnTop(mid),
+  const measured = measuredCall(call ?? o?.measured_call);
+  return { ...(measured && { measured_call: measured }), gain_pct_at_least: pctOf(least), times_at_least: said, gain_pct_middle: mid === null ? null : pctOf(mid), times_middle: mid === null ? null : timesOnTop(mid),
     ...(beside !== null && { beside }), ...(load !== undefined && { load }), ...(parts && { parts }) };
 }
 
@@ -249,10 +264,11 @@ const besideSays = (beside: AgentGain["beside"]): string => (beside === undefine
 /** The same gain of a run on the person's own GPU: where it stands beside the library, it says which computers it holds on. */
 export const gainOnTheirs = (g: AgentGain): AgentGain => (g.beside === "library" || g.beside === "as_it_comes" ? { ...g, holds_on: HOLDS_ON } : g);
 /** The gain in words for an agent to say, with its load and what it was measured beside. */
-export const agentGainSays = (g: AgentGain): string => `${gainSentence(g.times_at_least, g.load)}. ${g.holds_on ? `${HOLDS_ON_SAYS} ` : ""}${besideSays(g.beside)}`;
+export const agentGainSays = (g: AgentGain): string => `${gainSentence(g.times_at_least, g.load, true, g.beside)}. ${g.holds_on ? `${HOLDS_ON_SAYS} ` : ""}${besideSays(g.beside)}${g.measured_call ? ` ${measuredCallSays(g)}` : ""}`;
 /** A gain never stands without what it was measured beside. A row without a name goes on with the one above it. `counted`: the check's own count of the answers stands beside it, and says it alone. */
 export const agentGainRows = (g: AgentGain, inputs?: readonly KitInput[], counted = false): [string, string | null][] => [
-  ["gain", `at least ${timesAt(g.times_at_least, g.load)}`],
+  ["gain", `at least ${timesAt(g.times_at_least, g.load, g.beside)}`],
+  ["", measuredCallSays(g)],
   ["", g.holds_on ? HOLDS_ON_SAYS : null],
   // Two rows for one sentence, so that it stays inside a narrow terminal.
   ...besideSays(g.beside).split(/(?<=library,) /).map((part): [string, string] => ["", part]),
@@ -262,7 +278,7 @@ export const agentGainRows = (g: AgentGain, inputs?: readonly KitInput[], counte
 ];
 
 /** How an end without a kept version reads: its short word, why, and what comes next, or null where the reason says that itself. `nextFirst`: next stands before why, as on the run page. */
-export interface EndWords { head: string; line: string; next: string | null; nextFirst?: true; face?: true; /** Every version was checked and simply not enough: a figure above 1 beside it takes the judge's own rule with it. */ counts?: true }
+export interface EndWords { head: string; line: string; next: string | null; nextFirst?: true; face?: true; unpacked?: true; untried?: true; /** Every version was checked and simply not enough: a figure above 1 beside it takes the judge's own rule with it. */ counts?: true }
 /** After a finished comparison that found nothing faster. The same run again would find the same, so it names what can change the answer. */
 export const TRY_ANOTHER = "To go further: another goal, more requests at once, or another GPU type.";
 /** On the person's own GPUs, where the answers were held to Identical: the other rule is what can change the result. */
@@ -280,14 +296,14 @@ export const NOTHING_PASSED = "No faster version passed the checks.";
 export const CHECK_NOT_PASSED: EndWords = { head: "No version passed", line: "The last version we checked did not pass our accuracy check.", next: TRY_ANOTHER, nextFirst: true };
 const NONE: EndWords = { head: "No faster version found", line: NOTHING_PASSED, next: TRY_ANOTHER, nextFirst: true };
 /** The same end where nothing was tried: it says nothing of the model, so no other model is offered. */
-export const UNTRIED: EndWords = { head: ENDED, line: "RightNow's engine ended before it tried a faster version. This says nothing about your model.", next: SAME };
+export const UNTRIED: EndWords = { untried: true, head: ENDED, line: "RightNow's engine ended before it tried a faster version. This says nothing about your model.", next: SAME };
 /** A version was faster in the checks, and only its kit could not be made: never read as "nothing was faster". */
 export const UNPACKED_LINE = "A version was faster in our checks, but no kit of it passed";
-export const UNPACKED: EndWords = { head: "No kit this time", line: `${UNPACKED_LINE} our last check.`, next: TRY_ANOTHER, nextFirst: true };
+export const UNPACKED: EndWords = { unpacked: true, head: "No kit this time", line: `${UNPACKED_LINE} our last check.`, next: TRY_ANOTHER, nextFirst: true };
 /** Only the run's own count of zero says it, with nothing beside it that names a version. A count that was not sent says nothing. */
-export const nothingTried = (live: { tries?: readonly unknown[]; tried?: unknown; agent_work?: AgentWork | null } | null | undefined): boolean => {
+export const nothingTried = (live: { tries?: readonly unknown[]; tried?: unknown; agent_work?: AgentWork | null } | null | undefined, tries?: number): boolean => {
   const w = live?.agent_work, why = w?.why;
-  return w?.tries === 0 && !w.submissions && !w.versions?.length && !why?.tried?.length && !why?.kinds?.length && !why?.best && !live?.tries?.length && !live?.tried;
+  return (w?.tries ?? tries) === 0 && (tries === undefined || tries === 0) && !w?.submissions && !w?.versions?.length && !why?.tried?.length && !why?.kinds?.length && !why?.best && !live?.tries?.length && !live?.tried;
 };
 const END_WORDS: Readonly<Record<Exclude<AgentEnd, "kept">, EndWords>> = {
   settings_only: { head: "Gain from settings", line: "The gain comes from settings alone, so there is no kit. New versions added nothing to it.", next: OTHER, counts: true },
@@ -343,8 +359,8 @@ const SAME_CHECK: Readonly<Record<KnownStart, boolean>> = {
 export const needsAnother = (d: { agent_end?: AgentEnd; agent_end_why?: CannotStart }): boolean =>
   d.agent_end === "cannot_start" && !(d.agent_end_why && d.agent_end_why !== "unknown" && SAME_CHECK[d.agent_end_why]);
 type Cost = { charged_cents?: number | null } | null;
-interface Ended { id?: string; agent_end?: AgentEnd; /** Beside `our_fault` alone: our test files did not reach the person's own computer in time, so nobody is at fault. */ slow_line?: true; agent_gain?: AgentGain | null; agent_end_why?: CannotStart; end_name?: string; one_job?: { cost?: Cost } | null; tries?: number;
-  live?: { tries?: readonly unknown[]; agent_work?: AgentWork | null; money?: Cost; target?: { at_load: number } | null } | null }
+interface Ended { id?: string; state?: string; end_reason?: string; own_end_why?: string; own_run?: { end_why?: string }; answers_held?: { asked: number }; agent_end?: AgentEnd; /** Beside `our_fault` alone: our test files did not reach the person's own computer in time, so nobody is at fault. */ slow_line?: true; agent_gain?: AgentGain | null; agent_end_why?: CannotStart; end_name?: string; one_job?: { cost?: Cost } | null; tries?: number;
+  live?: { no_gain_why?: string | null; no_faster_version?: true; tries?: readonly unknown[]; agent_work?: AgentWork | null; money?: Cost; target?: { at_load: number } | null } | null }
 /** RightNow names it, or its own list of the versions does: one that was kept, or one that a check asked requests and no kit could be made of. The name stands before the agent's own end, whatever that was: a proven version whose finished kit fell can have any. A gain without a kit has words of its own. */
 export const fasterUnpacked = (d: Ended): boolean => (d.end_name === "no_kit" && d.agent_end !== undefined && d.agent_end !== "gain_no_kit" && d.agent_end !== "kept") || (d.agent_end === "cannot_ship" || d.agent_end === "out_of_time") &&
   (d.end_name === "no_kit" || d.live?.agent_work?.versions?.some(v => v.outcome === "kept" || (v.outcome === "cannot_ship" && v.asked !== null)) === true);
@@ -358,17 +374,36 @@ const SLOW_LINE: EndWords = { head: "Stopped before the end", line: "Your connec
 /** That word is read only beside the end that it explains. */
 export const readSlowLine = (b: Record<string, unknown>, end: AgentEnd | null | undefined): true | undefined => (end === "our_fault" && b.slow_line === true ? true : undefined);
 /** The first sentence under the head of a gain that has no kit. Without a figure it names none. */
-const gainMeasured = (g: AgentGain | null | undefined): string => (g ? `We measured your model at least ${timesFast(g.times_at_least)}${g.load === undefined ? "" : `, ${atLoad(g.load)}`}.${g.holds_on ? ` ${HOLDS_ON_SAYS}` : ""}` : "This run confirmed a gain.");
+const gainMeasured = (g: AgentGain | null | undefined): string => (g ? `We measured your model at least ${timesFast(g.times_at_least)}${g.load === undefined ? "" : `, ${measuredLoad(g.load, g.beside)}`}.${g.holds_on ? ` ${HOLDS_ON_SAYS}` : ""}` : "This run confirmed a gain.");
 const needsCents = (d: Pick<Ended, "agent_end_why" | "live">): number | undefined => d.agent_end_why === "no_money" ? d.live?.agent_work?.needs_cents : undefined;
 /** The least that such a run needs, where a shared sentence says only that the limit was too low. */
 export const leastSays = (d: Pick<Ended, "agent_end_why" | "live">): string | null => { const needs = needsCents(d); return needs === undefined ? null : `For this model on this GPU, At most has to be at least ${usd(needs)}.`; };
+/** The order decides the outcome. A buyer's limit is a completed search up to that limit.
+ * Neither wording nor the presence of a shared sentence changes a result. */
+export function assessment(d: Ended) {
+  const kind = d.agent_end && END_KIND[d.agent_end], why = d.end_reason ?? d.live?.no_gain_why;
+  const zero = nothingTried(d.live, d.tries);
+  const own = d.own_run?.end_why;
+  // Older orders can name the interruption on the machine alone.
+  const interrupted = own && own !== "unknown" && !["finished", "answers_alike", "nothing_measured", "inputs_not_offered", "gain_too_large", "call_not_shown"].includes(own);
+  const cut = d.state === "no_gain" && (kind === "gain_no_kit" || (kind !== "limit" &&
+    (["stopped", "cancelled", "ours", "before_end", "could_not_run"].includes(d.end_name ?? "") || !!interrupted)));
+  const untested = !!d.own_end_why || (!!own && ["answers_alike", "nothing_measured", "inputs_not_offered"].includes(own)) ||
+    d.end_reason === "nothing_judged" || d.live?.no_gain_why === "nothing_judged" || d.end_name === "nothing_tested" || zero;
+  const unpacked = fasterUnpacked(d);
+  const compared = !untested && !cut && !unpacked && d.end_name !== "no_kit" && (!own || own === "finished") && (kind === "compared" || (!kind && d.state === "no_gain" &&
+    (why === "answers_changed" || (!why && (d.live?.no_faster_version || d.answers_held || d.end_name === "no_gain")))));
+  return { cut, zero, untested, compared: !!compared, unpacked, kind };
+}
 export const endWords = (d: Ended): EndWords | null => {
-  if (d.agent_end === undefined || d.agent_end === "kept") return null;
+  if (d.agent_end === undefined) return d.state === "no_gain" && d.end_name === "settings" && !assessment(d).untested ? END_WORDS.settings_only : null;
+  if (d.agent_end === "kept") return null;
   if (d.slow_line) return SLOW_LINE;
   // Fewer requests at once are advice only where RightNow says that there was more than one.
   const shared = d.agent_end === "out_of_time" && (d.live?.agent_work?.original_load ?? d.live?.target?.at_load ?? 1) > 1;
   // Whose side it was on stands only where nobody paid for it, and never where the run's own time was over.
-  if (fasterUnpacked(d)) {
+  const result = assessment(d);
+  if (result.unpacked) {
     const work = d.live?.agent_work;
     const failed = work?.versions?.some(v => v.outcome === "stopped");
     const line = failed ? `${UNPACKED_LINE} its last start.` : UNPACKED.line;
@@ -376,7 +411,12 @@ export const endWords = (d: Ended): EndWords | null => {
       : { ...UNPACKED, line: chargedNothing(d) ? `${line} That is on our side.` : line };
   }
   if (d.agent_end === "gain_no_kit") return { ...END_WORDS.gain_no_kit, line: `${gainMeasured(d.agent_gain)} ${END_WORDS.gain_no_kit.line}` };
-  if ((END_WORDS[d.agent_end].line === NOTHING_PASSED || d.agent_end === "different_answers") && (nothingTried(d.live) || (!d.live && d.tries === 0))) return UNTRIED;
+  if (result.kind === "settings" && result.untested) return { ...END_WORDS.settings_only, line: "The gain comes from settings alone, so there is no kit." };
+  if (result.kind === "compared" && !result.compared) {
+    if (d.own_run?.end_why === "unknown") return { head: ENDED, line: endOnPage(d.id), next: null };
+    if (result.cut) return { head: SLOW_LINE.head, line: "This run ended before the comparison was complete.", next: SAME };
+    return result.zero ? UNTRIED : { head: ENDED, line: endOnPage(d.id), next: null };
+  }
   if (d.agent_end_why === "unknown") return { head: END_WORDS[d.agent_end].head, line: endOnPage(d.id), next: null };
   const needs = needsCents(d);
   return { ...END_WORDS[d.agent_end], ...(shared && { next: SAME_LIMIT_SHARED }), ...(d.agent_end_why && CANNOT_START_WORDS[d.agent_end_why]),

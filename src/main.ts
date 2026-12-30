@@ -1,27 +1,34 @@
 #!/usr/bin/env bun
 import "./core/first-act.ts";
+import { isMainThread } from "node:worker_threads";
 import { refreshesSettled, signInHere } from "./auth/session.ts";
-import { withOneUser } from "./auth/store.ts";
-import { allHelp, COMMANDS, commandHelp, environmentHelp, find, focusedHelp, groupInOrder, groupOf, groupResult, firstAnswer, MCP_HELP, mcpData, offerStands, selectedHelp, shellVersion, shortHelp, topHelp, versionData, withUsage } from "./commands.ts";
+import { withOneUser, withProfilePathChecks } from "./auth/store.ts";
+import { allHelp, COMMANDS, commandHelp, environmentHelp, faultLog, find, focusedHelp, groupInOrder, groupOf, groupResult, firstAnswer, MCP_HELP, mcpData, offerStands, selectedHelp, shellVersion, shortHelp, topHelp, versionData, withUsage } from "./commands.ts";
 import { jsonByItself } from "./core/agent.ts";
+import { afterSetup } from "./completion.ts";
 import { homeHere } from "./home.ts";
 import { INTERACTIVE, screensAsked, withScreens } from "./interactive.ts";
+import { namesRecord } from "./models/road.ts";
+import { forPerson } from "./person-order.ts";
 import { applyProfile, editorTerminal, personalTerminal, personHere, screensHere } from "./profiles/profiles.ts";
+import { loadProfile } from "./profiles/store.ts";
 import { checkResumeTerminal } from "./profiles/run-resume.ts";
 import { withProfile, type ProfileContext } from "./profiles/context.ts";
 import { runWithProfile } from "./profiles/invoke.ts";
-import { asked, beforeEnd, bool, flagShown, near, only, parse, RepeatedFlag, wordShown, wordsPast, type Parsed } from "./core/args.ts";
+import { asked, beforeEnd, bool, flagShown, near, only, parse, RepeatedFlag, wordShown, wordsPast, type Parsed, type ShortForms } from "./core/args.ts";
 import { otherWord, type OtherWord } from "./other-words.ts";
 import { CliError, describeUnexpected, EXIT, isRunMismatch, usage } from "./core/errors.ts";
 import { forOrder, lostStart } from "./core/human.ts";
 import { withSide } from "./core/whose-side.ts";
-import { emit, emitError, event, fitHint, helpExample, humanWaitLine, LEFT, mcpEntry, nextLine, nextStep, onPersonsScreen, ownLine, personsScreen, processIo, type Io, type McpMode, type Result } from "./core/output.ts";
-import { marks } from "./core/style.ts";
+import { emit, emitError, event, fitHint, helpExample, humanWaitLine, LEFT, mcpEntry, nextLine, nextStep, onPersonsScreen, ownLine, personsScreen, processIo, shownOn, type Io, type McpMode, type Result } from "./core/output.ts";
+import { marks, quietly } from "./core/style.ts";
 import { saysWhenSlow } from "./core/slow.ts";
 import { saysWhileWaiting } from "./core/agent-wait.ts";
 import { DETACHED_ENV } from "./kit/local.ts";
 import { startsHeld, startWords } from "./kit/step-job.ts";
 import { noteError } from "./last-errors.ts";
+import { beginRenewal, besideRenewal, installedCopy, renewal } from "./renew.ts";
+import { newestHint } from "./newer.ts";
 import { ID } from "./kit/manifest.ts";
 import { settleNetwork } from "./core/network-env.ts";
 import { heldToNpm } from "./core/npm-program.ts";
@@ -161,8 +168,18 @@ function nothingAfterEnd(name: string, hint?: string): CliError {
   return usage(`${name} reads nothing after --.`, hint);
 }
 
-/** The flags rightnow reads with no command: --json, --human, --help (and -h) and --version. */
-const OWN_FLAGS = ["json", "human", "help", "version"] as const;
+const GLOBAL_FLAGS = ["json", "human", "help", "quiet"] as const;
+const OWN_FLAGS = [...GLOBAL_FLAGS, "version"] as const;
+
+/** Consume terminal options only after parsing so a missing value stays missing. */
+function shellArgs(argv: readonly string[], flags: readonly string[], short?: ShortForms): Parsed {
+  const p = parse(argv, new Set([...GLOBAL_FLAGS, ...flags]), short);
+  for (const name of ["json", "human", "quiet"]) {
+    bool(p, name);
+    p.flags.delete(name);
+  }
+  return p;
+}
 
 /** Every flag that takes no value in some command, including the stdio server. */
 const MCP_FLAGS = MCP_HELP.params.filter(p => p.type === "boolean").map(p => p.name);
@@ -176,7 +193,7 @@ const ANY_BOOLEAN: ReadonlySet<string> = new Set([...OWN_FLAGS, ...MCP_FLAGS, ..
 function commandOf(head: readonly string[]): ReturnType<typeof find> {
   let best: ReturnType<typeof find> = null;
   for (const cmd of COMMANDS) {
-    const words = wordsPast(head, new Set(["json", "human", "help", ...(cmd.booleans ?? [])]));
+    const words = wordsPast(head, new Set([...GLOBAL_FLAGS, ...(cmd.booleans ?? [])]));
     if (cmd.words.every((w, i) => words[i] === w) && (!best || cmd.words.length > best.used)) best = { cmd, used: cmd.words.length };
   }
   return best;
@@ -217,7 +234,7 @@ function soleMember(head: readonly string[], first: string): ReturnType<typeof f
   const group = groupOf(first);
   if (group.length !== 1 || wantsGroupHelp(head)) return null;
   const cmd = group[0]!;
-  const words = wordsPast(head, new Set(["json", "human", "help", ...(cmd.booleans ?? [])]));
+  const words = wordsPast(head, new Set([...GLOBAL_FLAGS, ...(cmd.booleans ?? [])]));
   return words.length === 1 && words[0] === first ? { cmd, used: 1 } : null;
 }
 
@@ -336,6 +353,10 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
 export function stoppedHere(command: string, e: unknown, order?: Io["order"], io?: Pick<Io, "entry" | "json">,
   flags: ReadonlyMap<string, unknown> = new Map()): Result {
   const m = marks();
+  if (command === "kit pull" && e instanceof CliError && e.code === "kit_pull_stopped") {
+    const said = [e.message, e.hint].filter(Boolean).join(" ");
+    return { command, exit: "stopped", data: { stopped: true }, exitMeans: said, text: `${m.going} ${said}` };
+  }
   if (command === "kit status") {
     return { command, exit: "stopped", data: { stopped: true },
       text: `${m.going} Only the status read stopped. No verification or service was stopped.` };
@@ -386,6 +407,13 @@ const mcpServer = (head: readonly string[]): boolean =>
 export async function main(argv: readonly string[], interrupts: Interrupts = PROCESS_INTERRUPTS): Promise<number> {
   // What follows `--` is never rightnow's own: kit serve and kit rollback hand it to the engine, and every other command
   // refuses it. --json, --human, --help and the command word are read from the words before it only.
+  const end = beforeEnd(argv).length;
+  if (argv.includes("-q")) argv = argv.map((word, i) => i < end && word === "-q" ? "--quiet" : word);
+  const calm = asked(beforeEnd(argv), "quiet");
+  // These three forms have no command parser. Keep duplicate and invalid flags for the usual refusal.
+  if (argv.length <= 2 && (argv.length === 1 || argv.includes("--interactive") || argv.includes("--version"))) {
+    argv = argv.filter(a => !/^--quiet(?:=1|=true)?$/.test(a));
+  }
   const head = beforeEnd(argv);
   const afterEnd = argv.length > head.length + 1;
   const server = mcpServer(head);
@@ -399,9 +427,14 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
   const json = asked(head, "json") || (jsonByItself() && !asked(head, "human") && !bareVersion);
   const io = processIo(json);
   if (asked(head, "human")) io.human = true;
-  if (argv.length === 1 && argv[0] === "--interactive") return screensOnce(io, interrupts);
+  if (import.meta.main && renewal.enabled && !server) {
+    if (bareVersion) installedCopy(process.execPath, process.env.RIGHTNOW_INSTALL_COPY ?? "");
+    else renewal.announce(io, asked(head, "watch"), () => personHere(io, process.env));
+  }
+  if (argv.length === 1 && argv[0] === "--interactive") return calm ? quietly(() => screensOnce(io, interrupts)) : screensOnce(io, interrupts);
   const does = () => answer(argv, head, afterEnd, server, bareVersion, json, io, interrupts);
-  return !server && screensHere(io, process.env) ? onPersonsScreen(flagsIn(head), does) : does();
+  const run = () => !server && screensHere(io, process.env) ? onPersonsScreen(flagsIn(head), does) : does();
+  return calm ? quietly(run) : run();
 }
 
 /** `rightnow --interactive` (interactive.ts). An agent with a mark of its own, a pipe, --json and CI are refused like any flag that is not theirs. */
@@ -448,11 +481,15 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     } catch (e) {
       return emitError(io, "help", e instanceof CliError ? e : describeUnexpected(e));
     }
-    // A person alone gets the first screen, and what they pick there runs as if they had typed it. An agent that opened a
-    // terminal of its own is no person (profiles.ts personHere), and the first screen knows nothing of a selected profile. In an
-    // editor's terminal it opens for the one call that asked for it (interactive.ts), and what acts on the computer still asks personHere.
-    if (argv.length === 0 && personsScreen() && !process.env.RIGHTNOW_PROFILE && (personHere(io, process.env) || (screensAsked() && editorTerminal(io, process.env)))) {
-      const next = await homeHere(io);
+    // Read the menu from the selected sign-in. The command picked there checks the selection again as if typed.
+    const selected = process.env.RIGHTNOW_PROFILE;
+    if (argv.length === 0 && personsScreen() && (personHere(io, process.env) || (!selected && screensAsked() && editorTerminal(io, process.env)))) {
+      let next: Awaited<ReturnType<typeof homeHere>>;
+      try {
+        next = selected ? await withProfile(loadProfile(selected).context, () => withProfilePathChecks(() => homeHere(io))) : await homeHere(io);
+      } catch (e) {
+        return emitError(io, "help", e instanceof CliError ? e : describeUnexpected(e));
+      }
       return typeof next === "number" ? next : onPersonsScreen(flagsIn(next), () => answer(next, next, false, false, false, json, io, interrupts));
     }
     // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help. The whole list only where help was asked for.
@@ -467,11 +504,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     try {
       const whole = asked(head, "all"), named = whole ? wordsPast(head, ANY_BOOLEAN).slice(1) : [];
       const of = named[0] === "mcp" ? { params: MCP_HELP.params, booleans: MCP_FLAGS } : find(named)?.cmd;
-      const p = parse(argv, new Set(["json", "human", "help", "all", ...(whole ? of?.booleans ?? [] : [])]));
-      bool(p, "json");
-      bool(p, "human");
-      p.flags.delete("json");
-      p.flags.delete("human");
+      const p = shellArgs(argv, ["all", ...(whole ? of?.booleans ?? [] : [])]);
       bool(p, "all");
       only(p, ["all", ...(whole ? of?.params.map(f => f.name) ?? [] : [])]);
       if (p.rest.length) throw nothingAfterEnd("rightnow help", "Run `rightnow --help` for the list.");
@@ -487,11 +520,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     let mode: McpMode = "full";
     let selection: RunOnly | undefined;
     try {
-      const p = parse(argv, new Set(["json", "human", "help", ...MCP_FLAGS]));
-      bool(p, "json");
-      bool(p, "human");
-      p.flags.delete("json");
-      p.flags.delete("human");
+      const p = shellArgs(argv, MCP_FLAGS);
       if (p.flags.has("run-only")) mode = "run-only";
       only(p, mode === "run-only" ? MCP_HELP.params.map(f => f.name) : MCP_FLAGS);
       for (const name of ["version-only", "plan-only", "read-only", "all"] as const) {
@@ -527,7 +556,10 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     const { serve, toolName, planView, readTools, runStatusView, WAY_LIST } = await import("./mcp.ts");
     // Asked at the first answer, so no start waits for it. A copy whose own entry goes through cmd (one that npx fetched) has no better one to name.
     const note = () => mcpEntry().mcpServers.rightnow.command !== "cmd" && throughCmd() ? oldStartNote(mode) : null;
-    for (const line of mcpTerminalLines(process.stdin.isTTY === true, mode)) process.stderr.write(`${line}\n`);
+    for (const line of mcpTerminalLines(process.stdin.isTTY === true, mode)) {
+      if (io.json) event(io, { event: "progress", say: line });
+      else io.err(line);
+    }
     switch (mode) {
       case "version-only": return serve(undefined, undefined, COMMANDS.filter(c => toolName(c) === "rightnow_version"), note);
       case "plan-only": return serve(undefined, undefined, planView(), note);
@@ -545,10 +577,10 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
         // Keep shortcut options such as setup --target codex --help. Check the entire
         // request before printing a successful help page, including repeated -h.
         const shortcut = group.length === 1 ? group[0] : undefined;
-        const flags = new Set(["json", "human", "help", ...(shortcut?.booleans ?? [])]);
+        const flags = new Set([...GLOBAL_FLAGS, ...(shortcut?.booleans ?? [])]);
         const p = parse(argv.map(a => a === "-h" ? "--help" : a), flags);
         for (const flag of flags) bool(p, flag);
-        only(p, ["human", ...(shortcut?.params.map(param => param.name) ?? [])]);
+        only(p, ["human", "quiet", ...(shortcut?.params.map(param => param.name) ?? [])]);
         if (p.rest.length) throw nothingAfterEnd("rightnow " + first);
         const selection = shortcut && selectedHelp(shortcut, head, p);
         if (shortcut && selection) return emit(io, focusedHelp(shortcut, selection));
@@ -571,14 +603,9 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
   let stop: ReturnType<typeof ctrlC> = null;
   let parsed: Parsed | undefined, profile: ProfileContext | undefined;
   try {
-    parsed = parse(argv, new Set(["json", "human", "help", ...(found.cmd.booleans ?? [])]), found.cmd.short);
-    // --json=maybe is refused, in the form asked (args.ts asked), never read as text.
-    bool(parsed, "json");
-    bool(parsed, "human");
-    parsed.flags.delete("json");
-    parsed.flags.delete("human");
+    parsed = shellArgs(argv, [...found.cmd.booleans ?? [], ...(wantsGroupHelp(head) ? ["all"] : [])], found.cmd.short);
     if (parsed.rest.length && found.cmd.engineArgs !== true) throw nothingAfterEnd(`rightnow ${name}`);
-    if (bool(parsed, "help")) return emit(io, focusedHelp(found.cmd, selectedHelp(found.cmd, head, parsed)));
+    if (bool(parsed, "help")) return emit(io, focusedHelp(found.cmd, selectedHelp(found.cmd, head, parsed), bool(parsed, "all")));
     // Normalize the alias after parsing so a flag value of "list" stays a value.
     if (name === "runs" && parsed.words[found.used] === "list") parsed.words.splice(found.used, 1);
     // A word a command does not take is refused, never ignored. The parser's words leave flag values out (login --wait 5).
@@ -597,17 +624,21 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       });
     }
     if (name === "run") checkResumeTerminal(parsed, io);
-    profile = applyProfile(parsed, found.cmd);
+    profile = applyProfile(parsed, found.cmd, process.env, false, line =>
+      !namesRecord(line.flags) && forPerson(line, io, { person: personHere(io, process.env) }));
     stop = ctrlC(io, found.cmd.words, parsed.flags, interrupts);
     let pipeExit: number | undefined;
-    if (redirected && !json) {
+    if ((redirected && !json) || (import.meta.main && name === "logs" && bool(parsed, "follow"))) {
       const delivered = (status: Awaited<ReturnType<typeof writeLogPage>>) => {
         if (status === "written") return true;
         pipeExit = status === "closed" ? EXIT.ok : status === "stopped" ? STOPPED_EXIT : EXIT.failed;
         return false;
       };
       if (name === "logs" && bool(parsed, "follow")) {
-        io.logPage = async text => delivered(await writeLogPage(text, io.signal));
+        if (redirected && !json) io.logPage = async text => delivered(await writeLogPage(text, io.signal));
+        else if (json) io.logRecord = async text =>
+          await writeLogPage(text, io.signal, line => writeDocument(line, bytes => Bun.write(Bun.stderr, bytes))) === "written";
+        else io.logRecord = async text => delivered(await writeLogPage(shownOn(text, true), io.signal));
       }
       if (name === "run" && bool(parsed, "watch")) {
         io.watchDrain = async () => {
@@ -618,7 +649,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
         };
       }
     }
-    const result = await saysWhenSlow(name, parsed!, io, () => saysWhileWaiting(name, parsed!, io, () => runWithProfile(profile, io, () => found.cmd.run(parsed!, io))));
+    const result = await saysWhenSlow(name, parsed!, io, () => saysWhileWaiting(name, parsed!, io, () => runWithProfile(profile, io, () => found.cmd.run(parsed!, io), parsed!)));
     if (pipeExit !== undefined) {
       // A stopped watch cannot put its recovery line in the blocked pipe. A closed reader exits quietly.
       const resume = result.next?.[0];
@@ -633,7 +664,10 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     if (stop?.forced()) return STOPPED_EXIT;
     // Keep an actual kit selection, recorded worker or report receipt on a late Ctrl-C.
     const interrupted = stop?.stopped() && !stop.keepDelivered;
-    const code = emit(io, interrupted ? { ...result, exit: "stopped" } : result);
+    const code = emit(io, interrupted ? { ...result, exit: "stopped" }
+      : name === "setup agent" && personalTerminal(io, process.env) ? afterSetup(result) : result);
+    if (import.meta.main && !interrupted && code === EXIT.ok && (name === "check" || name === "catalog") && newestHint())
+      besideRenewal(copy => { if (personHere(io, process.env)) beginRenewal(newestHint(), copy, undefined, io.err); });
     return stop?.stopped() && !stop.keepDelivered ? STOPPED_EXIT : code;
   } catch (e) {
     if (stop?.forced()) return STOPPED_EXIT;
@@ -673,7 +707,10 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     if (e instanceof CliError) await withSide(e, { signal: io.signal });
     const shown = e instanceof CliError ? withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed), parsed) : describeUnexpected(e);
     // For rightnow doctor --report: the closed code and the command's own words, on this computer alone. A test's own call notes nothing.
-    if (import.meta.main) noteError(shown.code, found.cmd.words.join(" "));
+    if (import.meta.main) {
+      if (name !== "doctor") noteError(shown.code, name);
+      await faultLog.record(name, e, shown, io);
+    }
     return emitError(io, name, forOrder(shown,
       found.cmd.words, typeof workspace === "string" ? workspace : undefined, parsed?.flags, terminal, io.json ? {} : withProfile(profile, () => signInHere())));
   } finally {
@@ -685,11 +722,14 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
 }
 
 
+const updating = import.meta.main && renewal.enabled && Bun.argv.length === 4 && Bun.argv[2] === "--renew-rightnow";
+if (updating) await withOneUser(() => renewal.change(Bun.argv[3])).catch(() => false);
 // On Windows this same program starts a kit's server once a job holds it (kit/step-job.ts), and then does nothing else.
-const startsServer = import.meta.main && startsHeld(Bun.argv);
+const startsServer = isMainThread && import.meta.main && !updating && startsHeld(Bun.argv);
 if (startsServer) void startWords();
-if (import.meta.main && !startsServer) {
+if (isMainThread && import.meta.main && !startsServer && !updating) {
   closeOwnConsole();
+  const retry = !Bun.argv.includes("--version") && !Bun.argv.includes("report") && !Bun.argv.includes("mcp") ? faultLog.retry() : undefined;
   // The CLI a detached verify runs as (kit verify --detach) has no terminal to lose: a hangup does not stop it.
   if (process.env[DETACHED_ENV] === "1") process.on("SIGHUP", () => {});
   // The sign-in keeper (login --json, RIGHTNOW_LOGIN_KEEPER) waits on the browser the same way: the terminal that
@@ -699,7 +739,17 @@ if (import.meta.main && !startsServer) {
   if (process.env.RIGHTNOW_LEND_KEEPER) process.on("SIGHUP", () => {});
   // A token refresh under way is let finish before the process ends (kit/report.ts, auth/session.ts): its answer was
   // already printed, and the rotated refresh token is saved.
-  const end = (code: number) => settled().then(() => finish(code));
+  const end = (code: number) => Promise.all([settled(), retry]).then(() => finish(code));
   // Windows is asked once who runs this program (auth/store.ts), in place of once for each folder that is looked at.
-  withOneUser(() => main(Bun.argv.slice(2))).then(end, () => end(EXIT.failed));
+  const failed = async (error: unknown) => {
+    try {
+      const head = beforeEnd(Bun.argv.slice(2));
+      const command = commandOf(head)?.cmd.words.join(" ") ?? (mcpServer(head) ? "mcp" : "help");
+      await faultLog.record(command, error, describeUnexpected(error), processIo(asked(head, "json")));
+    } catch { /* The original exit stands. */ }
+    return end(EXIT.failed);
+  };
+  process.once("uncaughtException", failed);
+  process.once("unhandledRejection", failed);
+  withOneUser(() => main(Bun.argv.slice(2))).then(end, failed);
 }

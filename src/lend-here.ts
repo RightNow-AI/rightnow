@@ -179,42 +179,51 @@ export function lending(begin: (io: LendIo, heard: (what: Heard) => void) => Pro
   const known = () => now.order !== null || paid || (waits && given);
   /** Whether a second press ends a paid run. */
   const ends = () => known() && (!unused || now.order !== null || waits);
+  let reset: ReturnType<typeof setTimeout> | undefined;
   const presses = () => pressCounts({ paid: () => !free && !now.broke && !stopping() && (known() || given || now.code !== null), says: () => {
     const lines = ends() ? [moves() ? PAID_PRESS.moves : PAID_PRESS.still, ...ownPause()] : [unused ? OFFER_PRESS_UNUSED : OFFER_PRESS];
     // Drawn with the line that stays. Whatever this window comes to meanwhile has words of its own, and those stand.
-    io.holds = unused && !ends() ? CTRL_C.offered : CTRL_C.again;
-    setTimeout(() => { if (io.holds === CTRL_C.again) io.holds = ends() ? CTRL_C.run : CTRL_C.offered; }, AGAIN_MS).unref();
+    clearTimeout(reset);
+    const again = unused && !ends() ? CTRL_C.unused : CTRL_C.again;
+    io.holds = again;
+    reset = setTimeout(() => { if (io.holds === again) io.holds = ends() ? CTRL_C.run : CTRL_C.offered; }, AGAIN_MS);
+    reset.unref();
     atOnce(() => { for (const line of lines) say(told(line)); });
   } });
   // The questions of the lending count with the same rule, and they hold this from the start.
   let counts = presses();
+  const newPresses = () => { clearTimeout(reset); counts = presses(); };
   io.counts = () => counts();
   const heard = (what: Heard): void => {
     if ("given" in what) {
       given = what.given;
       // The offer was not taken, so its code names no computer any more.
-      if (!given) now.code = null;
+      if (!given) { now.code = null; newPresses(); }
       io.holds = !given ? CTRL_C.ready : waits ? CTRL_C.run : CTRL_C.offered;
       return;
     }
     if ("order" in what) {
       // Another run than the one that is over: a press ends that one, so it takes two again.
-      if (now.order?.id !== what.order.id) free = false;
-      // A press of before was told that it ends no run.
-      if (unused && now.order === null) counts = presses();
+      if (now.order?.id !== what.order.id) {
+        free = false;
+        if (unused || now.order !== null) newPresses();
+        io.holds = CTRL_C.run;
+      }
       now.order = what.order;
-      io.holds = CTRL_C.run;
       moved.resolve();
       if (depart.signal.aborted) beside(() => say(told(`Start was pressed for run ${what.order.id}. See ${runPage(what.order.id)}`)));
     } else {
       if (now.order !== null) return;
-      const fresh = now.code !== what.code;
+      const fresh = now.code !== what.code, changed = unused !== (what.unused === true);
+      // Repeated status for the same offer keeps its prompt. A replacement
+      // must never inherit a press meant for the previous computer code.
+      if ((fresh && now.code !== null) || changed) newPresses();
       now.code = what.code;
       now.until = what.until;
       unused = what.unused === true;
       // It is offered anew, so nothing of an earlier run stands here any more.
       waits = false;
-      io.holds = ends() ? CTRL_C.run : CTRL_C.offered;
+      if (fresh || changed || (io.holds !== CTRL_C.unused && io.holds !== CTRL_C.again)) io.holds = ends() ? CTRL_C.run : CTRL_C.offered;
       if (fresh) tells?.(what.code);
     }
     shown.resolve();
@@ -226,6 +235,7 @@ export function lending(begin: (io: LendIo, heard: (what: Heard) => void) => Pro
   const goes = async (): Promise<Result> => await begin({ ...io, depart: depart.signal, err: line => beside(() => say(line)), signal: AbortSignal.any([stop.signal, ...(io.signal ? [io.signal] : [])]) }, heard);
   const over = goes().then((result): Ended => ({ result }), (error: unknown): Ended => ({ error })).then(ended => {
     now.ended = ended;
+    clearTimeout(reset);
     io.holds = undefined;
     io.counts = undefined;
     process.off("uncaughtException", net);

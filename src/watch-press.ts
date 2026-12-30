@@ -1,9 +1,11 @@
 import { bool, parse, str, type Parsed } from "./core/args.ts";
+import { waitUntil, watchReads } from "./api/client.ts";
 import { monoOf, realClock } from "./core/clock.ts";
 import { retrySafe } from "./core/codes.ts";
 import { blocksRetry, CliError } from "./core/errors.ts";
 import { forOrder } from "./core/human.ts";
 import { event, NEWS_EXIT, nextStep, type Io, type Next, type Result } from "./core/output.ts";
+import { openingWatch } from "./logs/logs.ts";
 import { newsExit, START_WAIT_MAX_S, startRetryDelay, startRetrySleep } from "./remote.ts";
 import { AGENT_WAIT_S } from "./run-news.ts";
 import { changedSay, type Changed } from "./start-review.ts";
@@ -43,12 +45,16 @@ export async function watchPress(p: Parsed, io: Io, d: WatchDeps): Promise<Resul
   const own = io.json && io.entry !== "mcp", left = (): number => AGENT_WAIT_S - (tick() - began) / 1000;
   // No answer at all, and an answer that names the run while the run itself cannot be read: an hour of each.
   let lost: number | undefined, blind: number | undefined, pause = 0;
+  const connection = openingWatch(io);
   for (;;) {
     let r: Result | undefined, error: unknown;
     if (own) io.watchS = Math.max(1, left());
-    try { r = await d.start(p, io); } catch (e) { error = e; }
+    io.startConnection = connection;
+    try { r = await watchReads(true, () => d.start(p, io)); } catch (e) { error = e; }
+    finally { delete io.startConnection; }
     const found = (r?.data ?? {}) as { id?: string; changed_on_page?: readonly Changed[] };
     if (r && typeof found.id === "string" && !r.exit?.match(/^(?:network|refused|stopped)$/)) {
+      connection.back();
       // The run's own wait has what is left of it, and a minute at the least.
       if (own) io.watchS = Math.max(60, left());
       return follow(p, r, found.id, found.changed_on_page ?? [], io, d);
@@ -64,12 +70,22 @@ export async function watchPress(p: Parsed, io: Io, d: WatchDeps): Promise<Resul
     const since = unread ? (blind ??= tick()) : (lost ??= tick());
     // The reference was answered, so whatever was lost before it is over.
     if (unread) lost = undefined;
-    if (tick() + rest - since > START_WAIT_MAX_S * 1000) {
+    const wait = waitUntil(again, realClock.now());
+    const beyond = tick() + rest - since > START_WAIT_MAX_S * 1000;
+    if (wait && ((own && rest >= left() * 1000) || (beyond && (io.json || !io.tty?.err)))) {
+      const e = again as CliError;
+      if (e.data?.order_id) throw said(e);
+      throw said(new CliError(e.code, e.message, e.exit, `${wait} Then repeat the same watch. Do not submit again.`,
+        { data: { ...e.data, start_unconfirmed: true }, next: [sameLine(p)] }));
+    }
+    if (!wait && beyond) {
       if (r) return r;
       const e = again as CliError;
       throw said(new CliError(e.code, e.message, e.exit, NOT_REACHED, { data: { ...e.data, start_unconfirmed: true }, next: [sameLine(p)] }));
     }
-    await realClock.sleep(rest, io.signal);
+    connection.lost(again);
+    const due = tick() + rest;
+    for (let ms = due - tick(); ms > 0 && !io.signal?.aborted; ms = due - tick()) await realClock.sleep(Math.min(2_147_483_647, Math.ceil(ms)), io.signal);
     if (io.signal?.aborted) throw again;
   }
 }

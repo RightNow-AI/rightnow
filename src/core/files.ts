@@ -1,4 +1,5 @@
-import { existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, openSync, existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import type { Parsed } from "./args.ts";
@@ -228,7 +229,7 @@ function isFolder(full: string): boolean {
 }
 
 /** The name a file is written under before it takes its own: beside it, hidden, this process's own. */
-const tempOf = (full: string): string => join(dirname(full), `.${basename(full)}.${process.pid}.tmp`);
+const tempOf = (full: string): string => join(dirname(full), `.${basename(full)}.${randomUUID()}.tmp`);
 
 /**
  * --out, checked before any work starts (a recording, a watch, a measure, an import): it is not a folder, its folder is
@@ -243,7 +244,9 @@ export function outFile(path: string, platform: string = process.platform): stri
   // would make that other file. Refused before anything is made.
   if (process.platform === "win32" && /[<>:"|?*]/.test(basename(full))) throw outUnusable("bad_name", null);
   try {
-    if (statSync(full).isDirectory()) throw outUnusable("is_folder", null);
+    const existing = lstatSync(full);
+    if (existing.isDirectory()) throw outUnusable("is_folder", null);
+    if (!existing.isFile()) throw outUnusable("bad_name", null);
   } catch (e) {
     if (e instanceof CliError) throw e;
     const reason = errno(e) === "ENOENT" ? null : outReason(e, full);
@@ -251,7 +254,6 @@ export function outFile(path: string, platform: string = process.platform): stri
   }
   const probe = tempOf(full);
   try {
-    rmSync(probe, { force: true });
     writeFileSync(probe, "", { mode: 0o600, flag: "wx" });
   } catch (e) {
     const reason = outReason(e, full);
@@ -362,14 +364,13 @@ export interface OutWrite {
  */
 export function writeOutFile(full: string, body: string, o: OutWrite): string {
   const tmp = tempOf(full);
+  let created = false;
   try {
-    // Made new by this process alone: whatever stands at that name goes first (a link itself, never what it names).
-    rmSync(tmp, { force: true });
-    writeFileSync(tmp, body, { mode: 0o600, flag: "wx" });
+    const fd = openSync(tmp, "wx", 0o600);
+    created = true;
+    try { writeFileSync(fd, body); } finally { closeSync(fd); }
   } catch (e) {
-    try {
-      rmSync(tmp, { force: true });
-    } catch {}
+    if (created) rmSync(tmp, { force: true });
     const reason = outReason(e, full);
     if (reason !== null) throw outUnusable(reason, null);
     throw e;

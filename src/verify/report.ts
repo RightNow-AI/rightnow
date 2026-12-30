@@ -503,7 +503,7 @@ export function buildVerify(kit: LocalKit, m: Measured, machine: Report): Verify
     schema: m.stopped === undefined ? "rightnow-verify.v1" : "rightnow-verify.v2",
     run_id: kit.manifest.run_id,
     kit: { sha256: kit.manifest.archive.sha256, manifest_sha256: kit.manifest_sha256, kit_manifest_sha256: kit.uk.sha256 },
-    machine: !g
+    machine: !g || g.memory_gb === null
       ? null
       : {
           // A kit that this report is about fits only these two makers: its own check refused every other machine before.

@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { closeSync, constants, copyFileSync, createReadStream, existsSync, fstatSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CliError, forRun, writeLast } from "../core/errors.ts";
 import { hfLine } from "../core/packages.ts";
@@ -8,18 +7,19 @@ import { beside as above, liveLine } from "../core/live.ts";
 import { commandLine, event, fmt, lineShell, shellQuote, type Io, type LineShell } from "../core/output.ts";
 import { HF_ELSEWHERE, hfHelp, hfStart, pythonOf, type HfStart } from "../hf-line.ts";
 import { uniqueNames } from "./contract.ts";
-import { DETACH_OUT, DETACH_RECORD, detachedAlive, gpuStep, lockAt, LOCK, readDetached, STEP_ENV, type StepKit } from "./local.ts";
+import { DETACH_OUT, DETACH_RECORD, detachedAlive, gpuProgram, gpuStep, lockAt, LOCK, machineFolders, machineWork, readDetached, STEP_ENV, type StepKit } from "./local.ts";
 import { STEP_MARK, stepMark, StepProcesses } from "./started.ts";
 import type { Plain } from "./plain.ts";
+import { replaceKitFile } from "./record.ts";
 import { isOwnPython } from "../own/road.ts";
 import { nameOf, systemWord } from "../own/able.ts";
 import { personalTerminal } from "../profiles/profiles.ts";
-import { layOut, namesHere, type Piece } from "./step-lay.ts";
+import { confirmFiles, digest, layOut, namesHere, type Piece } from "./step-lay.ts";
 import { madeHere, ownModel, READ_PROGRAM } from "./step-model.ts";
 import { gainOf, inputsWords, seenName, STEP_CHECK, type StepManifest } from "./step.ts";
 import { callWords, replayCall, sizeWords } from "./step-papers.ts";
 import { checkLimitS, checkTime, clock, longerThanTold, PAST, timeData, timeWords, type CheckTime } from "./step-time.ts";
-import { ensureVerifyWork } from "./uk.ts";
+import { ensureVerifyWork, verifyWork, verifyWorkPrivate } from "./uk.ts";
 import { endTreeOnWindows } from "../core/child.ts";
 
 /**
@@ -67,6 +67,66 @@ export const BESIDE_ON = "step-beside-on.json";
 export const CHECK_ON = "step-check-on.json";
 /** The last check in which the kit itself did not run to its end, and the machine of that one. They stay until a whole test has passed. */
 const KIT_FELL = "step-fell.json", KIT_FELL_ON = "step-fell-on.json";
+export const OWN_RESULT = "step-requests.json";
+// Separate from the replaceable results, including a detached worker's cleanup.
+const mismatch = (kit: StepKit, work: string) => join(work, "step-mismatch-" + ownSha(kit));
+
+/** Every folder with results of this kit, those of other machines on the same home too. */
+function resultFolders(kit: StepKit, env: Env): Set<string> {
+  const id = kit.manifest.kit_id, folders = new Set(machineFolders(id, env));
+  if (verifyWorkPrivate(id, env)) folders.add(verifyWork(id, env));
+  return folders;
+}
+// Before the separate marker, any of these results could be the only record of a wrong answer.
+function* mismatches(kit: StepKit, env: Env) {
+  for (const work of resultFolders(kit, env)) {
+    const marker = mismatch(kit, work);
+    if (existsSync(marker)) yield marker;
+    for (const name of [RESULT, REFUSED, LOOK, BESIDE, ANSWERS, OWN_RESULT]) {
+      const path = join(work, name);
+      if (!existsSync(path)) continue;
+      try {
+        const o = JSON.parse(readFileSync(path, "utf8"));
+        // Older checks could report a failure before reading the manifest digest.
+        if (o.word === "different_answers" && (o.manifest_sha256 === ownSha(kit) ||
+          (o.schema === CHECK_SCHEMA && o.manifest_sha256 === null))) yield path;
+      } catch { /* An unread result is no evidence of a mismatch. */ }
+    }
+  }
+}
+const mismatchHere = (kit: StepKit, env: Env): boolean => !mismatches(kit, env).next().done;
+export function keepMismatch(kit: StepKit, env: Env): void {
+  const write = (fallback: boolean) => replaceKitFile(mismatch(kit, machineWork(kit.manifest.kit_id, env, true, fallback)), "");
+  try { write(false); } catch { write(true); }
+  passesAside(kit, env);
+}
+/**
+ * Versions before 2.6.41 don't know that marker. To them an earlier pass would count again as soon as the wrong answer's own
+ * file is gone. So it lies under a name that they don't read for as long as the kit is locked. This version reads it there
+ * as what it was (keptPath), and the marker decides.
+ */
+const ASIDE = "before-mismatch-";
+const keptPath = (work: string, name: string): string => [name, ASIDE + name].map(f => join(work, f)).find(f => existsSync(f)) ?? join(work, name);
+function passesAside(kit: StepKit, env: Env): void {
+  for (const work of resultFolders(kit, env)) for (const name of [RESULT, LOOK, BESIDE]) {
+    try {
+      const o = JSON.parse(readFileSync(join(work, name), "utf8"));
+      if (o.manifest_sha256 === ownSha(kit) && Object.hasOwn(WORDS, o.word) && passedHere(WORDS[o.word]![0])) renameSync(join(work, name), join(work, ASIDE + name));
+    } catch { /* None, or none that says anything. The marker stands either way. */ }
+  }
+}
+/** A whole pass has opened the kit again: what lay aside has its name back, where no newer result took it. */
+function passesBack(kit: StepKit, env: Env): void {
+  for (const work of resultFolders(kit, env)) for (const name of [RESULT, LOOK, BESIDE]) {
+    const at = join(work, ASIDE + name);
+    try { if (existsSync(join(work, name))) rmSync(at, { force: true }); else if (existsSync(at)) renameSync(at, join(work, name)); } catch { /* It is read where it lies. */ }
+  }
+}
+function rememberMismatch(kit: StepKit, env: Env): void {
+  if (!mismatchHere(kit, env)) return;
+  // The marker is written first. One that was broken off right behind it has the rest done here.
+  if (existsSync(mismatch(kit, machineWork(kit.manifest.kit_id, env, false)))) passesAside(kit, env); else keepMismatch(kit, env);
+}
 /** Where a second model is laid out for as long as the check runs. */
 export const SECOND = "check-second";
 export const checkLog = (work: string): string => join(work, LOG);
@@ -156,6 +216,8 @@ export const endsAlike = (a: { word: string } | null): boolean => a !== null && 
 export const wholeNeeded = (a: StepAnswer | null): boolean => a?.fell === "passed_since" || a !== null && !(a.quick && ["changed_kit", ...FELL].includes(a.word)) && (a.verdict === "failed" || a.verdict === "below_our_measure" || (!a.quick && STANDS.includes(a.word)));
 
 export interface StepAnswer {
+  /** Captured with the answer at publication, never copied wholesale to a report. */
+  measured?: Record<string, unknown>;
   /** Confirmed by the kit's check. Local only, excluded from answerFile. */
   replayed?: true;
   quick: boolean;
@@ -188,14 +250,19 @@ const members = (seen: string): string[] => ["schema", "manifest_sha256", "start
 export const unread = (what: string): CliError => new CliError("verify_output_invalid", `The kit's check wrote a result this CLI cannot read (${what}).`, "machine",
   writeLast("Nothing was sent. Update the CLI with the installer, then run the check again."));
 
+/** What is kept says how its program ended, or comes from a version that kept nothing but clean ends. */
+export const cleanEnd = (o: object): boolean => !Object.hasOwn(o, "clean_exit") || (o as { clean_exit?: unknown }).clean_exit === true;
+
 /** The check's one file, member by member. `own` is the sha256 of the manifest.json that this CLI opened. */
-export function readAnswer(text: string, own: string, grade: StepManifest["answers"]["grade"], mode: { answersOnly?: boolean; replay?: boolean } = {}): StepAnswer {
+export function readAnswer(text: string, own: string, grade: StepManifest["answers"]["grade"], mode: { answersOnly?: boolean; replay?: boolean; saved?: boolean } = {}): StepAnswer {
   let v: unknown;
   try { v = JSON.parse(text); } catch { throw unread("not JSON"); }
   if (typeof v !== "object" || v === null || Array.isArray(v) || !uniqueNames(text)) throw unread("not one object");
   const o = v as Record<string, unknown>;
   if (o.schema !== CHECK_SCHEMA) throw unread("schema");
   const seen = seenName(o), named = o.word === "no_runtime" && Object.hasOwn(o, "missing"), all = [...members(seen), ...(named ? ["missing"] : []), ...(o.replayed === true ? ["replayed"] : [])], missing = o.missing;
+  if (mode.saved && o.measured && typeof o.measured === "object" && !Array.isArray(o.measured)) all.push("measured");
+  if (mode.saved && Object.hasOwn(o, "clean_exit")) all.push("clean_exit");
   if (Object.keys(o).length !== all.length || !all.every(k => Object.hasOwn(o, k))) throw unread("members");
   if (named && (!Array.isArray(missing) || missing.length < 1 || missing.length > MOST_MISSING || !missing.every(n => typeof n === "string" && PACKAGE.test(n)))) throw unread("missing");
   const whole = (k: string, most: number): number => { const n = o[k]; if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0 || n > most) throw unread(k); return n; };
@@ -215,6 +282,7 @@ export function readAnswer(text: string, own: string, grade: StepManifest["answe
     if (!mode.replay || o.manifest_sha256 !== own || !out.asked) throw unread("replayed");
     out.replayed = true;
   }
+  if (mode.saved && o.measured) out.measured = o.measured as Record<string, unknown>;
   if (!passedHere(out.verdict)) return { ...out, gain_at_least: null };
   // The two words that let a person use the kit are taken only whole: of this very kit, from the test they belong to, with their figures.
   const look = out.verdict === "faster_here";
@@ -222,6 +290,9 @@ export function readAnswer(text: string, own: string, grade: StepManifest["answe
   if (o.manifest_sha256 !== own) throw unread("another kit");
   if (out.gain_middle === null || (look ? out.gain_at_least !== null || out.gain_middle <= 0 : out.gain_at_least === null || out.gain_at_least <= 0 || out.gain_middle < out.gain_at_least)) throw unread("gain");
   if (!out.asked || (grade === "identical" && out.outside !== 0)) throw unread("asked");
+  // Versions before this note kept such a word only after a clean end too, so a missing one is theirs and as good.
+  if (mode.saved && !cleanEnd(o)) throw new CliError("verify_not_run", "The saved result does not confirm that the check finished successfully.", "not_found",
+    "Nothing was sent. With the person's yes, run rightnow kit verify again on a free GPU.");
   return out;
 }
 
@@ -237,13 +308,6 @@ export const answerFigures = (a: StepAnswer, stands: StepAnswer | null = null) =
   const told = (gain: number | null) => passedHere(a.verdict) && !saysNo(stands) ? gain : null;
   return { ...gainOf("at_least", told(a.gain_at_least)), ...gainOf("middle", told(a.gain_middle)), ...gainOf("with_settings_alone", told(a.settings_gain)) };
 };
-
-/** The sha256 of a file, a piece at a time: the weights of a model are larger than this machine's memory. */
-async function fileSha(path: string, signal?: AbortSignal): Promise<string> {
-  const h = createHash("sha256");
-  for await (const piece of createReadStream(path, { highWaterMark: 4 << 20, ...(signal && { signal }) })) h.update(piece as Buffer);
-  return h.digest("hex");
-}
 
 /** How the model's folder is had that the kit was judged with. A company's own is nowhere but with the company. `hf`: how this computer starts Hugging Face's command. */
 export const getModel = (kit: StepKit, hf: HfStart = HF_ELSEWHERE): string => ownModel(kit.step.model)
@@ -269,14 +333,14 @@ export function lacksPlain(kit: StepKit, folder: string): boolean {
  * command that has to answer at once. What comes back is the kit to go on with: where it gives a company's files no name,
  * they have the ones of this folder in it.
  */
-export async function holdModel(kit: StepKit, folder: string, io: Io, sizes = false, env: Env = process.env): Promise<StepKit> {
+export async function holdModel(kit: StepKit, folder: string, io: Io, sizes = false, env: Env = process.env, compared = new Map<string, string>()): Promise<StepKit> {
   const files = kit.step.model.files, own = ownModel(kit.step.model), data = { run: kit.manifest.run_id, kit_dir: kit.dir, model_dir: folder, ...(!own && { revision: kit.step.model.revision }) };
   const get = async () => getModel(kit, own ? HF_ELSEWHERE : await hfStart(env, io.signal)), bytes = files.reduce((n, f) => n + f.bytes, 0);
   const comparing = () => { if (!io.json && bytes > 2e9) io.err(`Comparing the model's files with the ones the kit was judged with (${fmt(Math.round(bytes / 1e9))} GB).`); };
   if (own) {
     for (const quick of sizes ? [true] : [true, false]) {
       if (!quick) comparing();
-      const { found, missing } = await namesHere(files, folder, io.signal, quick);
+      const { found, missing } = await namesHere(files, folder, io.signal, quick, compared);
       if (missing > 0) throw new CliError(quick ? "model_files_missing" : "model_revision_differs", `The model folder is not the one the kit was judged with: ${fmt(missing)} of its ${fmt(files.length)} files ${missing === 1 ? "is" : "are"} not there.`, "usage",
         `Nothing was started. ${await get()}`, { data: { ...data, files: files.length, missing } });
       if (quick === sizes) return withNames(kit, found);
@@ -300,7 +364,7 @@ export async function holdModel(kit: StepKit, folder: string, io: Io, sizes = fa
   for (const f of files) {
     let sha: string;
     try {
-      sha = await fileSha(join(folder, f.path), io.signal);
+      sha = await digest(join(folder, f.path), compared, io.signal);
     } catch {
       if (io.signal?.aborted) throw cancelled();
       sha = "";
@@ -311,6 +375,7 @@ export async function holdModel(kit: StepKit, folder: string, io: Io, sizes = fa
     throw new CliError("model_revision_differs", `The model folder is not the one the kit was judged with: ${fmt(other)} of its ${fmt(files.length)} files ${other === 1 ? "is another one" : "are other ones"}.`, "usage",
       `Nothing was started. ${await get()}`, { data: { ...data, files: files.length, missing, other } });
   }
+  confirmFiles(compared);
   return kit;
 }
 export const withNames = (kit: StepKit, files: readonly Piece[]): StepKit => ({ ...kit, step: { ...kit.step, model: { ...kit.step.model, files: [...files] } } });
@@ -344,6 +409,7 @@ export interface CheckOptions { io: Io; env: Env;
   second?: readonly Piece[] | null;
   /** Whether an answer still holds for this machine, asked once no other check runs: then a look leaves the whole test's as it is. */
   holds?: Holds;
+  compared?: ReadonlyMap<string, string>;
   /** A look beside the server on this port, with the words for it and the one line that the check reads first. */
   beside?: { port: number; words: readonly string[]; input: string | null } | null;
   /** Words of the check's own beside the ones that every kit's gets. */
@@ -374,27 +440,29 @@ function keepFall(kit: StepKit, work: string, still: Holds): void {
 }
 /** This answer, if it says that the kit did not run to its end. */
 function fellIn(kit: StepKit, work: string, name: string): StepAnswer | null {
-  try { const a = readAnswer(readFileSync(join(work, name), "utf8"), ownSha(kit), kit.step.answers.grade, { replay: replayCall(kit.step) !== null }); return a.word === "candidate_failed" ? a : null; } catch { return null; }
+  try { const a = readAnswer(readFileSync(join(work, name), "utf8"), ownSha(kit), kit.step.answers.grade, { replay: replayCall(kit.step) !== null, saved: true }); return a.word === "candidate_failed" ? a : null; } catch { return null; }
 }
 
 /** Before a check starts: no older answer stands for it, no older log, and no older check in the background that ended. `keep`: a look leaves the whole test's answer, which took a GPU much longer and is what a report is made of. */
 export function forgetCheck(kit: StepKit, work: string, env: Env, look: boolean, still: Holds): void {
+  rememberMismatch(kit, env);
   const before = readDetached(kit, env), holds = still(), keep = look && holds;
   keepFall(kit, work, still);
   // What the kit did wrong beside another server is answered by a new test of its own.
-  if (besideKept(kit, env)?.verdict === "failed") for (const f of [BESIDE, BESIDE_ON]) rmSync(join(work, f), { force: true });
+  if (besideKept(kit, env)?.verdict === "failed") for (const f of [BESIDE, ASIDE + BESIDE, BESIDE_ON]) rmSync(join(work, f), { force: true });
   if (otherAnswers(kit, env) !== null && !look) rmSync(join(work, ANSWERS), { force: true });
   // A refusal of the whole test counts on until another whole test has written its answer: one that is broken off lifts nothing.
   if (!holds) rmSync(join(work, REFUSED), { force: true });
   else if (!keep) try { if (wholeNeeded(keptAt(kit, env, RESULT))) renameSync(join(work, RESULT), join(work, REFUSED)); } catch { /* None, or none that says anything. */ }
-  for (const f of [...(keep ? [] : [RESULT, RESULT + ".part"]), LOOK, LOOK + ".part", LOG, LOG_OF, ...(before && !detachedAlive(before) ? [DETACH_RECORD, DETACH_OUT] : [])]) rmSync(join(work, f), { force: true });
+  for (const f of [...(keep ? [] : [RESULT, ASIDE + RESULT, RESULT + ".part"]), LOOK, ASIDE + LOOK, LOOK + ".part", LOG, LOG_OF, ...(before && !detachedAlive(before) ? [DETACH_RECORD, DETACH_OUT] : [])]) rmSync(join(work, f), { force: true });
 }
 
 /** The same for a look beside the person's own server. It touches no answer of the other two tests. */
 export function forgetBeside(kit: StepKit, work: string, env: Env, still: Holds): void {
+  rememberMismatch(kit, env);
   const before = readDetached(kit, env);
   keepFall(kit, work, still);
-  for (const f of [BESIDE, BESIDE + ".part", BESIDE_ON, LOG, LOG_OF, ...(before && !detachedAlive(before) ? [DETACH_RECORD, DETACH_OUT] : [])]) rmSync(join(work, f), { force: true });
+  for (const f of [BESIDE, ASIDE + BESIDE, BESIDE + ".part", BESIDE_ON, LOG, LOG_OF, ...(before && !detachedAlive(before) ? [DETACH_RECORD, DETACH_OUT] : [])]) rmSync(join(work, f), { force: true });
 }
 
 /**
@@ -439,8 +507,8 @@ export interface Asked<T> {
   limitS: number;
   /** Once nothing else checks this kit, and before anything starts. */
   before(work: string): void;
-  /** While still nothing else checks it. */
-  read(text: string, work: string): T;
+  /** A refusal can exit nonzero. Before keeping any pass, require a clean exit. */
+  read(text: string, work: string, requireZero: () => void): T;
   /**
    * With examples of the person's own. What the check writes can hold a piece of them, so its log and its answer are gone at
    * every end, and nobody is sent to that log. `most`: the largest answer that is read.
@@ -450,7 +518,8 @@ export interface Asked<T> {
 
 /** Start the kit's own check, with the requests it brings. */
 export async function runCheck(kit: StepKit, model: string, o: CheckOptions): Promise<CheckRun> {
-  const { env, plain, look = false, beside = null } = o, name = beside ? BESIDE : look ? LOOK : RESULT;
+  const { env, look = false, beside = null } = o, name = beside ? BESIDE : look ? LOOK : RESULT;
+  let measured: Record<string, unknown> | undefined;
   const { got: answer, ...ran } = await startCheck(kit, model, o, {
     name, words: beside ? beside.words : look ? ["--quick"] : [], about: beside ? checkTime(kit.step, look) : timeHere(kit, look, env, o.holds ?? (() => false)), limitS: checkLimitS(kit.step, look),
     before(work) {
@@ -458,22 +527,31 @@ export async function runCheck(kit: StepKit, model: string, o: CheckOptions): Pr
       if (beside) forgetBeside(kit, work, env, still);
       else forgetCheck(kit, work, env, look, still);
       o.before?.(work, keep);
+      if (!look && existsSync(join(work, CHECK_ON))) measured = JSON.parse(readFileSync(join(work, CHECK_ON), "utf8"));
     },
-    read(text, work) {
-      const kept = join(work, name);
-      let answer: StepAnswer;
-      try {
-        answer = readAnswer(text, ownSha(kit), kit.step.answers.grade, { replay: !beside && replayCall(kit.step) !== null });
-        if (answer.quick !== look) throw unread("quick");
-      } catch (e) {
-        // A look that nobody can read says nothing, so it takes no kit out of use that the whole test passed.
-        if (look) rmSync(kept, { force: true });
-        throw e;
+    read(text, work, requireZero) {
+      const answer = readAnswer(text, ownSha(kit), kit.step.answers.grade, { replay: !beside && replayCall(kit.step) !== null });
+      if (answer.quick !== look) throw unread("quick");
+      if (answer.word === "different_answers") keepMismatch(kit, env);
+      if (passedHere(answer.verdict)) {
+        requireZero();
+        if (o.compared) confirmFiles(o.compared);
+        // Local only. The child cannot supply this member and answerFile never sends it.
+        text = JSON.stringify({ ...JSON.parse(text), clean_exit: true });
       }
-      if (plain) writeFileSync(kept, text, { mode: 0o600 });
+      if (measured) {
+        answer.measured = measured;
+        text = JSON.stringify({ ...JSON.parse(text), measured });
+      }
+      writeFileSync(join(work, name + ".part"), text, { mode: 0o600, flag: "wx" });
+      renameSync(join(work, name + ".part"), join(work, name));
       try { writeFileSync(join(work, LOG_OF), name, { mode: 0o600 }); } catch { /* Whoever reads this answer later is only not told of its log. */ }
       if (!look) rmSync(join(work, REFUSED), { force: true });
       if (name === RESULT && passedHere(answer.verdict)) for (const f of [KIT_FELL, KIT_FELL_ON]) rmSync(join(work, f), { force: true });
+      if (passedHere(answer.verdict) && (name === RESULT || (beside && kit.step.check.full_s === null))) {
+        for (const path of mismatches(kit, env)) rmSync(path, { force: true });
+        passesBack(kit, env);
+      }
       return answer;
     },
   });
@@ -493,7 +571,10 @@ export function takeAnswer(path: string, most: number): string {
 
 /** Start the kit's check and wait for its end. Nothing it started runs when this returns, or its numbers are named. */
 export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions, a: Asked<T>): Promise<{ got: T; log: string; seconds: number }> {
-  const { io, env, plain, beside = null } = o, { name, about, own: theirs } = a, work = ensureVerifyWork(kit.manifest.kit_id, env), at = plain?.home ?? work, file = join(at, name), log = theirs ? join(work, OWN_LOG) : checkLog(work);
+  const { io, env, plain, beside = null } = o, { name, about, own: theirs } = a, work = ensureVerifyWork(kit.manifest.kit_id, env), at = plain?.home ?? work, log = theirs ? join(work, OWN_LOG) : checkLog(work);
+  // A check can write before it exits. No reader of saved answers may see that file.
+  const pending = plain || theirs ? name : "pending-" + name, file = join(at, pending);
+  const discard = () => { for (const f of [file, file + ".part"]) rmSync(f, { force: true }); };
   const itsLog = theirs ? "" : `Its log: ${log}.`;
   const python = o.python ?? pythonOf(env);
   if (!python) throw noPython(kit);
@@ -502,9 +583,7 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
     // One that was ended by force could not take its own away.
     rmSync(join(work, OWN_LOG), { force: true });
     a.before(work);
-    // An answer that a check with their own examples left when it was ended by force is never read as this one's. Every other check
-    // reads its earlier answer first, since a refusal stands until another whole one, and takes it away itself.
-    if (theirs) for (const old of [file, `${file}.part`]) rmSync(old, { force: true });
+    discard();
     const second = o.second ? join(at, SECOND) : null;
     if (second) layOut(o.second!, at, second, { "config.json": kit.step.second!.config });
     const fd = openSync(log, "w", 0o600), started = performance.now(), limitMs = o.timeoutMs ?? a.limitS * 1000, mark = stepMark();
@@ -539,6 +618,7 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
     io.signal?.addEventListener("abort", pressed);
     const limit = setTimeout(() => stop("timeout"), limitMs), test = o.stopAfterMs === undefined ? undefined : setTimeout(pressed, o.stopAfterMs);
     let watch: ReturnType<typeof setInterval> | undefined, left: number[] = [];
+    let end: { code: number | null; signal: NodeJS.Signals | null };
     try {
       const words = [python, "-B", join((plain?.kit ?? kit).dir, STEP_CHECK), "--weights", model, "--out", file, "--tied", ...a.words, ...(second ? ["--second", second] : []), ...(o.more ?? [])], [first, ...rest] = plain?.words(words) ?? words;
       // Older checks still run --quick. runAnswers discards every timing they return.
@@ -546,17 +626,20 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
       const seen = { ...checkEnv(env, mark), ...(name === ANSWERS && { RIGHTNOW_ANSWERS_ONLY: "1" }),
         ...(replay && { RIGHTNOW_REPLAY_CALL: replay }), ...(o.path && { PYTHONPATH: o.path }) };
       const own = child = spawn(first!, rest, { cwd: at, env: plain?.env(seen) ?? seen, stdio: ["pipe", fd, fd], detached: true, windowsHide: true });
+      if (own.pid) gpuProgram(own.pid);
       // Held open and never written to: when this CLI is gone, however it went, the check reads its end and stops.
       own.stdin?.on("error", () => undefined);
       // The key of the person's server goes in here and nowhere else: a word of a command is for every user of a computer to read.
       if (beside?.input) own.stdin?.write(beside.input);
-      const ended = new Promise<void>((done, fail) => { own.once("exit", () => done()); own.once("error", fail); });
+      const ended = new Promise<typeof end>((done, fail) => { own.once("exit", (code, signal) => done({ code, signal })); own.once("error", fail); });
       const processes = process.platform === "linux" && own.pid ? StepProcesses.of(own.pid, mark, plain?.id) : null;
       if (processes) watch = setInterval(() => processes.look(), 2_000);
-      await ended;
+      end = await ended;
+      clearTimeout(limit);
       clearInterval(watch);
       if (processes) left = await processes.end(2_000, 30_000);
     } catch {
+      discard();
       throw new CliError("kit_step_failed", "The kit's check could not start.", "machine", `Nothing ran. ${withRuntime(kit)}`);
     } finally {
       for (const t of [limit, test, kill]) clearTimeout(t);
@@ -572,25 +655,28 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
     const held = left.length === 0 ? "" : ` ${left.length === 1 ? "Process" : "Processes"} ${left.join(", ")}, started by this check, still run and may hold the GPU. To end them: kill -9 ${left.join(" ")}`;
     const data = { ...(!theirs && { log }), ...(left.length > 0 && { still_running: left }) };
     if (why === "stopped" || why === "timeout") {
-      for (const f of [file, file + ".part"]) rmSync(f, { force: true });
+      discard();
       if (why === "timeout") throw new CliError("kit_step_timeout", `The kit's check ran past its limit of ${Math.round(limitMs / 1000)} s and was stopped.`, "machine", `${theirs ? "Nothing was kept. Give it fewer examples, or a GPU that is not in use." : itsLog}${held}`, { data });
       const e = cancelled();
       throw held ? new CliError(e.code, e.message, e.exit, `${e.hint}${held}`, { retry: false, data }) : e;
     }
+    const ended = end.signal ? `was stopped by ${end.signal}` : end.code === null ? "ended without an exit code" : `ended with exit code ${end.code}`;
+    const requireZero = () => {
+      if (end.signal || end.code !== 0) throw new CliError("kit_step_failed", `The kit's check ${ended}.`, "machine", `No result was kept. ${itsLog || "Run the check again."}${held}`, { data });
+    };
     let text: string;
     try {
-      text = plain ? plain.take(name, theirs?.most) : theirs ? takeAnswer(file, theirs.most) : readFileSync(file, "utf8");
+      text = plain ? plain.take(pending, theirs?.most) : theirs ? takeAnswer(file, theirs.most) : readFileSync(file, "utf8");
     } catch {
-      throw new CliError("verify_output_missing", "The kit's check ended without writing its result.", "machine", `Nothing was sent. ${itsLog && `${itsLog} `}Run the same check again on a GPU that is not in use.${held}`, { data });
+      throw new CliError("verify_output_missing", `The kit's check ${end.code === 0 && !end.signal ? "ended" : ended} without writing its result.`, "machine", `Nothing was sent. ${itsLog && `${itsLog} `}Run the same check again on a GPU that is not in use.${held}`, { data });
     } finally {
-      if (theirs) for (const f of [file, file + ".part"]) rmSync(f, { recursive: true, force: true });
+      discard();
     }
+    if (end.signal || end.code === null) requireZero();
     if (held) {
-      // It ended in an error, so a later read gives no result of it either.
-      rmSync(file, { force: true });
       throw new CliError("kit_step_failed", "The kit's check left programs running.", "machine", `${itsLog || "Nothing was kept."}${held}`, { data });
     }
-    const got = a.read(text, work);
+    const got = a.read(text, work, requireZero);
     if (name === ANSWERS) writeFileSync(join(work, LOG_OF), name, { mode: 0o600 });
     return { got, log, seconds: seconds() };
   }), () => new CliError("kit_busy", "A check of this kit is running already.", "refused", "Nothing was started. Read its result with --last once it has ended."));
@@ -649,13 +735,19 @@ export function withRuntime(kit: StepKit, env: Env = process.env): string {
 export const noPython = (kit: StepKit): CliError => new CliError("kit_step_failed", "No Python was found on this machine's PATH, so the kit's check was not started.", "machine", `Nothing ran. ${withRuntime(kit)}`);
 
 /** Whether the last whole test left an answer. */
-export const wholeKept = (work: string): boolean => existsSync(join(work, RESULT));
+export const wholeKept = (work: string): boolean => existsSync(keptPath(work, RESULT));
 /** Whether the last first look left an answer. */
-export const lookKept = (work: string): boolean => existsSync(join(work, LOOK));
+export const lookKept = (work: string): boolean => existsSync(keptPath(work, LOOK));
 function keptAt(kit: StepKit, env: Env, name: string): StepAnswer | null {
   let text: string;
-  try { text = readFileSync(join(ensureVerifyWork(kit.manifest.kit_id, env), name), "utf8"); } catch (e) { if (e instanceof CliError) throw forRun(e, kit.manifest.run_id); return null; }
-  const a = readAnswer(text, ownSha(kit), kit.step.answers.grade, { replay: replayCall(kit.step) !== null });
+  try { text = readFileSync(keptPath(ensureVerifyWork(kit.manifest.kit_id, env), name), "utf8"); } catch (e) { if (e instanceof CliError) throw forRun(e, kit.manifest.run_id); return null; }
+  let a: StepAnswer;
+  try { a = readAnswer(text, ownSha(kit), kit.step.answers.grade, { replay: replayCall(kit.step) !== null, saved: true }); }
+  catch (e) {
+    // An old pass counts as no result. It must not hide a new look or a standing refusal.
+    if (e instanceof CliError && e.code === "verify_not_run") return null;
+    throw e;
+  }
   if (a.quick !== (name === LOOK)) throw unread("quick");
   return a;
 }
@@ -669,8 +761,8 @@ export function originalOnlyHere(kit: StepKit, env: Env, work: string, still: Ho
     const saved = !last || last.fell ? null : last.beside ? BESIDE : last.quick ? LOOK : RESULT;
     const name = marked ? readFileSync(marker, "utf8") : saved;
     if (name !== LOOK && name !== RESULT && name !== BESIDE && name !== ANSWERS && name !== null) return null;
-    if (examples && (!name || examples.ended_ms > statSync(marked ? marker : join(work, name)).mtimeMs)) return still(examples.on) ? examples.says : null;
-    if (!name || !existsSync(join(work, name))) return null;
+    if (examples && (!name || examples.ended_ms > statSync(marked ? marker : keptPath(work, name)).mtimeMs)) return still(examples.on) ? examples.says : null;
+    if (!name || !existsSync(keptPath(work, name))) return null;
     if (name === ANSWERS) { const kept = answersKept(kit, env); return kept?.word === "kernel_silent" ? silentSays(kept) : null; }
     if (!still(name === BESIDE ? BESIDE_ON : CHECK_ON)) return null;
     const a = name === saved ? last : name === BESIDE ? besideKept(kit, env) : keptAt(kit, env, name);
@@ -692,6 +784,7 @@ export function answersKept(kit: StepKit, env: Env): AnswersLook | null {
   try {
     const o = JSON.parse(readFileSync(join(ensureVerifyWork(kit.manifest.kit_id, env), ANSWERS), "utf8")) as Record<string, unknown>, count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
     if (o.schema !== ANSWERS_SCHEMA || o.manifest_sha256 !== ownSha(kit) || typeof o.word !== "string" || (o.word !== "answers_held" && o.word !== "unknown" && !Object.hasOwn(WORDS, o.word)) || !count(o.seconds)) return null;
+    if (o.word === "answers_held" && !cleanEnd(o)) return null;
     if (o.replayed === true && (!count(o.asked) || !o.asked || !replayCall(kit.step))) return null;
     if (count(o.outside) && (!count(o.asked) || o.outside > o.asked)) return null;
     return { word: o.word, seconds: o.seconds, asked: count(o.asked) ? o.asked : null, outside: count(o.outside) ? o.outside : null,
@@ -705,13 +798,14 @@ function otherAnswers(kit: StepKit, env: Env): StepAnswer | null {
 }
 /** Before such a look: its own older answer and what an ended check left. It touches no answer of the kit's own tests. */
 export function forgetAnswers(kit: StepKit, work: string, env: Env): void {
+  rememberMismatch(kit, env);
   const before = readDetached(kit, env);
   for (const f of [ANSWERS, ANSWERS + ".part", LOG, LOG_OF, ...(before && !detachedAlive(before) ? [DETACH_RECORD, DETACH_OUT] : [])]) rmSync(join(work, f), { force: true });
 }
 /** The last look beside the person's own server, or null: none, or one of which nobody knows beside what it was. */
 export function besideKept(kit: StepKit, env: Env): StepAnswer | null {
   try {
-    const work = ensureVerifyWork(kit.manifest.kit_id, env), on = JSON.parse(readFileSync(join(work, BESIDE_ON), "utf8")) as { port?: unknown; started_ms?: unknown }, a = readAnswer(readFileSync(join(work, BESIDE), "utf8"), ownSha(kit), kit.step.answers.grade);
+    const work = ensureVerifyWork(kit.manifest.kit_id, env), on = JSON.parse(readFileSync(join(work, BESIDE_ON), "utf8")) as { port?: unknown; started_ms?: unknown }, a = readAnswer(readFileSync(keptPath(work, BESIDE), "utf8"), ownSha(kit), kit.step.answers.grade, { saved: true });
     return a.quick && typeof on.port === "number" && typeof on.started_ms === "number" ? { ...a, beside: { port: on.port, started_ms: on.started_ms } } : null;
   } catch { return null; }
 }
@@ -727,9 +821,19 @@ export function besideKept(kit: StepKit, env: Env): StepAnswer | null {
  * word about the kit is marked, so that nobody starts it by a yes of their own.
  */
 export function lastAnswer(kit: StepKit, env: Env): StepAnswer | null {
-  if (kit.step.check.full_s === null) return besideKept(kit, env);
-  const a = ofTheTwo(kit, env), b = passedHere(a?.verdict) ? besideKept(kit, env) : null;
+  const locked = mismatchHere(kit, env);
+  const refusal: StepAnswer = { quick: true, seconds: 0, word: "different_answers", verdict: "failed",
+    gain_at_least: null, gain_middle: null, settings_gain: null, asked: null, outside: null, file: { manifest_sha256: ownSha(kit), started_epoch: 0 } };
+  if (!existsSync(verifyWork(kit.manifest.kit_id, env))) return locked ? refusal : null;
+  if (kit.step.check.full_s === null) {
+    const beside = besideKept(kit, env);
+    return locked && beside?.word !== "different_answers" ? refusal : beside;
+  }
+  let a: StepAnswer | null;
+  try { a = ofTheTwo(kit, env); } catch (e) { if (locked) return refusal; throw e; }
+  const b = passedHere(a?.verdict) ? besideKept(kit, env) : null;
   const now = b?.verdict === "failed" ? b : (passedHere(a?.verdict) || a === null || silent(a) ? otherAnswers(kit, env) : null) ?? a, says = now !== null && !passedHere(now.verdict);
+  if (locked && now?.word !== "different_answers") return refusal;
   if (says && !silent(now)) return now;
   const fell = fellIn(kit, ensureVerifyWork(kit.manifest.kit_id, env), KIT_FELL);
   if (fell === null) return now;

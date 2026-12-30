@@ -1,5 +1,6 @@
 import type { Command } from "./commands.ts";
 import { usage } from "./core/errors.ts";
+import type { Result } from "./core/output.ts";
 import { RUN_ONLY_PARAMS } from "./core/run-only.ts";
 import { GPU_WORDS } from "./list-words.ts";
 import { COMPARISON_FLAGS } from "./remote.ts";
@@ -23,6 +24,20 @@ export const SWITCH_ON = {
 /** PowerShell loads a file, so the script is saved first, in the person's own folder. */
 const SAVED = "$HOME\\rightnow-completion.ps1";
 export const POWERSHELL_ON = [`rightnow completion powershell --human > ${SAVED}`, `. ${SAVED}`] as const;
+
+/** A first installation already records what was added. A repeat, preview or unfinished sign-in gets no hint. */
+export function afterSetup(result: Result, env: Record<string, string | undefined> = process.env, platform: string = process.platform): Result {
+  type Entry = { state: string };
+  const d = result.data as { agents?: Entry[]; skill?: Entry; signed_in?: boolean; dry_run?: boolean; other_workspace?: boolean; workspace_unverified?: boolean; path_notice?: string[] };
+  if ((result.exit && result.exit !== "ok") || !d.signed_in || d.dry_run || d.other_workspace || d.workspace_unverified || d.path_notice) return result;
+  const entries = d.agents ?? (d.skill ? [d.skill] : []);
+  if (!entries.some(e => e.state === "added") || entries.some(e => e.state === "already" || e.state === "updated")) return result;
+  const shell = env.SHELL?.split(/[\\/]/).at(-1)?.toLowerCase().replace(/\.exe$/, "") ??
+    (platform === "win32" ? (env.MSYSTEM ? "bash" : "powershell") : "");
+  const line = shell === "bash" || shell === "zsh" || shell === "fish" ? SWITCH_ON[shell]
+    : shell === "powershell" || shell === "pwsh" ? "rightnow completion powershell --help" : "rightnow help completion --all";
+  return { ...result, tail: [...(result.tail ?? []), `For tab completion, run ${line}`] };
+}
 /** What keeps it for every new window, typed once. The person's own shell writes its file, never this program. */
 export const KEEP_ON: Readonly<Record<(typeof SHELLS)[number], readonly string[]>> = {
   bash: [`echo '${SWITCH_ON.bash}' >> ~/.bashrc`],

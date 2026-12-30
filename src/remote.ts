@@ -1,15 +1,15 @@
 import { changedOnPage, changedSay, linkNotice, linkReview, runNotice, runReview } from "./start-review.ts";
-import { endedSay as endedPressSay, hostedStart, newStartAttempt, OPENING_PAGE, openingSay, PAYMENT_PAGE, pendingStart, readRegisteredStart, registeredStart, startAskDigest, startRef, stoppedBeforeStart, validStartAttempt, WORKS_SAY, type EndedWhy, type Opening, type StartRead } from "./start-return.ts";
+import { endedSay as endedPressSay, hostedStart, newStartAttempt, OPENING_PAGE, openingSay, PAYMENT_PAGE, pendingStart, readRegisteredStart, registeredStart, startAskDigest as publicStartDigest, startRef, stoppedBeforeStart, validStartAttempt, WORKS_SAY, type EndedWhy, type Opening, type StartRead } from "./start-return.ts";
 import { addressOf, differs, keepPage, openPages, registeredPage, type OpenPage } from "./open-pages.ts";
 import { besideOriginal } from "./original-settings.ts";
 import { chosenCopy, COPY_GONE, COPY_QUESTION, copyFlags, copyIsGone, copyLeads, MAKE_COPY, measuredCopy, olderFiles, readCopy, takesCopy, type ConvertedCopy, type MeasuredCopy } from "./converted-copy.ts";
 import { copyTaken, noteCopyTaken } from "./copy-taken.ts";
 import { settingsCopy } from "./better-settings.ts";
-import { activeProfile } from "./profiles/context.ts";
-import { personalTerminal, personHere, PROFILE_CHOSE } from "./profiles/profiles.ts";
+import { activeProfile, noteWorkspace, typedProfile } from "./profiles/context.ts";
+import { copyParsed, personalTerminal, personHere, PROFILE_CHOSE } from "./profiles/profiles.ts";
 import { FIRST_THERE, kitLengths, lendLonger, lentNeeds, lentPressSay, lentShortSay, ownTakes, readCardHours, readLentShort, readReads, type CardHours, type LentShort, type Reads } from "./core/own-takes.ts";
-import { asTaken, chooseGpus, gpuForm, lendLine, lendsHere, lendsOne, ownStops, linkHours, onTheirSpot, openOnTheirs, OURS, ownRoadHere, saysSpot, spotBody, spotOf, stopFirst, unlistedGuide, type Spot } from "./place.ts";
-import { RESUME_PARAMS, resumableRead, saveConfirmedRun } from "./profiles/run-resume.ts";
+import { asTaken, chooseGpus, gpuForm, isHere, lendLine, lendsHere, lendsOne, ownStops, linkHours, onTheirSpot, openOnTheirs, OURS, OURS_HELP, ownRoadHere, placeSwitches, saysSpot, spotBody, spotOf, typedSpot, unplaced, stopFirst, unlistedGuide, type Spot } from "./place.ts";
+import { RESUME_PARAMS, confirmResume, offerResume, resumedRun, resumableRead, saveConfirmedRun } from "./profiles/run-resume.ts";
 import { spawn } from "node:child_process";
 import { LOGIN_DETAILS } from "./agent/text.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -25,7 +25,7 @@ import { END_SESSION_URL, ERRORS, retrySafe, START_CLOSED } from "./core/codes.t
 import { signIn } from "./core/human.ts";
 import { keepHandles } from "./core/own-handles.ts";
 import { hfThere } from "./core/packages.ts";
-import { GB } from "./core/size.ts";
+import { GB, gpuMemoryGiB } from "./core/size.ts";
 import type { Env, Stands } from "./auth/session.ts";
 import type { BrowserPending } from "./auth/store.ts";
 import { agentLabel, codeHere, defaultLabel, holdsOrderScope, LABEL, loginRetry, pendingHere, PLAIN_SCOPE, poll, signInEnded, spentHere, start, type LoginChoice, type Polled, type SignInScope } from "./auth/login.ts";
@@ -56,22 +56,23 @@ import { beforeCheck, closedWord, forgetList, refuseUnknown, refuseUnlisted, rem
 import { PREFERENCES } from "./job/job.ts";
 import { GPU_WORDS, listNames, NAMES_MS } from "./list-words.ts";
 import { becauseStep, noAction, onlyPage, readBecause, type Because, withCheck, withPage } from "./because.ts";
-import { type Says, type Face, type KitWaits, type No, endFace, endFact, explained, endNext, kitWaits, needsRecord, noData, noSays, ofAgent, PAGE_SAYS, readNo, RECORDS_NEWER, refusalFace, sentences, withoutFile } from "./one-face.ts";
+import { type Says, type Face, type KitWaits, type No, endFace, endFact, explained, endNext, kitWaits, needsRecord, noData, noSays, PAGE_SAYS, readNo, RECORDS_NEWER, refusalFace, sentences, withoutFile } from "./one-face.ts";
 import { CHECKED_STEP, checkedError, checkedOf, hasMemory, hasNo, readChecks, specificFit, type CheckedRow } from "./checked.ts";
-import { noteNewest } from "./newer.ts";
+import { newerKnown, noteNewest } from "./newer.ts";
+import { besideRenewal, renewal } from "./renew.ts";
 import { ANSWER_RULES, askRule, answersFor, answersHeldRows, answersHeldSay, answersName, answersSay, readAnswers, readAnswersHeld, ruleSays, rulesOf, withAnswers, type AnswerRule, type AnswersHeld, type AnswersOffer } from "./answers.ts";
 import { cardFacts, handedText, measuredOf, parseWhy, preparedBody, readShown, shownText, WHY, withPrepared, type Measured, type Shown } from "./prepared.ts";
 import { backOnly, backWord, MOST_FIXED, MOST_FIXED_THEIRS, moneyBack, moneyNote, noGainReturns } from "./money-back.ts";
 import { asNamed, clauseOf, exactFact, exactStep, MODEL_STEP, whyExact, type WhyExact } from "./why-exact.ts";
 import { isFileCause, LARGER_GPUS, leftOut, originalFacts, originalStep, originalTooLarge, readPackedOf, type PackedOf, whoseOriginal } from "./packed-copy.ts";
-import { hasRunDetail, runSettings as compareRunSettings } from "./core/run-settings.ts";
+import { checkRunFiles, fileSelection, hasRunDetail, selectedFiles, runSettings as compareRunSettings } from "./core/run-settings.ts";
 import { GPU_KIND, gpuName, fitWords, targetSaidWords, askFlags, atMostCents, atMostData, candidatesOf, longGpuChoices, candidateWords, countedStep, refuseLocalBench, holdsWords, kitLine, ownFirst, PLACES, placeRows, readPlaces, wayWords, type Place, type PlaceFact, MAX_ORDER_CHOICES, NOT_YET, NOT_YET_REPOSITORY, notYetNext, notYetWords, oneJobAsk, oneJobRows, orderBody, RANGE_ONLY, outputAdvice, readCandidates, readQuote, readRunOneJob, runOneJobLines, TARGET_MS_MAX, targetOf, unnamedGpu, type Candidate, type RunOneJob, type Target, targetWords, utcWords } from "./one-job.ts";
 import { keychainUnread, store, withOneUser } from "./auth/store.ts";
 import { processStartedMs } from "./auth/winsec.ts";
 import type { Command } from "./commands.ts";
 import { readTries, triesSaid } from "./run-tries.ts";
 import { bool, KIT_RUN_SELECTION_HINT, num, only, parse, req, requireRunId, requireRunSelection, isRunPart, LAST_RUN, RUN_PLACEHOLDER, RUN_SELECTION_HINT, STATUS_SELECTION_HINT, str, type Parsed } from "./core/args.ts";
-import { blocksRetry, CliError, EXIT, isRunMismatch, OPTIMIZATIONS_PAGE, PRICING_TEXT, reportTo, runPage, signedOut as signedOutLine, supportPage, usage, type ExitName } from "./core/errors.ts";
+import { blocksRetry, CliError, EXIT, isRunMismatch, OPTIMIZATIONS_PAGE, PRICING_TEXT, reportTo, runPage, signedOut as signedOutLine, supportPage, UnreadReply, usage, type ExitName } from "./core/errors.ts";
 import { pathArg, positional } from "./core/files.ts";
 import { STILL_ASKING_MS } from "./core/slow.ts";
 import { aboutStart, approveInBrowser, approveTerminal, pendingStep, unseenStep, FETCHES_MODEL, FIND_PRESS, lostStart, NO_RETURN, orderPage, pay, runUntilDone, startPageSay, suppliedOrderPage, TEST_DATA, type OwnerPress } from "./core/human.ts";
@@ -81,10 +82,10 @@ import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { answersWith, goalSays, MODEL_KINDS, type AnswersWith, type ModelKind } from "./goal-words.ts";
 import { deviceLabel, knownCardAs, otherSpellings, sized, spelledAs, typedKind, writtenAlike } from "./gpu-spelling.ts";
 import { allWorking, freeNumbers, gpuKinds, gpuLines, gpuList, gpusNamed, hidesGpus, hidesSays, homeFreeBytes, NONE_FREE, numbersWords, readGpus, selectedGpu, typeOf, unreadAdvice, unreadData, type Gpu, type GpuUse } from "./machine/doctor.ts";
-import { ALL_GPUS, closedToday, freeMemory, sharedGpuFile, startsHere, systemHere, WSL_ROAD, type Closed } from "./own/able.ts";
+import { ALL_GPUS, RENT_GPU, closedToday, freeMemory, sharedGpuFile, startsHere, systemHere, WSL_ROAD, type Closed } from "./own/able.ts";
 import { foldersOpen, lentBeside, keepsRunHere, offerEndsHere, offeredCard, ownCommand, ownRefusesToday, someLook, standsHere, standsRefused, unusedEndsHere } from "./own/road.ts";
-import { approveLines, asTask, awayLine, awayStep, beforeStart, checkedLines, checkedRefusal, event, fitHint, fitsAnswer, fmt, GPU_MACHINE, humanLines, humanLoginLine, humanWaitLine, MCP_CALL_WAIT_S, NEWS_EXIT, nextLine, nextStep, ownLine, personHint, personsScreen, selfArgv, table, terminalWidth, waitFor, type Human, type Io, type Next, type Result } from "./core/output.ts";
-import { colourOn, dimLine, marks, paintLines, rows, type RunSign } from "./core/style.ts";
+import { PAID_START, approveLines, asTask, awayLine, awayStep, beforeStart, checkedLines, checkedRefusal, event, fitHint, fitsAnswer, fmt, GPU_MACHINE, humanLines, humanLoginLine, humanWaitLine, MCP_CALL_WAIT_S, NEWS_EXIT, nextLine, nextStep, ownLine, personHint, personsScreen, selfArgv, table, terminalWidth, waitFor, type Human, type Io, type Next, type Result } from "./core/output.ts";
+import { colourOn, dimLine, marks, paintLines, quietOn, rows, type RunSign } from "./core/style.ts";
 import { runsList, untilTime, type ListShown } from "./runs-list.ts";
 import { createHome, readHome } from "./kit/home.ts";
 import { ID } from "./kit/manifest.ts";
@@ -97,9 +98,9 @@ import { agentGainMissing, bestParts, differ, GAIN_HELD, GAIN_UNREAD, NO_KIT_GAI
 import { nowUtc } from "./trace/trace.ts";
 import { BUSY, CTRL_C, liveLine, motionOn, type LiveLine, type LiveTerminal, type Ticker } from "./core/live.ts";
 import { monoOf, onWhen, realClock, shortTime, sleep, span, unnamedPause, whenHere, type WaitClock } from "./core/clock.ts";
-import type { Answer, Call } from "./api/client.ts";
+import { DEFAULT_TIMEOUT_MS, remainingPause, waitUntil, watchReads, type Answer, type Call } from "./api/client.ts";
 import { Early } from "./api/early.ts";
-import { backLine, logsStep, lostLine, pageFrom, passing, readEvent, restartLine, runClock, trackAttempts, RECONNECT_FIRST_MS, RECONNECT_GIVE_UP_MS, RECONNECT_MAX_MS, RUN_STAGES, RUN_STATUSES, RUN_STEPS, type RunEvent } from "./logs/logs.ts";
+import { backLine, logsStep, lostLine, openingWatch, pageFrom, passing, readEvent, reconnectMs, restartLine, runClock, trackAttempts, RECONNECT_GIVE_UP_MS, RUN_STAGES, RUN_STATUSES, RUN_STEPS, type RunEvent } from "./logs/logs.ts";
 import { LOOK_HEAD, LOOKING, lookLines, missingLine, OUR_END_HEAD, OUR_END_PAGE, ourEndLines, ourEndNext, ourEndWords, OWN_NO_RESULT_SAID, readOurEnd, readOurLook, readOwnNoResult, OUR_END_BACK, OUR_END_NAME, type OurEnd, type OurLook, type OwnNoResult } from "./run-look.ts";
 import { ATTEMPT_LOST, atWorkFigures, bestRows, END_NAMES, FAILED_END_REASONS, freeSettings, IN_LINE_AGAIN, LIVE_NO_GAIN_WHY, liveEnd, noGainWords, orderEnd, quietNote, PACKS_NOW, OUTPUTS_IDENTICAL, OUTPUTS_TINY, readBest, readEndName, readRunLive, runLiveLines, stagePhrase, stopNote, triedSaid, untriedEnd, wholeBack, whyNote, withIdenticalMeans, cutWords, type EndName, type LiveBest, type LiveSay, type RunLive } from "./run-live.ts";
 import { checksFiles, onOwnMachine, OWN_STATE_WORDS, ownEnd, ownEndUnsaid, ownLastSay, ownMove, ownNeverBegan, ownRunSay, ownStateWord, lastLookSay, readLastLook, readOwnRun, type LastLook, type OwnRun } from "./run-own.ts";
@@ -109,8 +110,11 @@ import { beyondWords } from "./run-why.ts";
 import { laterSeen, NO_STEP, nextStepSeen, stepAdvice, stepLive, stepOfPage, stepSays, stepTimeOf, usualPhrase, type StepSeen, type StepTime, type UsualMinutes, type UsualStep } from "./run-usual.ts";
 import { lineAdvice, lineSays } from "./run-line.ts";
 import { triedSays } from "./run-tried.ts";
-import { AGENT_HEADS, CHECK_NOT_PASSED, OTHER, agentGainSays, agentNow, endWords as agentEndWords, gainOnTheirs, NOTHING_PASSED, originalSays, readAgentEnd, readAgentGain, readCannotStart, readSlowLine, OTHER_RULE, TRY_ANOTHER, UNPACKED, UNPACKED_LINE, UNTRIED, SAME, needsAnother, withoutWhy, workSays, workStep, nothingTried, leastSays, type AgentEnd, type AgentGain, type CannotStart, type EndWords, type WorkStep } from "./run-agent.ts";
+import { AGENT_HEADS, assessment, endOnPage, OTHER, agentGainSays, agentNow, endWords as agentEndWords, gainOnTheirs, originalSays, readAgentEnd, readAgentGain, readCannotStart, readSlowLine, OTHER_RULE, TRY_ANOTHER, UNTRIED, SAME, needsAnother, withoutWhy, workSays, workStep, nothingTried, leastSays, type AgentEnd, type AgentGain, type CannotStart, type EndWords, type WorkStep } from "./run-agent.ts";
 import { skillInPlace, skillOlder, SKILL_DIFF, type InstalledSkill } from "./setup/agent.ts";
+
+/** Set only in a release that keeps lending shut (scripts/targets.ts). */
+declare const OWN_ROAD_LEFT_OUT: true | undefined;
 
 export { runUntilDone };
 
@@ -137,7 +141,7 @@ const ALIKE_SHOWN = 5;
  * alike, or none, name no run. `acts`: the command ends a run or fetches a kit. There the newest run counts only for a person
  * at their own terminal, because somebody else in the workspace may have started one since the caller last looked.
  */
-export async function wholeRunId(typed: string, io: Io, acts = false): Promise<string> {
+export async function wholeRunId(typed: string, io: Io, acts = false, watch = false, limit?: { end: number; again?: Next }): Promise<string> {
   if (kitKeySet(process.env) || !isRunPart(typed)) return typed;
   const newest = typed === LAST_RUN, list = [nextStep(["runs"], null)], where = "`rightnow runs --json` lists them (data.items[].id).";
   if (newest && acts && !personHere(io, process.env)) {
@@ -145,10 +149,25 @@ export async function wholeRunId(typed: string, io: Io, acts = false): Promise<s
       `Somebody else in the workspace may have started a run meanwhile. Give the ID of the run that is meant. ${where}`, { next: list }),
       { person: `Somebody else in your workspace may have started a run meanwhile.\nTake the ID of the run you mean:\n${ownLine("runs")}` });
   }
-  const session = await current(), found: RunRow[] = [];
+  // Sign-in and every list page spend the same time as the read they lead to.
+  const now = monoOf(realClock);
+  const lookup = async <T>(read: (signal?: AbortSignal) => Promise<T>): Promise<T> => {
+    if (!limit) return read(io.signal);
+    const left = limit.end - now();
+    const result = left > 0 && !io.signal?.aborted ? await within(read, left, io.signal) : LATE;
+    if (result === LATE || now() >= limit.end) throw waitExpired(limit.again);
+    return result;
+  };
+  const session = await lookup(() => current()), found: RunRow[] = [];
+  const opening = watch && !acts && io.waitCapS === undefined ? openingWatch(io) : undefined;
   let after: string | undefined, unread = false;
   for (let page = 0; page < 5; page++) {
-    const { all, cursor } = await readRunPage(session, after, io.signal);
+    const get = (signal?: AbortSignal) => readRunPage(session, after, signal);
+    const { all, cursor } = !opening ? await lookup(get) : (await watchReads(true, () => opening.read(() => firstGet({
+      until: saidHere(io) ? Infinity : monoOf(realClock)() + RECONNECT_GIVE_UP_MS, again: list[0]!,
+      signal: io.signal, watch: true, onLost: opening.lost,
+    }, get)))).first;
+    opening?.back();
     found.push(...(newest ? all.sort(newestFirst).slice(0, 1) : all.filter(x => x.id.startsWith(typed))));
     // A prefix can also match another run on an older page.
     unread = !newest && !!cursor;
@@ -196,7 +215,7 @@ export async function sendUnlessStopped<T>(session: Session, io: Io, c: Omit<Cal
   { sameSignIn }: { sameSignIn?: () => void } = {}): Promise<Answer<T>> {
   const go = (): void => {
     if (!io.signal?.aborted) return;
-    throw new CliError("call_cancelled", "The call was cancelled before its request was sent. Nothing was sent.", "stopped", ERRORS.call_cancelled.next);
+    throw new CliError("call_cancelled", "The call was cancelled before its request was sent.", "stopped", ERRORS.call_cancelled.next);
   };
   // A call already cancelled starts no refresh either.
   go();
@@ -356,6 +375,7 @@ export interface Catalog {
   readonly ownCards?: ReadonlySet<string>;
   /** The same names as RightNow writes them, by those words. */
   readonly ownBoards?: ReadonlyMap<string, string>;
+  readonly boardKinds?: readonly { card: string; maker: string; kind: string }[];
   /** A run on a person's own computer may start on a card that is on no list. */
   readonly anyOwnCard?: true;
   /** A recording is kept beside a GPU of no list too. This version can't make one there (one-face.ts RECORDS_NEWER). */
@@ -379,6 +399,7 @@ export interface Catalog {
   readonly halfPrecision?: true;
   /** A check takes the place of the run beside its purpose. Absent where RightNow does not say so. */
   checkRunsOn?: true;
+  checkAnswers?: true;
   /** How many models of one program an order holds. Absent where RightNow takes no list of models. */
   modelsMost?: number;
   /** A check takes the record of a real call. Absent where RightNow does not say so. */
@@ -491,21 +512,26 @@ function readOffered(v: unknown): Catalog {
   }
   const offered = Array.isArray(o.preferences) ? o.preferences : [];
   const boards = new Map<string, string>(), rowsOwn = cardRows(o.own_cards), own = rowsOwn.map(({ row, ...start }) => { boards.set(start.card, plainCard(String(row.chip))); return start; }), named = own.map(row => row.card);
+  const boardKinds = rowsOwn.flatMap(({ card, row }) => {
+    const kind = row.gpu_kind ?? row.kind, maker = row.maker ?? row.vendor ?? gpus.find(g => g.kind === kind)?.vendor;
+    return typeof maker === "string" && typeof kind === "string" && gpus.some(g => g.kind === kind && (!g.vendor || g.vendor === maker))
+      ? [{ card, maker, kind }] : [];
+  });
   const last = rowsOwn.map(({ row, ...start }) => ({ ...start, last: kitLastStart(row.first_start) }));
   return { gpus, preferences: [...new Set(offered.filter((p): p is string => typeof p === "string" && PREFERENCE_WORD.test(p)))].slice(0, 16),
-    ...(o.outputs !== undefined && { outputs: outputLimits(o.outputs) }), ...(o.record_any_card === true && { recordAnyCard: true as const }), ...((f => f?.length && { focus: f })(readFocusOffer(o.focus_offered))), ...((most => most !== undefined && { sizesMost: most })(readSizesMost(o.sizes_most))), ...((most => most !== undefined && { ownSizesMost: most })(ownSizesMost(o))), ...mostIn(o), ...(named.length && { ownCards: new Set(named), ownBoards: boards }), ...(o.any_own_card === true && { anyOwnCard: true as const }), ...(startsHere(o.own_twin_computers) && { firstHere: true as const }), ...(own.some(row => row.counts) && { ownStarts: own }), ...(last.some(row => row.last) && { ownLast: last }), ...(o.lend_one === true && { lendOne: true as const }),
+    ...(o.outputs !== undefined && { outputs: outputLimits(o.outputs) }), ...(o.record_any_card === true && { recordAnyCard: true as const }), ...((f => f?.length && { focus: f })(readFocusOffer(o.focus_offered))), ...((most => most !== undefined && { sizesMost: most })(readSizesMost(o.sizes_most))), ...((most => most !== undefined && { ownSizesMost: most })(ownSizesMost(o))), ...mostIn(o), ...(boardKinds.length && { boardKinds }), ...(named.length && { ownCards: new Set(named), ownBoards: boards }), ...(o.any_own_card === true && { anyOwnCard: true as const }), ...(startsHere(o.own_twin_computers) && { firstHere: true as const }), ...(own.some(row => row.counts) && { ownStarts: own }), ...(last.some(row => row.last) && { ownLast: last }), ...(o.lend_one === true && { lendOne: true as const }),
     ...(o.takes_model_here !== undefined && ownCommand()?.takesModelHere(o) && { takesModelHere: true as const }),
-    ...(o.takes_target === true && { takesTarget: true as const }), ...(o.check_runs_on === true && { checkRunsOn: true as const }), ...(o.start_prepared === true && { startPrepared: true as const }), ...(o.shared_card === true && { sharedCard: true as const }), ...(o.half_precision === true && { halfPrecision: true as const }), ...((now => Object.keys(now).length && { startsNow: now })(readStartsNow(o))), suppliedVendors };
+    ...(o.takes_target === true && { takesTarget: true as const }), ...((o.takes_answers === true || o.check_answers === true) && { checkAnswers: true as const }), ...(o.check_runs_on === true && { checkRunsOn: true as const }), ...(o.start_prepared === true && { startPrepared: true as const }), ...(o.shared_card === true && { sharedCard: true as const }), ...(o.half_precision === true && { halfPrecision: true as const }), ...((now => Object.keys(now).length && { startsNow: now })(readStartsNow(o))), suppliedVendors };
 }
 
 /** The list as `catalog` prints it, or its refusal: an answer that holds none of it was not read, which is not "none listed". */
 function listOf(body: unknown): Catalog {
   const o = objects([body])[0] ?? {};
-  if (!Array.isArray(o.gpus) && !Array.isArray(o.preferences)) throw new CliError("server", "RightNow answered, but its list of what can start could not be read.", "network", "Wait a minute, then run the same command again.");
+  if (!Array.isArray(o.gpus) && !Array.isArray(o.preferences)) throw new UnreadReply("catalog", "RightNow answered, but its list of what can start could not be read.", "Wait a minute, then run the same command again.");
   return readCatalog(body);
 }
 /** The list that a command read, with its sign-in and its moment. One command asks for it once: only after a longer wait may it be another. */
-const JUST_READ = new WeakMap<Session, { list: Catalog; creds: Session["creds"]; at: number }>();
+const JUST_READ = new WeakMap<Session, { list?: Catalog; creds: Session["creds"]; at: number }>();
 export const A_MOMENT_MS = 15_000;
 export const justRead = (session: Session, now = performance.now()): Catalog | undefined => {
   const read = JUST_READ.get(session);
@@ -541,6 +567,9 @@ function listAtHand(most?: number, own = false): Catalog | null {
 /** The list beside a check, or null where it could not be read. One that this command read a moment ago is the answer. */
 const listOnce = async (session: Session, sameSignIn: () => void, signal?: AbortSignal): Promise<Catalog | null> => {
   try {
+    // A permission refusal for this sign-in cannot be fixed by another optional read.
+    const previous = JUST_READ.get(session);
+    if (previous && !previous.list && previous.creds === session.creds && performance.now() - previous.at < A_MOMENT_MS) return null;
     const read = justRead(session);
     if (read) sameSignIn();
     return read ?? await readCatalogOf(session, signal, { ...LIST_BESIDE, beforeSend: sameSignIn });
@@ -550,6 +579,14 @@ const listOnce = async (session: Session, sameSignIn: () => void, signal?: Abort
 /** Whether this RightNow takes the place in a check, as its catalog says. A list that could not be read is no answer, so it is asked again,
  * once at once: without it a check of the person's own GPUs would be one of RightNow's. */
 const PLACE_LIST = new WeakMap<Session, Catalog>();
+const ANSWERED = new WeakSet<Session>();
+export function checkWithAnswers(body: Record<string, unknown>, wish: unknown, takes: boolean): Record<string, unknown> {
+  const rule = ANSWER_RULES.find(r => r === wish);
+  if (takes && rule && body.outputs === undefined) return { ...body, answers: rule };
+  if (!("answers" in body)) return body;
+  const { answers: _answers, ...rest } = body;
+  return rest;
+}
 /** It was asked for once already, before the check, and did not come. */
 const LIST_MISSED = new WeakSet<Session>();
 async function takesPlace(session: Session, sameSignIn: () => void, signal?: AbortSignal): Promise<boolean> {
@@ -559,17 +596,22 @@ async function takesPlace(session: Session, sameSignIn: () => void, signal?: Abo
   return list?.checkRunsOn === true;
 }
 
-/** `oursOpen`: GPUs that RightNow rents start this very run today. Only this answer may name them as another way. `weRent`: this answer says that RightNow rents this kind of GPU, whether a run starts there today or not. */
-type PlaceAnswer = Answer<Record<string, unknown>> & { oursOpen?: true; weRent?: true; update?: OwnUpdate };
+/** Whether a first start on matching hardware needs a separate explanation. */
+type PlaceAnswer = Answer<Record<string, unknown>> & { weRent?: true; update?: OwnUpdate };
 /** RightNow's words for a model whose files it could not read this time. They are true of every place. */
 export const MODEL_UNREAD: ReadonlySet<unknown> = new Set(["hub_unanswered", "listing_unread", "unreadable", "size_unknown"]);
 /**
  * The check of one place. An ask for GPUs that RightNow rents goes out and comes back as ever. One for the person's own GPUs
  * comes back as an answer about those alone: an answer about anything else would be a total for GPUs that they did not ask about.
  */
-async function checkAt(session: Session, spot: Spot, body: Record<string, unknown>, sameSignIn: () => void, signal?: AbortSignal, /** What takesPlace said right before, where the list was needed for the GPU's name too: it is not asked twice. */ said?: boolean, /** What is left of a wait that this check is a look of: no pause for another try is longer. */ left?: () => number, /** The asked line names the record of a real call, also where this body leaves it out. */ recorded = false): Promise<PlaceAnswer> {
+async function checkAt(session: Session, spot: Spot, body: Record<string, unknown>, sameSignIn: () => void, signal?: AbortSignal, /** What takesPlace said right before, where the list was needed for the GPU's name too: it is not asked twice. */ said?: boolean, /** What is left of a wait that this check is a look of: no pause for another try is longer. */ left?: () => number, /** The asked line names the record of a real call, also where this body leaves it out. */ recorded = false, wish?: unknown): Promise<PlaceAnswer> {
   const takes = !!RECORD.folder(body) || (said ?? (body.runs_on !== undefined && await takesPlace(session, sameSignIn, signal)));
-  const r = RECORD.heard(body, await authed<Record<string, unknown>>(session, { method: "POST", path: "/check", body: asTaken(body, takes), signal, ...(left && { retryWindow: { left, signal } }), ...RECORD.pass(body) }, sameSignIn));
+  const takesRule = wish !== undefined && body.outputs === undefined && (ANSWERED.has(session) ||
+    (PLACE_LIST.get(session) ?? justRead(session) ?? await listOnce(session, sameSignIn, signal))?.checkAnswers === true);
+  const sends = checkWithAnswers(asTaken(body, takes), wish, takesRule);
+  const r = RECORD.heard(body, await authed<Record<string, unknown>>(session, { method: "POST", path: "/check", body: sends, signal, ...(left && { retryWindow: { left, signal } }), ...RECORD.pass(body) }, sameSignIn));
+  noteNewest(r.body);
+  if (ANSWER_RULES.some(rule => rule === r.body?.answers)) ANSWERED.add(session);
   const asked = body.hf_repo, answer = r.body?.model;
   if (typeof asked === "string" && !r.body?.open_order_id) {
     if (singleName(asked) && (spot.runs_on === "theirs" || r.body?.start_open === true) && !(typeof answer === "string" && isModelId(answer))) throw nameNeeded(asked);
@@ -580,7 +622,9 @@ async function checkAt(session: Session, spot: Spot, body: Record<string, unknow
   const update = ownUpdate(r.body ?? {}, spot.runs_on === "theirs");
   if (spot.runs_on === "ours") return update ? { ...r, update } : r;
   // What stops the model itself is true for every place. Such an answer has no place and no figure.
-  const raw = r.body ?? {}, { why, checked } = readCheck(raw), named = typeof body.runs_on === "string", places = readPlaces(raw.places);
+  const raw = r.body ?? {}, { why, checked, open_order_id } = readCheck(raw), named = typeof body.runs_on === "string", places = readPlaces(raw.places);
+  // An existing order has its own place. No new Start or offer follows this answer.
+  if (open_order_id) return r;
   const stopped = raw.places == null && why !== null && !BY_GPU_WHY.includes(why) && atMostCents(readQuote(raw.quote_v2 ?? raw.quote), runPrice(raw)) === null;
   // Nobody read the model this time, so nobody looked at a place either: that is said, and never that the road to their GPUs is shut.
   const unread = raw.places == null && (copyLeads(raw) || (olderFiles(raw) && body.converted_copy !== undefined) || MODEL_UNREAD.has(raw.why_exact) || MODEL_UNREAD.has(raw.not_yet)) && atMostCents(readQuote(raw.quote_v2 ?? raw.quote), runPrice(raw)) === null;
@@ -591,7 +635,7 @@ async function checkAt(session: Session, spot: Spot, body: Record<string, unknow
   if (update) return { ...r, update, body: onTheirSpot(raw, takes) };
   // No place in the answer, and often why: it is about the very question, so its reason is said.
   if (!stopped && !unread && raw.why_exact !== TOO_LARGE && !raw.signature && !placed && !(raw.start_open === false && readNo(raw))) throw checkedError(notOnTheirsYet(readBecause(raw.because, PLACE_LIST.get(session)?.lendOne, recorded)), checked);
-  return { ...r, ...(places?.some(place => place.where === "ours" && place.open) && { oursOpen: true as const }), ...(places?.some(place => place.where === "ours" && (place.open || place.why === "paused" || place.why === "awaits_first_run")) && { weRent: true as const }), body: named ? onTheirSpot(raw, takes) : { ...raw, kind: undefined, runs_on: undefined } };
+  return { ...r, ...(places?.some(place => place.where === "ours" && (place.open || place.why === "paused" || place.why === "awaits_first_run")) && { weRent: true as const }), body: named ? onTheirSpot(raw, takes) : { ...raw, kind: undefined, runs_on: undefined } };
 }
 
 const CATALOG_NEXT = (): Next => nextStep(["catalog"], null);
@@ -615,7 +659,7 @@ function matchesParts(parts: string[], words: string[]): boolean {
 /** Whether a word of RightNow's list can be this very GPU: each part of it stands in the name that the driver gives, and one of them holds a number. */
 const namesGpu = (word: string, name: string): boolean => { const parts = word.split(/[_-]+/u).filter(Boolean); return parts.some(part => /\d/.test(part)) && matchesParts(parts, deviceLabel(name).split(/[_-]+/u).filter(Boolean)); };
 
-const noType = (): CliError => usage("--gpu here could not identify a single matching GPU type.", "Choose the GPU type and count with --gpu KIND --count N.");
+const noType = (): CliError => usage("--gpu here could not identify a single matching GPU type.", "Choose the GPU type with --gpu KIND.");
 /** Stands for an unlisted GPU whose own name is too long for a kind. A check names the machine in its place, and nothing else takes it. */
 const NO_KIND = "this-gpu";
 
@@ -633,24 +677,30 @@ const NO_KIND = "this-gpu";
 export function gpuHere(c: Catalog | null, gpu: Gpu | null, asked?: Parsed): { kind: string; count: number; device: string; unlisted?: true } {
   if (gpu === null) {
     throw new CliError("no_gpu", "No GPU was read on this machine, so --gpu here has nothing to name.", "machine",
-      "Nothing was asked. Name the GPU type with --gpu, or run this on the machine with the GPUs.", { next: [CATALOG_NEXT()] });
+      `No GPU details were sent. Run the same line on the computer with the GPU. ${RENT_GPU}`);
   }
   if (gpu.count > 1 && sharedGpuFile() && (gpu.mixed || Number(asked?.flags.get("count") ?? gpu.count) < gpu.count))
     throw new CliError("usage", ALL_GPUS, "usage", gpu.mixed ? "Run the check on another computer." : "Leave --count out to check all GPUs.", { data: { gpus: gpuList(gpu), sent: false } });
   if (gpu.mixed === true) throw differentHere(c, gpu, asked);
-  if (gpu.name === "unknown") throw usage("--gpu here could not read the full GPU name.", "Choose the GPU type and count with --gpu KIND --count N.");
+  if (gpu.name === "unknown") throw usage("--gpu here could not read the full GPU name.", "Choose the GPU type with --gpu KIND.");
   const label = deviceLabel(gpu.name);
   const words = label.split(/[_-]+/u).filter(Boolean);
   const claims = c?.suppliedVendors ?? c?.gpus.filter((g) => g.vendor !== null) ?? [];
   const conflicts = new Set(claims.filter((g) => g.vendor !== gpu.vendor).map((g) => g.kind));
+  const exact = new Set(c?.boardKinds?.filter(b => b.maker === gpu.vendor && sameCard(gpu.name, gpu.vendor)(b.card)).map(b => b.kind));
   const hits = (c?.gpus ?? [])
     .filter((g) => !conflicts.has(g.kind))
     .map((g) => ({ kind: g.kind, parts: g.kind.split(/[_-]+/u).filter(Boolean) }))
     .filter((h) => matchesParts(h.parts, words));
   const most = Math.max(0, ...hits.map((h) => h.parts.length));
   const best = hits.filter((h) => h.parts.length === most);
-  const near = best.length === 1 ? c!.gpus.find((g) => g.kind === best[0]!.kind) : undefined;
-  const unlisted = !!c?.ownCards && !listedCard(c.ownCards, gpu.name, gpu.vendor) && (!near || !!near.places?.includes("theirs"));
+  // Two types under one board say nothing: the name decides as before.
+  const near = exact.size === 1 ? c!.gpus.find(g => exact.has(g.kind) && !conflicts.has(g.kind))
+    : best.length === 1 ? c!.gpus.find((g) => g.kind === best[0]!.kind) : undefined;
+  const measured = c?.takesTarget && typeOf(gpu) !== null && gpuMemoryGiB(gpu.memory_gb) !== null;
+  const unlisted = c?.ownCards
+    ? !listedCard(c.ownCards, gpu.name, gpu.vendor) && (!near || !!near.places?.includes("theirs") || !!measured)
+    : !!(measured && c?.anyOwnCard && near?.places && !near.places.includes("theirs"));
   const kind = near && !unlisted ? near.kind : kindOf(label) ?? (unlisted ? NO_KIND : null);
   // A shorter matching word cannot override an explicit conflict on the full device name.
   if (kind === null || conflicts.has(label)) throw noType();
@@ -663,7 +713,7 @@ export function gpuHere(c: Catalog | null, gpu: Gpu | null, asked?: Parsed): { k
  */
 function differentHere(c: Catalog | null, gpu: Gpu, asked?: Parsed): CliError {
   const gpus = gpuList(gpu), local = c?.lendOne && lendsOne() && asked?.words[0] === "check";
-  const own = !!asked && (local || bool(asked, "own") || bool(asked, "personal"));
+  const own = !!asked && !bool(asked, "ours");
   const kinds = (gpuKinds(gpu) ?? []).flatMap(({ numbers }) => {
     try {
       const some = selectedGpu(gpu, numbers)!, { kind, count } = gpuHere(c, some), starts = own ? startsWith(c, sameCard(some.name, some.vendor)) : undefined;
@@ -675,7 +725,7 @@ function differentHere(c: Catalog | null, gpu: Gpu, asked?: Parsed): CliError {
   });
   const whole = asked?.words[0] === "check" && asked.words[1] !== undefined && !COMPARISON_FLAGS.some(name => asked.flags.has(name));
   const next = whole ? kinds.map(k => nextStep(["check"], { name: "model", value: asked.words[1]! }, { ...lineAgain(asked), ...(local && !bool(asked, "personal") && { own: true }), ...k, "dry-run": true })) : [];
-  return new CliError("usage", "This computer has GPUs of different kinds, so --gpu here cannot pick one.", "usage", !gpus || !kinds.length ? "Choose the GPU type and count with --gpu KIND --count N."
+  return new CliError("usage", "This computer has GPUs of different kinds, so --gpu here cannot pick one.", "usage", !gpus || !kinds.length ? "Choose the GPU type with --gpu KIND."
     : ["It has:", ...gpuLines(gpus), "Name one kind in place of --gpu here:", ...(next.length ? next.map(n => nextLine(n)) : kinds.map(k => `--gpu ${k.gpu} --count ${k.count}`))].join("\n"),
   { ...(gpus && { data: { gpus } }), ...(next.length && { next }) });
 }
@@ -693,6 +743,8 @@ export const otherMemory = (gpu: Pick<Gpu, "memory_gb"> | null, listed: { memory
 function onNoList(list: Catalog, found: ReturnType<typeof gpuHere>, gpu: Gpu): "type" | "memory" | undefined {
   if (!list.gpus.some(g => g.places)) return;
   const listed = found.unlisted ? undefined : list.gpus.find(g => g.kind === found.kind);
+  // No driver says the round number of a list: a card of 16, 24, 40, 80 or 180 GB reads 15, 22, 39, 79 or 179. Within that
+  // rule it is the listed card, and the number that was read goes with the lend as it was read.
   return !listed ? "type" : otherMemory(gpu, listed) ? "memory" : undefined;
 }
 
@@ -706,6 +758,7 @@ export function byItsDriver(list: Catalog, gpu: Gpu): boolean {
 function otherMemoryHere(list: Catalog, gpu: Gpu): boolean {
   try {
     const found = gpuHere(list, gpu);
+    // Match the card for its first start. The check still gets the capacity the driver read.
     return !found.unlisted && otherMemory(gpu, list.gpus.find(g => g.kind === found.kind));
   } catch (e) {
     if (e instanceof CliError) return false;
@@ -727,7 +780,7 @@ export function ownCardDifference(list: Catalog, cards: unknown, gpu: Gpu): "typ
 interface NamedHere { gpu: Gpu; use: GpuUse[] | null; label: string; settled: boolean; typed: boolean }
 const NAMED_HERE = new WeakMap<Parsed, NamedHere>();
 /** This computer has several GPUs, nobody named a number, and no list was at hand: the check asks about as many of them as a run takes. */
-const mayTakeFewer = (p: Parsed): boolean => { const n = NAMED_HERE.get(p); return n !== undefined && !n.settled && !n.typed && n.gpu.count > 1 && (bool(p, "own") || bool(p, "personal")) && lendsOne(); };
+const mayTakeFewer = (p: Parsed): boolean => { const n = NAMED_HERE.get(p); return n !== undefined && !n.settled && !n.typed && n.gpu.count > 1 && !bool(p, "ours") && lendsOne(); };
 /** A name too long for a kind is shown as it is, up to here. It is never sent as one. */
 const SHOWN_NAME = 64;
 /** The listed type of this computer's GPU, and with how many a run starts, by one list. Null: the list holds no such card, or another one of its name. */
@@ -739,7 +792,7 @@ function settledBy(list: Catalog, p: Parsed, here: Pick<NamedHere, "gpu" | "use"
   }
   const listed = found.unlisted ? undefined : list.gpus.find(g => g.kind === found.kind);
   const some = someHere(here.gpu, here.use, list, here.typed ? Number(p.flags.get("count")) : undefined, str(p, "between"));
-  if (otherMemory(here.gpu, listed) || !listed && (!some || found.kind === NO_KIND)) return null;
+  if (onNoList(list, found, here.gpu) === "memory" || otherMemory(here.gpu, listed) || !listed && (!some || found.kind === NO_KIND)) return null;
   return { kind: found.kind, count: here.typed ? Number(p.flags.get("count")) : some?.asked?.asked ?? found.count, some };
 }
 
@@ -771,12 +824,13 @@ async function nameHere(p: Parsed, io?: Io, shown?: string): Promise<{ says: str
   // Their own computer, as for a check with --gpu here.
   if (ownRoadHere() && !bool(p, "personal")) p.flags.set("own", true);
   const { gpu, gpus: use } = await readHere(), typed = p.flags.has("count"), list = listAtHand(undefined, true);
+  if (io?.agentOrder && gpu) requireVisibleCount(p, gpu.count);
   let found: ReturnType<typeof gpuHere>;
   // A name that is no kind only because it is so long was read all the same. The check knows the card by its parts.
   const long = gpu !== null && gpu.mixed !== true && gpu.name !== "unknown" && deviceLabel(gpu.name) !== "" && kindOf(deviceLabel(gpu.name)) === null;
   try { found = long ? { kind: NO_KIND, count: gpu.count, device: gpu.name } : gpuHere(gpu?.mixed && list?.lendOne ? list : null, gpu, p); } catch (e) {
     if (!(e instanceof CliError) || sharedGpuFile() || e.next?.some(n => n.tool === "rightnow_check")) throw e;
-    const line = shellLine(nextStep(["check"], { name: "model", value: p.words[1]! }, { ...lineAgain(p), gpu: "KIND", count: "N", "dry-run": true }), io);
+    const line = shellLine(nextStep(["check"], { name: "model", value: p.words[1]! }, { ...lineAgain(p), gpu: "KIND", count: str(p, "count"), "dry-run": true }), io);
     throw new CliError(e.code, e.message, e.exit, `${e.hint}\nWith the GPU named: ${line}`, { data: { ...e.data, sent: false }, ...(e.next && { next: e.next }) });
   }
   const label = deviceLabel(gpu!.name).slice(0, SHOWN_NAME).replace(/[-_]+$/, "");
@@ -786,6 +840,10 @@ async function nameHere(p: Parsed, io?: Io, shown?: string): Promise<{ says: str
     if (!typed) p.flags.set("count", String(count));
   };
   named(found.kind, found.count, false);
+  if (list && gpu && !io?.agentOrder && namedOnNoList(p, list) === "memory") {
+    describeHere(p, list, gpu);
+    READ_HERE.set(p, gpu);
+  }
   // rightnow prepare asks once and comes back again and again. A list that was read in between, or grew old, must not rename the GPU of that question.
   const by = !io?.agentOrder || shown !== undefined ? list && settledBy(list, p, { gpu: gpu!, use, typed }) : null;
   if (by && shown === undefined) named(by.kind, by.count, true);
@@ -800,24 +858,19 @@ async function nameHere(p: Parsed, io?: Io, shown?: string): Promise<{ says: str
   }
   // A computer that can lend nothing today gets no line to lend with.
   const shut = ofThisModel(p, closedToday(systemHere(), gpu?.vendor, namesRecord(p.flags))) ?? undefined;
-  const says = [`Read on this computer, nothing sent: ${has}.`, ...(settled && label !== by!.kind ? [`It is ${by!.kind} in RightNow's list.`] : []), ...(few ?? (asked === found.count ? [] : [`This asks about ${asked}.`])),
+  const says = [`Read on this computer, ${namesRecord(p.flags) ? "no GPU details sent" : "nothing sent"}: ${has}.`, ...(settled && label !== by!.kind ? [`It is ${by!.kind} in RightNow's list.`] : []), ...(few ?? (asked === found.count ? [] : [`This asks about ${asked}.`])),
     ...(settled && by?.some?.says && !shut ? [by.some.says] : []),
     ...(settled || namesRecord(p.flags) ? [] : [mayTakeFewer(p) ? "The GPU name can change and the check may ask about fewer GPUs." : "The GPU name can change. The count stays the same."])].join(" ");
   return { says, shut, settled };
 }
-/**
- * What a recorder's line takes along of the check in front of it. A recorded run is on the person's own GPUs, so a GPU and a number that
- * were named for rented ones are none of theirs. This computer stays `here`, and its number is said where the person gave one.
- */
-const recordWith = (again: Readonly<Record<string, string | number | true | undefined>>, p?: Parsed): Record<string, string | number | true | undefined> => {
-  const { gpu: _gpu, count: _count, ...rest } = again;
-  if (!again.own && !again.personal) return rest;
+/** Keep the requested GPU and count. Only a local reading goes back to the spelling "here". */
+const recordWith = (again: Readonly<Record<string, string | number | true | undefined>>, p?: Parsed) => {
   if (!p || !(READ_HERE.has(p) || NAMED_HERE.has(p))) return { ...again };
-  return { ...rest, gpu: "here", ...((NAMED_HERE.get(p)?.typed ?? p.flags.has("count")) && { count: again.count }) };
+  return { ...again, gpu: "here", count: (NAMED_HERE.get(p)?.typed ?? p.flags.has("count")) ? again.count : undefined };
 };
 /** The digest of the check that a line with a named GPU sends, as its preview showed it. */
 const bodyOf = (p: Parsed): string => {
-  const input = orderInput(p, "check"), body = { ...input.build().body, ...spotBody(input.spot) };
+  const input = orderInput(p, "check"), body = checkWithAnswers({ ...input.build().body, ...spotBody(input.spot) }, str(p, "answers"), true);
   return RECORD.yes(body, expectedWorkspace(p) ?? "") ?? bodySha(body);
 };
 /** One of each kind that this computer has. None where GPUs of several kinds were read and not told apart. */
@@ -844,16 +897,37 @@ async function listedHere(kind: string, list: () => Promise<Catalog | null>): Pr
  * The GPU tool reads the cards while the catalog is asked. The checks for lending this computer start no compiler.
  * A sign-in that may not read the catalog reads it as none: the device's own kind goes out.
  */
-/** The step of a no about this computer, with the model that was just asked about in place of ORG/NAME. */
-const ofThisModel = <T extends { says: readonly string[] }>(p: Parsed, shut: T | null): T | null =>
-  shut && p.words[0] === "check" && isModelId(p.words[1] ?? "") ? { ...shut, says: shut.says.map(s => s.replaceAll("ORG/NAME", p.words[1]!)) } : shut;
+/** Repeat the same selection on the other computer. Discover its GPU count afresh
+ * unless the user chose a count. No approval or local file belongs on that computer. */
+function ofThisModel<T extends { says: readonly string[] }>(p: Parsed, shut: T | null): T | null {
+  if (!shut || p.words[0] !== "check") return shut;
+  const command = /rightnow (prepare|check) ORG\/NAME --gpu here/g;
+  if (!shut.says.some(line => line.includes("ORG/NAME"))) return shut;
+  const local = namesRecord(p.flags) || p.flags.has("made-from") || !isModelId(p.words[1] ?? "") ||
+    COMPARISON_FLAGS.some(flag => p.flags.has(flag));
+  const typed = NAMED_HERE.get(p)?.typed ?? p.flags.has("count");
+  const flags = new Map([...p.flags].filter(([name]) =>
+    [...PREVIEW_SETTINGS, "workspace", "workspace-id", "between"].includes(name) && (name !== "count" || typed)));
+  flags.set("gpu", "here");
+  for (const name of ["own", "personal"]) if (bool(p, name)) flags.set(name, true);
+  return { ...shut, says: shut.says.map(line => line.replace(command, (_, word) => {
+    if (local) return "the same check with --gpu here and the local files for that computer";
+    // Only check can take an API workspace ID or the check-specific settings.
+    const preview = word === "check" || flags.has("workspace-id") || flags.has("engine") || flags.has("engine-version");
+    return awayLine(checkLine(p, flags, preview ? { "dry-run": true } : {}, preview ? "check" : "prepare"));
+  })) };
+}
 
 export async function resolveGpuHere(p: Parsed, session: Session, read?: () => Promise<Gpu | null>, signal?: AbortSignal): Promise<string | null> {
   if (p.flags.get("gpu") !== "here") return null;
   let use: GpuUse[] | null = null;
+  const asked = session.creds;
   const [catalog, gpu] = await Promise.all([
     readCatalogOf(session, signal).catch((e: unknown) => {
-      if (e instanceof CliError && e.code === "insufficient_scope") return null;
+      if (e instanceof CliError && e.code === "insufficient_scope") {
+        if (session.creds === asked) JUST_READ.set(session, { creds: asked, at: performance.now() });
+        return null;
+      }
       throw e;
     }),
     read ? read() : readHere().then(r => { use = r.gpus; return r.gpu; }),
@@ -862,17 +936,13 @@ export async function resolveGpuHere(p: Parsed, session: Session, read?: () => P
   if (catalog) PLACE_LIST.set(session, catalog);
   const found = gpuHere(catalog, gpu, p);
   // A GPU that no list of RightNow's holds is asked about as it is: a run on the person's own GPUs needs no rent of it.
-  // The same goes for one that shares a listed type's name and not its memory: a laptop's card, a part of a card, a Mac with
-  // more. A driver keeps a little of the memory for itself, so a tenth is no difference.
   if (gpu && catalog && onNoList(catalog, found, gpu)) {
-    // A form of RightNow's that does not know the type refuses the whole check for it, so it goes only where the catalog says that it is taken.
-    const target = catalog.takesTarget ? typeOf(gpu) : null;
-    OWN_MACHINE.set(p, { maker: plainCard(gpu.vendor), name: plainCard(gpu.name), count: gpu.count, memory_gb: catalog.takesTarget && !gpu.memory_gb ? null : gpu.memory_gb, ...(target !== null && { target }), ...roomHere() });
+    describeHere(p, catalog, gpu);
   }
   // Without a kind the machine itself has to be named, and an answer without places takes no machine.
   if (found.kind === NO_KIND && !OWN_MACHINE.has(p)) throw noType();
   if (gpu) READ_HERE.set(p, gpu);
-  const here = p.words[0] === "check" && ownRoadHere(), own = bool(p, "own") || bool(p, "personal");
+  const here = p.words[0] === "check" && ownRoadHere(), own = !bool(p, "ours");
   const some = gpu && (own || here) ? someHere(gpu, use, catalog, p.flags.has("count") ? Number(p.flags.get("count")) : undefined, str(p, "between")) : null;
   if (some) SOME_HERE.set(p, some);
   p.flags.set("gpu", p.flags.has("count") ? found.kind : `${found.kind}:${some?.asked?.asked ?? found.count}`);
@@ -919,9 +989,11 @@ function withLend(r: Result, p: Parsed): Result {
   const step = !look && !stop && some.gpus ? lendStep(some.gpus, some.between, p.words[1], revision) : null;
   const note = stop ? "This computer is offered already. Only the person can end that offer." : revision ? some.forModel(p.words[1]!, revision) : some.says;
   const page = step && listed ? "For the Start page, use only the optimize step in next." : "";
-  const next = some.busy ? [note, unlisted ? "Check again when a GPU is free." : data.next_step] : [page, data.next_step, note, step && LEND_FIRST];
+  if (stop) return besideHere(r, { reason: "already_lent", says: [note, "After they end it, check again."] });
+  if (some.busy) return besideHere(r, { reason: "gpu_busy", says: [note, "Ask the person to free a GPU. Then check again."] });
+  const next = [page, data.next_step, note, step && LEND_FIRST];
   return { ...r, data: { ...data, next_step: next.filter(Boolean).join(" ") },
-    ...(!unlisted && { text: (some.busy ? [note, r.text] : [r.text, note]).filter(Boolean).join("\n"), cardNote: [r.cardNote, note].filter(Boolean).join(" ") }),
+    ...(!unlisted && { text: [r.text, note].filter(Boolean).join("\n"), cardNote: [r.cardNote, note].filter(Boolean).join(" ") }),
     ...(step && { next: [...(r.next ?? []), step] }) };
 }
 /** Why a run on the person's own GPUs cannot happen on this computer now, where this release knows it: the words of rightnow connect (own/able.ts, own/command.ts refusesHere). */
@@ -1000,8 +1072,24 @@ function besideName(r: Result, p: Parsed): Result {
   return !says || !data || data.gpu_says !== undefined ? r : { ...r, data: { ...data, gpu_says: says }, text: `${says}\n${r.text ?? ""}` };
 }
 
+/** A folder needs the public list before even the signed-in GPU lookup. Other checks keep their original order. */
+function withModel(action: "check" | "optimize", run: Command["run"]): Command["run"] {
+  const named = (step: Command["run"]) => saysTheLink(action === "check" ? namesBoard(step) : step);
+  const ordinary = named(withModels(action, run)), folder = withModels(action, named(run));
+  return (p, io) => (foldersOpen() && (p.flags.has("made-from") || p.flags.has("files-sha256")) ? folder : ordinary)(p, io);
+}
+
 /** The GPU of this machine as `--gpu here` read it, for a check of a GPU that is in no list. Its name goes nowhere else. */
 const OWN_MACHINE = new WeakMap<Parsed, OwnMachine>();
+function describeHere(p: Parsed, catalog: Catalog, gpu: Gpu): void {
+  const target = catalog.takesTarget ? typeOf(gpu) : null;
+  OWN_MACHINE.set(p, { maker: plainCard(gpu.vendor), name: plainCard(gpu.name), count: gpu.count, memory_gb: gpuMemoryGiB(gpu.memory_gb), ...(target !== null && { target }), ...roomHere() });
+}
+function measuredBody(body: Record<string, unknown>, own: OwnMachine | undefined, count: number): Record<string, unknown> {
+  if (!own) return body;
+  const { gpu_kind, gpu_count, ...rest } = body;
+  return { ...rest, machine: { ...own, count } };
+}
 /** The local reading stays separate from the count named in the check. */
 const READ_HERE = new WeakMap<Parsed, Gpu>();
 /** A name is counted with a usual memory. Where this machine was read and has that very memory, nothing about it is assumed: the no is its own. */
@@ -1034,7 +1122,7 @@ function outputLines(limits: Catalog["outputs"]): string[] {
 }
 
 /** The check of a model nobody named yet, for a person to fill in. It needs no target: without one the check says what is measured. */
-const newCheck = (scope: Record<string, string | true | undefined> = {}, gpu = "KIND", count = "N"): Next =>
+const newCheck = (scope: Record<string, string | true | undefined> = {}, gpu = "KIND", count?: string): Next =>
   nextStep(["check"], { name: "model", value: "ORG/NAME" }, { gpu, count, ...scope });
 
 /**
@@ -1046,6 +1134,8 @@ function onOwnToday(c: Catalog): ReadonlySet<string> | null {
   return list && ownRoadHere() ? new Set(list.theirs) : null;
 }
 function listedType(c: Catalog, card: string): CatalogGpu | undefined {
+  const exact = new Set(c.boardKinds?.filter(b => b.card === card).map(b => b.kind));
+  if (exact.size === 1) return c.gpus.find(g => exact.has(g.kind));
   const hits = c.gpus.map(g => ({ g, parts: g.kind.split(/[_-]+/u).filter(Boolean) })).filter(h => matchesParts(h.parts, card.split(" ")));
   const most = Math.max(0, ...hits.map(h => h.parts.length)), best = hits.filter(h => h.parts.length === most);
   return best.length === 1 ? best[0]!.g : undefined;
@@ -1083,7 +1173,7 @@ function boardsOf(c: Catalog | null | undefined, typed: string): { kind: string;
 /** The one GPU type that somebody typed for a run on their own GPU. */
 function typedOwn(p: Parsed): string | null {
   const gpu = p.flags.get("gpu");
-  return ownRoadHere() && (p.flags.has("own") || p.flags.has("personal")) && typeof gpu === "string" && !gpu.includes(",") && !isHere(gpu) ? gpu.split(":")[0]!.trim() : null;
+  return ownRoadHere() && !bool(p, "ours") && typeof gpu === "string" && !gpu.includes(",") && !isHere(gpu) ? gpu.split(":")[0]!.trim() : null;
 }
 /** The list that was read for the boards before a check asked anything, so that the check does not read it again. */
 const BOARD_LIST = new WeakMap<Parsed, { list: Catalog; token: string; at: number }>(), BOARD_ASKED = new WeakSet<Parsed>();
@@ -1113,14 +1203,16 @@ async function boardHere(p: Parsed, signal?: AbortSignal, bound = false, command
   const typed = typedOwn(p);
   if (typed === null) return null;
   // From a copy, since reading adds to it. A slip in the line is said first, in its own words.
-  const asked: Parsed = { ...p, words: [...p.words], flags: new Map(p.flags) };
+  const asked = copyParsed(p, { words: [...p.words], flags: new Map(p.flags) });
   const recorded = namesRecord(p.flags);
   if (!recorded) try { orderInput(asked, p.flags.has("dry-run") ? "preview" : "check").build(); } catch (e) { if (e instanceof CliError) return null; throw e; }
   // A preview asks nobody for a list. Where none is at hand that knows this type, nothing could be held against it, so no GPU is read either.
-  if (p.flags.has("dry-run") && !boardsOf(listAtHand(), typed)) return null;
-  const cards = cardsOf(await readGpus().then(read => read.gpu, () => null)).filter(card => plainCard(card.name) && card.name !== "unknown");
+  if ((command === "prepare" || p.flags.has("dry-run")) && !boardsOf(listAtHand(), typed)) return null;
+  const gpu = await readGpus().then(read => read.gpu, () => null);
   signal?.throwIfAborted();
-  const list = cards.length ? await boardList(p, signal) : null, of = boardsOf(list, typed);
+  if (bound && gpu) requireVisibleCount(p, gpu.count);
+  const cards = cardsOf(gpu).filter(card => plainCard(card.name) && card.name !== "unknown");
+  const list = !cards.length ? null : command === "prepare" ? listAtHand() : await boardList(p, signal), of = boardsOf(list, typed);
   signal?.throwIfAborted();
   if (!list || !of) return null;
   // The type of a board is the one that the list gives it. Where two fit it alike, it is of both.
@@ -1130,14 +1222,16 @@ async function boardHere(p: Parsed, signal?: AbortSignal, bound = false, command
   if (!alike.length && !boards.length) return null;
   const here = [...new Set((alike.length ? alike : cards).map(card => plainCard(card.name)))].join(" and "), says = otherBoardSays(here, gpuName(kind), boards);
   if (!alike.length && !bound) return { says: [says, boardElsewhere(boards, recorded)].filter(Boolean).join(" ") };
-  const count = Number(p.flags.get("count") ?? String(p.flags.get("gpu")).split(":")[1] ?? 1), open = list.gpus.find(g => g.kind === kind)?.open_counts, today = list.startsNow?.starts_today_gpus?.ours;
-  // A personal run and a recorded call are never on RightNow's GPUs. For any other one all that the list says of them has to allow it.
-  const ours = !recorded && !p.flags.has("personal") && !!(open || today) && (!open || open.includes(count)) && (!today || today.includes(kind));
   // The digests of a preview hold for its own request alone. A board that no list has takes no recording along, so the step is the check without it.
   // Each step is a preview, and a preview takes no numbers of theirs. A line without them would lose them unsaid, so there is none.
-  const { between, own: _own, call: _call, "record-sha256": _sha, "record-kept": _kept, ...rest } = lineAgain(asked), whole = isModelId(asked.words[1] ?? "") && !COMPARISON_FLAGS.some(name => asked.flags.has(name)), step = (...more: [string, string | true][]) => checkLine(asked, [...Object.entries(rest), ...more], command === "check" ? { "dry-run": true } : {}, command);
-  return { stop: new CliError("start_refused", says, "machine", otherBoardStep(boards, all, ours, recorded), { retry: false, data: { reason: "card_not_yet", gpu: kind, here, starts_on: (boards.length ? boards : all).slice(0, BOARDS_TOLD), sent: false },
-    ...(whole && { next: [step(["gpu", "here"], ...(p.flags.has("own") ? [["own", true] as [string, true]] : []), ...(typeof between === "string" ? [["between", between] as [string, string]] : [])), ...(ours ? [step(["gpu", kind], ["count", String(count)])] : [])] }) }) };
+  const { call, "record-sha256": _sha, "record-kept": _kept, "dry-run": _preview, ...rest } = lineAgain(asked);
+  const whole = hubName(asked.words[1] ?? "") && !COMPARISON_FLAGS.some(name => asked.flags.has(name));
+  const count = str(p, "count") ?? str(p, "gpu")?.split(":")[1];
+  const step = (gpu: string) => checkLine(asked, [...Object.entries(rest), ["gpu", gpu], ...(count ? [["count", count] as const] : [])],
+    { ...placeFlags(typedSpot(p)), ...(gpu === typed && { call }), ...(!bound && { "dry-run": true }) }, bound ? "prepare" : "check");
+  return { stop: new CliError("start_refused", says, "machine", otherBoardStep(boards, all, recorded), { retry: false,
+    data: { reason: "card_not_yet", gpu: kind, here, starts_on: (boards.length ? boards : all).slice(0, BOARDS_TOLD), sent: false,
+      ...(whole && { resume: step(typed) }) }, ...(whole && { ifYes: step("here") }) }) };
 }
 /** For rightnow prepare, before its first question: it would lend this very computer. */
 export async function holdsBoard(p: Parsed, signal?: AbortSignal): Promise<void> {
@@ -1148,11 +1242,12 @@ export async function holdsBoard(p: Parsed, signal?: AbortSignal): Promise<void>
 const namesBoard = (run: Command["run"]): Command["run"] => async (p, io) => {
   const typed = typedOwn(p);
   if (typed === null) return run(p, io);
-  const at = await boardHere(p, io.signal, !!io.agentOrder);
-  if (!p.flags.has("made-from") && (at?.stop || at?.says)) {
-    const given = p.words[1]?.trim() ?? "", model = modelOfLink(given, true)?.model ?? given;
-    if (singleName(model)) throw nameNeeded(model);
-  }
+  // A named GPU can be on another computer. The default location of the run
+  // is not consent to inspect this computer. A reviewed recording already
+  // carries the placement from its preview.
+  const reviewedRecord = namesRecord(p.flags) && p.flags.has("body-sha256");
+  const inspect = io.agentOrder || (!reviewedRecord && (bool(p, "own") || bool(p, "personal") || personHere(io, process.env)));
+  const at = inspect ? await boardHere(p, io.signal, !!io.agentOrder) : null;
   if (at?.stop) throw at.stop;
   if (at?.right) BOARD_HERE.add(p);
   if (at?.says && !io.json) io.err(fitHint(at.says, 78));
@@ -1217,7 +1312,7 @@ function asListedHere(p: Parsed, list: Catalog | null | undefined, asks: Asks): 
   if (!by) {
     // Its own name makes no kind, so nothing but the whole card can be asked about. That is more than the yes was given to.
     if (!GPU_KIND.test(asks.ask.candidates[0]!.gpu_kind)) throw new CliError("usage", `${list ? "RightNow's list holds no GPU" : "RightNow's list could not be read, to look for a GPU"} named ${gpuName(here.label)}.`, "usage",
-      RECORD.folder(asks.body) ? `Nothing was sent. Run rightnow catalog and ask the person which GPU is theirs. If it is listed, preview the folder with --gpu KIND --count N ${bool(p, "personal") ? "--personal" : "--own"}. Show the new list and ask again.`
+      RECORD.folder(asks.body) ? `No file list was sent. Run rightnow catalog and ask the person which GPU is theirs. If it is listed, preview the folder with --gpu KIND ${bool(p, "personal") ? "--personal" : "--own"}. Show the new list and ask again.`
         : `The model was not sent. rightnow check with --gpu here and without --body-sha256 describes the card itself. Before that tell the person: "${HERE_SENDS}" Wait for a yes.`,
       { data: { sent: false, gpu: here.label }, ...(RECORD.folder(asks.body) && { next: [CATALOG_NEXT()] }) });
     return null;
@@ -1287,9 +1382,12 @@ function noListCame(why: CliError, signedOut: CliError): CliError {
 /** The first check a catalog leads to: a type and a count that can be ordered today, where the list says which. Only when it is consistent with the stated choices. */
 function catalogFirst(c: Catalog): Next | null {
   if (c.outputs !== undefined && !c.outputs?.some(o => o.outputs === "identical")) return null;
-  const open = c.gpus.find(g => g.open_counts?.length), own = onOwnToday(c), theirs = open ? undefined : c.gpus.find(g => own?.has(g.kind));
-  const gpu = open ?? theirs ?? (c.gpus.some(g => g.open_counts) ? undefined : c.gpus[0]);
-  return gpu ? newCheck({ own: theirs && true }, gpu.kind, String((open?.open_counts ?? gpu.counts)[0])) : null;
+  const own = onOwnToday(c);
+  for (const { kind } of c.gpus) {
+    const count = own?.has(kind) ? typeStarts(c, kind)?.[0] : undefined;
+    if (count) return newCheck({ own: true, "dry-run": true }, kind, String(count));
+  }
+  return null;
 }
 
 /** The first of them by name and the number of the others: a sentence that names every GPU type is read by nobody. The rows hold each one. */
@@ -1297,21 +1395,17 @@ const firstFew = (names: readonly string[], most = 8): string => names.length > 
 /** What starts now, first and in few words, each place by itself. The rows name every type that a run can be asked about, and a reader takes such a row for an offer. The list knows no full shop: whether there is room, the check says. */
 function startsToday(c: Catalog, whose: "their" | "your" = "their", most = 8): string | null {
   const model = whose === "your" ? "your model" : "the model";
-  const told = c.gpus.filter(g => g.open_counts), open = told.filter(g => g.open_counts!.length > 0), kinds = onOwnToday(c), own = c.gpus.filter(g => kinds?.has(g.kind));
+  const kinds = onOwnToday(c), own = c.gpus.filter(g => kinds?.has(g.kind));
   // With how many of them in one computer, where RightNow says it of the type.
   const withN = (g: CatalogGpu) => { const n = typeStarts(c, g.kind); return g.name + (n ? ` with ${startsOn(n)} in one computer` : ""); };
   const theirs = own.length ? `On ${whose} own GPUs a run can start today on: ${firstFew(own.map(withN), most)}. The check of ${model} says whether ${whose === "your" ? "it" : "that model"} can start now.`
     : kinds && c.gpus.length ? `On ${whose} own GPUs, none of these types can start a run yet.` : "";
   const unsaid = unsaidToday(c, model, most);
-  if (!told.length) return [theirs || (c.startsNow?.starts_today_gpus && c.gpus.length && !unsaid ? `For ${whose} own GPUs the check of ${model} says it.` : ""), unsaid].filter(Boolean).join(" ") || null;
-  const step = own.length || !kinds && !open.length ? "On the computer with the GPUs, run rightnow check ORG/NAME --gpu here."
-    : open.length ? "Check the model with one of these: rightnow check ORG/NAME --gpu KIND --count N."
-    : "For another GPU, run rightnow check ORG/NAME --gpu here on the computer that has it.";
-  return `${theirs && `${theirs} `}${open.length ? `On GPUs that RightNow rents a run starts today on: ${firstFew(open.map(g => `${g.name} with ${countWords(g.open_counts!)}`), most)}.` : "No run starts today on GPUs that RightNow rents."} ${step}${unsaid && ` ${unsaid}`}${theirs ? "" : ` For ${whose} own GPUs the check of ${model} says it.`}`;
+  return [theirs, unsaid, "On the computer with the GPUs, run rightnow check ORG/NAME --gpu here."].filter(Boolean).join(" ");
 }
 /** The types of which RightNow's list says nothing for today. The check says it, so that is said here first: a row alone reads as an offer. */
 function unsaidToday(c: Catalog, model: string, most = 8): string {
-  const own = onOwnToday(c), unsaid = c.gpus.filter(g => !g.open_counts && !own?.has(g.kind));
+  const unsaid = onOwnToday(c) ? [] : c.gpus;
   // More of them than a person reads are no names but a number.
   return !unsaid.length ? "" : `This list does not say what starts today${unsaid.length === c.gpus.length ? "" : unsaid.length > most ? ` on ${unsaid.length} of these GPU types` : ` on ${unsaid.map(g => g.name).join(", ")}`}. The check of ${model} says it.`;
 }
@@ -1334,7 +1428,7 @@ const FIRST_LIST_MOST = 5_600;
 function firstList<T extends { today?: string; gpus: object[] }>(c: Catalog, whole: T): object {
   const size = (v: object): number => Buffer.byteLength(JSON.stringify(v));
   if (size(whole) <= FIRST_LIST_MOST) return whole;
-  const own = onOwnToday(c), opens = (g: CatalogGpu): boolean => Boolean(g.open_counts?.length || own?.has(g.kind));
+  const own = onOwnToday(c), opens = (g: CatalogGpu): boolean => Boolean(own?.has(g.kind));
   const rows = c.gpus.map((g, i) => ({ open: opens(g), row: whole.gpus[i]! })), open = rows.filter(r => r.open);
   const today = [40, 8, 1].map(most => startsToday(c, "their", most)).find(said => said === null || Buffer.byteLength(said) <= 1_500) ?? whole.today;
   const { today: _today, gpus: _gpus, ...rest } = whole;
@@ -1351,14 +1445,12 @@ function firstList<T extends { today?: string; gpus: object[] }>(c: Catalog, who
 }
 const MANY_ROWS = 12;
 function catalogText(c: Catalog, io: Io, all = false): string {
-  const first = catalogFirst(c), own = onOwnToday(c), unsaid = unsaidToday(c, "your model"), starts = (g: CatalogGpu) => Number(Boolean(g.open_counts?.length || own?.has(g.kind))), rows = [...c.gpus].sort((a, b) => starts(b) - starts(a));
+  const first = catalogFirst(c), own = onOwnToday(c), unsaid = unsaidToday(c, "your model"), starts = (g: CatalogGpu) => Number(Boolean(own?.has(g.kind))), rows = [...c.gpus].sort((a, b) => starts(b) - starts(a));
   const today = (g: CatalogGpu) => {
-    const rented = g.open_counts ? `RightNow's GPUs: ${countWords(g.open_counts) || "none"}` : "";
-    if (!own) return rented ? `. Today on ${rented}` : "";
-    const there = rented ? `. On ${rented}` : "";
-    if (!own.has(g.kind)) return ". On your own GPUs: not yet" + (there || ".");
+    if (!own) return "";
+    if (!own.has(g.kind)) return ". On your own GPUs: not yet.";
     const counts = typeStarts(c, g.kind);
-    return `. Today on your own GPUs: yes${counts ? `, with ${startsOn(counts)} in one computer` : ""}${there}`;
+    return `. Today on your own GPUs: yes${counts ? `, with ${startsOn(counts)} in one computer` : ""}.`;
   };
   // A person at a terminal reads first what an agent reads in data.today: a row says "yes" of a card, and not for which model.
   const says = !io.json && io.tty?.out ? startsToday(c, "your") : null;
@@ -1396,7 +1488,7 @@ const WORKSPACE_PARAM: Command["params"][number] = {
 /** A sign-in's own answer, or its refusal: one that names no workspace at all was not read, and says of nobody who is signed in. */
 function meOf(answer: unknown): Record<string, unknown> {
   const body = obj(answer), ws = obj(body.workspace);
-  if (!checkedWorkspaceId(ws.id) && !s(ws.name, 120) && !slugOf(body)) throw new CliError("server", "RightNow answered, but which workspace is signed in could not be read.", "network", "The sign-in on this computer stays as it is. Wait a minute, then run the same command again.");
+  if (!checkedWorkspaceId(ws.id) && !s(ws.name, 120) && !slugOf(body)) throw new UnreadReply("workspace", "RightNow answered, but which workspace is signed in could not be read.", "The sign-in on this computer stays as it is. Wait a minute, then run the same command again.");
   return body;
 }
 
@@ -1447,8 +1539,8 @@ function matchWorkspaceId(body: Record<string, unknown> | null | undefined, sess
 /** The pin against the slug RightNow named for this sign-in (checkPin's refusals). */
 export function pinHolds(slug: string | null, pin: string | null): void {
   if (pin === null) return;
-  if (slug === null) throw new CliError("workspace_unverified", "RightNow did not say which workspace this sign-in is in, so nothing was sent.", "auth", ERRORS.workspace_unverified.next);
-  if (slug !== pin) throw new CliError("other_workspace", `This machine is signed in to another workspace, not ${pin}. Nothing was sent.`, "auth", ERRORS.other_workspace.next);
+  if (slug === null) throw new CliError("workspace_unverified", "RightNow did not confirm the workspace. The command stopped.", "auth", ERRORS.workspace_unverified.next);
+  if (slug !== pin) throw new CliError("other_workspace", `This machine is signed in to another workspace, not ${pin}. The command stopped.`, "auth", ERRORS.other_workspace.next);
 }
 
 /** What a stop or a withdraw is, in its refusal's words. */
@@ -1479,12 +1571,12 @@ async function endScope(session: Session, pin: string | null, id: string, act: k
   const w = END_WORDS[act];
   if (session.fixed) {
     return { ...place, refused: new CliError("insufficient_scope", w.needs, "auth",
-      `Nothing was sent. Leave RIGHTNOW_TOKEN unchanged. Check the workspace and run ID on the page before deciding.\n${runPage(id)}`) };
+      `No change was requested. Leave RIGHTNOW_TOKEN unchanged. Check the workspace and run ID on the page before deciding.\n${runPage(id)}`) };
   }
   const login = nextStep(["login"], null, { request: true, workspace: pin ?? slug ?? undefined });
   const line = nextLine(login, true);
   return { ...place, refused: Object.assign(new CliError("insufficient_scope", w.needs, "auth",
-    `Nothing was sent. ${w.page}: ${runPage(id)}. Or ask the person, then run ${line} and show them its human block: the workspace owner authorizes it once. Then run the same command again.`,
+    `No change was requested. ${w.page}: ${runPage(id)}. Or ask the person, then run ${line} and show them its human block: the workspace owner authorizes it once. Then run the same command again.`,
     { human: signIn(true, pin ?? slug ?? undefined), next: [login] }),
   { person: `${w.page}: ${runPage(id)}\nOr sign in for it: ${nextLine(login)}` }) };
 }
@@ -1562,18 +1654,20 @@ function startAddressHash(address: string): string {
 }
 
 /** Local change detection only. The digest grants no permission or proof of a Start press. */
-function checkedAsk(api: string, id: string, slug: string | undefined, body: Record<string, unknown>, wait: boolean, start?: string, attempt?: string, startOnly = false, spot: Spot = OURS, prepared?: string, checkedHere = false): string {
-  // Preserve the exact digest format of existing commands when no return was registered, of every run on our GPUs, and where nothing goes along with it.
+function checkedAsk(api: string, id: string, slug: string | undefined, body: Record<string, unknown>, wait: boolean, start?: string, attempt?: string, startOnly = false, spot: Spot = OURS, prepared?: string, checkedHere = false, answers?: string): string {
+  // Existing status reads must keep their original digest, including older placeless commands.
   const operation = [...(startOnly ? ["start-only", ...(prepared ? [prepared] : [])] : attempt ? [attempt] : []), ...(spot.runs_on === "theirs" ? [spot.runs_on, spot.kind, ...(spot.between === undefined ? [] : [spot.between])] : [])];
   // The generated line names a type even after --gpu here. Keep that distinction local, with no machine details.
   if (checkedHere) operation.push("here");
+  // The page receives the rule separately from the body. A registered wait only reads its original reference.
+  if (startOnly && answers !== undefined) operation.push("answers", answers);
   return createHash("sha256").update(JSON.stringify([api, id, slug, RECORD.asWritten(body), wait, start, ...operation])).digest("hex");
 }
 
 type OrderFlags = Awaited<ReturnType<typeof orderAsk>>["again"];
 
 /** Use only the checked slug or the original API ID, never an ID from a browser link. */
-function orderWorkspace(flags: OrderFlags): string {
+function orderWorkspace(flags: Pick<RunScope, "workspace" | "workspace-id">): string {
   return flags.workspace ? "Workspace: " + flags.workspace
     : flags["workspace-id"] ? "API workspace ID: " + flags["workspace-id"] : "Workspace unconfirmed.";
 }
@@ -1585,7 +1679,7 @@ function continueOrder(session: Session, model: string, body: Record<string, unk
   const start = address ? startAddressHash(address) : undefined;
   return nextStep(["optimize"], { name: "model", value: RECORD.folder(body) ?? model }, { ...flags,
     // The digest covers the line as it is printed, and that names the workspace by its ID alone (nextStep).
-    "check-sha256": checkedAsk(session.base, id, undefined, body, wait, start, attempt, startOnly, spotOf(flags), prepared, checkedHere),
+    "check-sha256": checkedAsk(session.base, id, undefined, body, wait, start, attempt, startOnly, attempt && body.runs_on === undefined ? OURS : spotOf(flags), prepared, checkedHere, flags.answers),
     "start-only": startOnly || undefined, prepared: startOnly ? prepared : undefined,
     "start-sha256": start, "start-attempt": attempt, wait: wait || undefined });
 }
@@ -1616,6 +1710,20 @@ function startGap(c: { at_most_cents?: number }, read: CheckData, elsewhere: boo
   return read.model_public === true ? "the answer differs from what was asked" : "RightNow did not say that the model is public";
 }
 
+/** An explicit choice of the usual calls is part of the pressed ask. It sorts after target.
+ * Keep the public page's validation for every choice, including a page found again by its digest. */
+function startAskDigest(...[o, check, spot = OURS]: Parameters<typeof publicStartDigest>): string | undefined {
+  const digest = publicStartDigest(o, check, spot);
+  if (!digest || o.body.record !== "none") return digest;
+  const { target } = o.ask;
+  return bodySha({
+    hardware: { gpu_count: check!.count, gpu_kind: check!.gpu },
+    hf_repo: check!.model, hf_revision: o.body.hf_revision, kind: spot.kind, runs_on: spot.runs_on,
+    ...(target && { target: { at_load: target.at_load, metric: target.metric, value_tenths_ms: Math.round(target.value * 10) } }),
+    without_call: true,
+  });
+}
+
 /** What the person wished for beside the setup, as the Start page reads it: the goals, then the sizes of their requests. */
 const wishedLink = (link: string, body: Readonly<Record<string, unknown>>): string => RECORD.link(withSizes(withFocus(link, (body.focus ?? null) as Goal[] | null), (body.sizes ?? null) as Size[] | null), body);
 /** The Start page holds no measurements of the person's own. The steps that lead there leave them out: the check already
@@ -1626,7 +1734,8 @@ function startPageAsk(body: Record<string, unknown>, flags: OrderFlags): [Record
   // Without them the same choice may be one GPU and nothing else, and its body is then the plain one, as the next command builds it.
   const plain = { candidates, target: target ?? null, yoursToday: null, todayGpu: null, oneJob: candidates.length > 1 || target !== undefined };
   // The place stands last, as the next command puts it (spotBody): the digest is of the very order of the members.
-  return [{ ...orderBody(rest, plain), ...(kind !== undefined && { kind }), ...(runs_on !== undefined && { runs_on }) }, { ...flags, ...Object.fromEntries(COMPARISON_FLAGS.map(flag => [flag, undefined])) }];
+  const without = body.record === "none";
+  return [{ ...orderBody(without ? RECORD.none(rest) : rest, plain), ...(without && { record: "none" }), ...(kind !== undefined && { kind }), ...(runs_on !== undefined && { runs_on }) }, { ...flags, ...Object.fromEntries(COMPARISON_FLAGS.map(flag => [flag, undefined])) }];
 }
 const MEASUREMENTS_LEFT_OUT = "The Start page does not include your measurements. The run measures the stock engine itself.";
 /** Where they go to the page, the next command holds them already, and no file is read again. */
@@ -1642,7 +1751,7 @@ const ORDER_PARAMS: Command["params"] = [
   { name: "revision", type: "string", description: "Only if chosen, the full Hugging Face commit (40 lowercase hex digits). Keep it on retries. A request cannot confirm the run's commit." },
   { name: "converted-copy-of", type: "string", unoffered: true, waits: true, description: "After a yes, the original commit with --revision set to the copy." },
   { name: "gpu", type: "string", completes: ["here", GPU_WORDS], required: true, description: "Use types from rightnow catalog or --gpu here for this machine's GPU type and count. For unlisted GPUs it also sends maker, name, type, memory, free memory and free disk. List up to four comma-separated types with --count or give each as KIND:N. RightNow checks each fit and suggests the best." },
-  { name: "count", type: "number", numeric: { integer: true, minimum: 1, maximum: MAX_GPUS }, description: "GPUs per type. Required unless using here or a count per type." },
+  { name: "count", type: "number", numeric: { integer: true, minimum: 1, maximum: MAX_GPUS }, description: "One GPU by default for a single type. With here, read the local count." },
   { name: "target-ms", type: "number", numeric: { minimum: 0.1, maximum: TARGET_MS_MAX }, description: `With --at-load, target ms per token after the first (0.1 to ${TARGET_MS_MAX}). Omit both without a target or text output. A stop rule, never a promise.` },
   { name: "at-load", type: "number", numeric: { integer: true, minimum: 1, maximum: 256 }, description: "Concurrent requests for --target-ms. See rightnow catalog for limits." },
   { name: "yours-today", type: "string", description: "Send only an approved rightnow-bench.v1 file as Yours today. Include --today-engine and --today-engine-version. Never called stock and never used for a price." },
@@ -1651,27 +1760,28 @@ const ORDER_PARAMS: Command["params"] = [
   { name: "today-engine-version", type: "string", description: "For --yours-today, use data.engine_version from rightnow detect." },
   { name: "focus", type: "string", completes: GOALS, description: "Up to five catalog goals in priority order, such as whole_answer,at_once:32. Use goal names with optional numbers. Default goal is faster answers. No promise." },
   { name: "sizes", type: "string", description: "Use request sizes if the catalog allows. Separate them with commas and no spaces. Include each share as a percentage, as in length:512@80. In rows:8-high:480-wide:640 rows counts inputs per call. high and wide are pixels before image processing. The check lists sizes to measure." },
-  { name: "answers", type: "string", completes: ANSWER_RULES, description: "If offered, how strictly the answers are held to the original's: identical, as_accurate or written. Start defaults to the recommendation or the current rule. You can change it there." },
+  { name: "answers", type: "string", completes: ANSWER_RULES, description: "If offered, how strictly the answers are held to the original's: identical, as_accurate or written. Start uses the current rule unless you choose another. You can change it there." },
   { name: "shared-card", type: "string", unoffered: true, description: "Only when asked: do other programs share the card? yes, no or unknown." },
   { name: "half-precision", type: "string", unoffered: true, description: "Only when asked: is the model loaded in half precision? yes, no or unknown." },
-  { name: "usual-load", type: "number", numeric: { integer: true, minimum: 1, maximum: USUAL_LOAD_MAX }, description: "Without a target, use usual concurrent requests as stated or measured with permission. On GPUs RightNow rents, count inputs per call if there is no text output. Sent only to the Start page, where it can change. The check names the rule for the answers that takes that many." },
+  { name: "usual-load", type: "number", numeric: { integer: true, minimum: 1, maximum: USUAL_LOAD_MAX }, description: "Without a target, use usual concurrent requests as stated or measured with permission. Sent only to the Start page, where it can change. The check names the rule for the answers that takes that many." },
   { name: "preference", type: "string", completes: PREFERENCES, description: "Choose a preference from rightnow catalog (default speed_per_user). The check says which goals are available." },
   { name: "engine", type: "string", unoffered: true, description: "Leave it out. RightNow picks the engine, and the run's page names it." },
   { name: "engine-version", type: "string", unoffered: true, description: "Leave it out, as --engine. It is read only with --engine." },
   WORKSPACE_PARAM,
 ];
 
-/** Whose GPUs the run is on, where this version carries such runs. Without either word they are GPUs that RightNow rents. */
-const OWN_PARAM: Command["params"] = !ownRoadHere() ? [] : [{ name: "own", type: "boolean",
-  description: "Run on the company's GPUs instead of renting through RightNow. Only if requested." },
-  { name: "between", type: "string", description: "With --own or --personal, use only the hours specified, local time (20:00-06:00). Not sent with the check." }];
+const OURS_PARAM = { name: "ours", type: "boolean", description: OURS_HELP } as const;
+const OWN_PARAM: Command["params"] = [...(ownRoadHere() ? [
+  { name: "own", type: "boolean" as const, description: "Use your own GPUs for production (default)." },
+  { name: "between", type: "string" as const, description: "Use only these local hours (20:00-06:00). Not sent with the check." },
+] : []), OURS_PARAM];
 /** Only for a person's own `optimize MODEL --gpu here`, which lends that very computer in the same window (person-order.ts). No other form of the command takes it. */
 const NO_LEND: Command["params"] = !ownRoadHere() ? [] : [{ name: "no-lend", type: "boolean", mcp: false,
   description: "At your terminal with --gpu here, show Start without lending this computer. Use for a run on another computer you control." }];
-const NO_LEND_HINT = "It is for a person at their own terminal, in rightnow optimize MODEL --gpu here. Leave it out. Nothing was sent.";
+const NO_LEND_HINT = "It is for a person at their own terminal, in rightnow optimize MODEL --gpu here. Leave it out. No model details were sent.";
 /** On the generated lines of such a run. */
-const OWN_PLACES: Command["params"] = OWN_PARAM.length ? [...["own", "personal"].map(name => ({ name, type: "boolean" as const, generated: true as const, description: "As checked." })),
-  { name: "between", type: "string", generated: true, description: "As checked." }] : [];
+const OWN_PLACES: Command["params"] = ownRoadHere() ? [OURS_PARAM, ...["own", "personal"].map(name => ({ name, type: "boolean" as const, generated: true as const, description: "As checked." })),
+  { name: "between", type: "string", generated: true, description: "As checked." }] : [OURS_PARAM];
 
 // A typed preview never resolves a file or device. Keep its allowlist shared
 // with the restricted MCP view. Workspace selectors only guard service calls.
@@ -1691,18 +1801,18 @@ export function previewGoalHint(name: string): string | undefined {
  * tool supplies dry-run itself and cannot accept workspace selectors. */
 export function previewParams(params: Command["params"], surface: "cli" | "tool"): Command["params"] {
   const wording: Record<string, string> = {
-    gpu: "One to four requested types in order, separated by commas. Use --count or give each as kind:N." + (surface === "cli" ? " Or use here alone to read local GPUs. Nothing is sent." : ""),
+    gpu: "One to four requested types in order, separated by commas. One GPU by default for one type. For several, use --count or give each as kind:N." + (surface === "cli" ? " Or use here alone to read local GPUs. Nothing is sent." : ""),
     count: "Whole GPUs per type. Which ones can be ordered is unknown here. Omit with per-type counts." + (surface === "cli" ? " With here, the CLI reads the count." : ""),
     "target-ms": `With --at-load, target ms per token after the first (0.1 to ${TARGET_MS_MAX}). Use at most one decimal place.`,
     "at-load": "With --target-ms, the whole number of requests at once. How many can be ordered is unknown here. Keep requests per second separate.",
-    "usual-load": "Without a target, use the stated concurrent request count. On GPUs RightNow rents, count inputs per call if there is no text output. For Start only.",
+    "usual-load": "Without a target, use the stated concurrent request count. For Start only.",
     preference: "Requested preference. The default is speed_per_user. Availability is unknown.",
     engine: "Leave it out. RightNow picks the engine, and the run's page names it.",
     workspace: "Optional workspace slug. Only the format is checked.",
     "workspace-id": "Optional API workspace ID. Only the format is checked.",
-    "dry-run": surface === "cli" ? `Preview typed settings locally without sign-in or files. Only --gpu here${ownRoadHere() ? ", --own and --personal read" : " reads"} GPUs. Ask before sharing.` : "Preview locally. No sign-in, file or GPU lookup. Ask before sharing.",
+    "dry-run": surface === "cli" ? `Preview typed settings locally without sign-in or files. The CLI can read local GPUs. Ask before sharing.` : "Preview locally. No sign-in, file or GPU lookup. Ask before sharing.",
   };
-  return params.filter(p => p.name === "model" || PREVIEW_SETTINGS.some(name => name === p.name) ||
+  return params.filter(p => ["model", "own", "personal", "ours", "between"].includes(p.name) || PREVIEW_SETTINGS.some(name => name === p.name) ||
     (surface === "cli" && ["dry-run", "workspace", "workspace-id", "from-brief"].includes(p.name)))
     .map(p => ({ ...p, description: wording[p.name] ?? p.description }));
 }
@@ -1713,11 +1823,22 @@ export const typedOrder = (p: Parsed): void => {
   if (p.flags.has("made-from")) RECORD.prepare(pathArg(p.words[1]!));
 };
 
+/** Run before the terminal can sign in or a brief can ask for the catalog. */
+export function folderParent(p: Parsed): string {
+  const parent = str(p, "made-from");
+  if (!parent || !isModelId(parent) || parent.length > 193 || !p.words[1]) throw usage("Give the model folder and --made-from ORG/NAME.", "Nothing was sent.");
+  if (bool(p, "ours")) throw usage("A model in a folder runs on your own GPUs.");
+  return parent;
+}
+
 /** Expand before the terminal, record, workspace and digest paths diverge. Neither
  * the path nor the local evidence can enter the request or any retry command. */
 export function withBrief(c: Command): Command {
   if (c.words.length !== 1 || !["check", "optimize"].includes(c.words[0]!)) return c;
   return { ...c, async run(p, io) {
+    // Refuse conflicting flags before reading a brief, recording, GPU or sign-in.
+    if (foldersOpen() && (p.flags.has("made-from") || p.flags.has("files-sha256"))) folderParent(p);
+    typedSpot(p);
     const path = str(p, "from-brief");
     if (path === undefined) return c.run(p, io);
     if (p.flags.has("models")) throw usage("--from-brief goes with one model.");
@@ -1726,11 +1847,12 @@ export function withBrief(c: Command): Command {
     const { proposals, gaps } = propose(evidence, (brief.today as SpeedRow[] | null)?.find(r => r.open === bench), saidLoad(brief));
     const flags = new Map(p.flags);
     flags.delete("from-brief");
-    const theirs = bool(p, "personal") || bool(p, "own") || str(p, "gpu")?.trim().toLowerCase() === "here" && ownRoadHere();
+    const theirs = !bool(p, "ours");
     const wanted = proposals.filter(x => !flags.has(x.flag) && !(x.flag === "sizes" && flags.has("call")));
     // A list request names no model, GPU, file or proposed number. The signed-in
     // check still holds the resulting body to its own catalog before sending.
-    const list = !wanted.length ? null : seenList()?.list ?? await lookList(apiBase(process.env), io.signal).then(raw => raw && readCatalog(raw));
+    const cached = wanted.length ? seenList()?.list : undefined, requested = wanted.length > 0 && !cached;
+    const list = !wanted.length ? null : cached ?? await lookList(apiBase(process.env), io.signal).then(raw => raw && readCatalog(raw));
     const { added, skipped } = list ? offeredSettings(wanted, flags, list, theirs, evidence) :
       { added: [], skipped: wanted.length ? ["The catalog was unavailable. No measured settings were added."] : [] };
     for (const setting of added) flags.set(setting.flag, String(setting.value));
@@ -1743,22 +1865,24 @@ export function withBrief(c: Command): Command {
     if (unseen && c.words[0] === "optimize" && added.length && !flags.has("check-sha256")) throw usage("Preview these measured settings before ordering.",
       "Use rightnow check with --from-brief and --dry-run first. Show the settings and follow the approved next line.");
     if (!io.json && !flags.has("dry-run")) for (const line of lines) io.err(line);
-    const expanded = { ...p, flags };
+    const expanded = copyParsed(p, { flags });
     const result = await c.run(expanded, io);
     const data = result.data as Record<string, unknown>;
     const preview = data?.dry_run === true;
-    const step = String(data?.next_step).replace("Nothing was looked up.", wanted.length ? "Only the catalog was requested for the suggestions." : "Nothing was looked up.")
+    const say = (line: string) => requested ? line.replace("Local preview. Nothing sent.", "The catalog was requested. No model details were sent.")
+      .replace("nothing sent:", "no GPU details sent:").replace("Nothing was looked up.", "Only the catalog was requested for the suggestions.")
+      .replace("Nothing but the workspace was looked up.", "The catalog and workspace were looked up.") : line;
+    const step = say(String(data?.next_step))
       .replace(/Whether a run takes \d+ requests at once today was not looked up either:[^.]+\./, list ? "The check confirms whether this model takes the requested load." : "Check the requested load in the catalog before you ask.");
     return { ...result, data: { ...data, from_brief: added, brief_notes: [...skipped, ...gaps],
+      ...(preview && typeof data.gpu_says === "string" && { gpu_says: say(data.gpu_says) }),
       ...(preview && { next_step: `Show data.from_brief and data.brief_notes. ${step}` }) },
-      ...(preview && { text: [result.text, ...lines].filter(Boolean).join("\n") }) };
+      ...(preview && { text: [say(result.text ?? ""), ...lines].filter(Boolean).join("\n") }) };
   } };
 }
 
-const OWN_NOT_TODAY = "This version of rightnow cannot start runs on your own GPUs yet. Nothing was sent. The same line without that flag checks the model for GPUs that RightNow rents. rightnow bench measures what your own engine does today, and sends nothing. Ask before either.";
+const OWN_NOT_TODAY = "This version of rightnow cannot start runs on your own GPUs yet. No model details were sent. Use the released CLI on the computer with your GPUs.";
 
-/** One part of --gpu that means this very computer, with a count behind it or none. */
-const isHere = (part: string): boolean => part.split(":")[0]!.trim().toLowerCase() === "here";
 /** A local preview reads one GPU type. An explicit number goes in --count. */
 export function previewGpuHere(gpus: string | undefined): boolean {
   if (gpus?.trim().toLowerCase() === "here") return true;
@@ -1773,15 +1897,26 @@ export function nameHereOnDisk(name: string): "folder" | "file" | "unread" | nul
   catch (e) { return ["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "") ? null : "unread"; }
 }
 
+/** Only the current public list can open a new folder check or lend. Its request has no sign-in or model. */
+export async function takesFolders(signal?: AbortSignal, env: Record<string, string | undefined> = process.env): Promise<boolean> {
+  if (!foldersOpen()) return false;
+  const list = await lookList(apiBase(env), signal).catch(e => {
+    if (signal?.aborted || !(e instanceof CliError)) throw e;
+    return null;
+  });
+  return !!(list && mostIn(list).takesOwnFiles);
+}
+
 /** Only where RightNow's own list takes the form. */
 const ownFolderHint = (): string => seenList(Date.now())?.list.takesOwnFiles ? "For your own model, add --made-from ORG/NAME and use your own GPUs.\n" : "";
 
 /** Validate the typed settings before any sign-in, hardware lookup or comparison file read. */
 function orderInput(p: Parsed, action: "check" | "optimize" | "preview", readsHere = false) {
-  const checking = action !== "optimize", places = [...(checking || ownRoadHere() ? ["personal"] : []), ...(ownRoadHere() ? ["own", "between"] : [])];
+  if (bool(p, "ours")) typedSpot(p);
+  const checking = action !== "optimize", places = ["ours", ...(checking || ownRoadHere() ? ["personal"] : []), ...(ownRoadHere() ? ["own", "between"] : [])];
   const extra = action === "preview" ? ["dry-run", "why", ...places] : [...COMPARISON_FLAGS, ...places, ...(checking ? ["body-sha256", "wait", "timeout", "why"] : ["wait", "timeout", "check-sha256", "start-sha256", "start-attempt", "start-only", "payment-shown", "until", NEWS_EXIT, "prepared"])];
   if (action === "preview") {
-    if (!bool(p, "dry-run")) throw usage("A local preview requires --dry-run.", "Leave off the value. Nothing was sent.");
+    if (!bool(p, "dry-run")) throw usage("A local preview requires --dry-run.", "Leave off the value. No model details were sent.");
     if (COMPARISON_FLAGS.some(name => p.flags.has(name))) {
       throw usage("A local preview cannot include a benchmark comparison.", "Leave out the comparison options. No file was read.");
     }
@@ -1818,25 +1953,21 @@ function orderInput(p: Parsed, action: "check" | "optimize" | "preview", readsHe
     throw usage("--revision takes the full Hugging Face commit.", "Use exactly 40 lowercase hexadecimal characters.");
   }
   const here = p.flags.get("gpu") === "here";
-  // This computer's own GPU is theirs by itself. Without --personal it is the company's.
-  const spot = spotOf({ own: bool(p, "own") || (here && ownRoadHere()), personal: bool(p, "personal"), between: str(p, "between") });
+  const spot = action === "optimize" && p.flags.has("start-attempt") && !parent && unplaced(p) ? OURS : typedSpot(p);
   if (here && p.words.length === 1) throw usage("Name the model.", "Use org/name before --gpu here.");
   const given = positional(p, 1, "model"), model = parent ?? given;
-  if (parent !== undefined && !hubName(parent)) throw usage("Give the model folder and --made-from ORG/NAME.", "Nothing was sent.");
-  if (parent && spot.runs_on !== "theirs") throw usage("A model in a folder runs on your own GPUs.", "Use --own, --personal or --gpu here. Nothing was sent.");
+  if (parent !== undefined && !hubName(parent)) throw usage("Give the model folder and --made-from ORG/NAME.", "No model details were sent.");
+  if (parent && spot.runs_on !== "theirs") throw usage("A model in a folder runs on your own GPUs.");
   if (model.length > 193 || !hubName(model)) throw usage("That is not a Hugging Face model name.", ownFolderHint() + "Give it as org/name, or as the link of its Hugging Face page.");
   // A check asks the page about a name without an owner. An order takes none, so it is refused here, before anything is sent.
   if (!checking && singleName(model)) throw usage("An order needs the model's whole name.", nameNeeded(model).hint);
   const folder = !parent && !NAMED_THERE.has(p) && revision === undefined ? nameHereOnDisk(model) : null;
   if (folder) {
-    throw usage(`${folder !== "unread" ? `That is a ${folder} on this computer.` : "That may be a folder on this computer: it could not be looked at."} Nothing was sent, not even its name.`, ownFolderHint() + "A run takes a model by its name on Hugging Face. If the model of this very name there is meant, give the link of its page instead: https://huggingface.co/ORG/NAME.");
+    throw usage(`${folder !== "unread" ? `That is a ${folder} on this computer.` : "That may be a folder on this computer: it could not be looked at."} Its name was not sent.`, ownFolderHint() + "A run takes a model by its name on Hugging Face. If the model of this very name there is meant, give the link of its page instead: https://huggingface.co/ORG/NAME.");
   }
-  // "here" would have to read and describe the GPU before it could ask about the name.
-  if (here && spot.runs_on === "theirs" && singleName(model)) throw nameNeeded(model);
   const gpuArg = req(p, "gpu", "the GPU type, as rightnow catalog lists it");
-  const countArg = num(p, "count", 1, MAX_GPUS, RANGE_ONLY);
+  const countArg = num(p, "count", 1, MAX_GPUS, RANGE_ONLY) ?? (!here && !/[:,]/.test(gpuArg) ? 1 : undefined);
   if (countArg !== undefined && !Number.isInteger(countArg)) throw usage("--count takes a whole number of GPUs.", `Give it without a fraction, such as --count ${Math.max(1, Math.round(countArg))}.`);
-  if (!here && countArg === undefined && !gpuArg.includes(":")) throw usage("--count is required: how many GPUs of that type, such as --count 1.");
   const preference = str(p, "preference") ?? "speed_per_user";
   if (!PREFERENCE_WORD.test(preference)) throw usage(action === "preview"
     ? "--preference takes up to 32 lowercase letters, digits or underscores. Start with a letter."
@@ -1859,6 +1990,7 @@ function orderInput(p: Parsed, action: "check" | "optimize" | "preview", readsHe
   const addressHash = str(p, "start-sha256");
   const attempt = str(p, "start-attempt");
   const startOnly = bool(p, "start-only");
+  if (!checking && reviewed && !attempt && unplaced(p)) throw changedApproval(p);
   if (startOnly && (action !== "optimize" || bool(p, "wait") || !reviewed || !addressHash || !expected)) {
     throw usage("Use --start-only only on the exact command returned by check. Nothing was submitted.");
   }
@@ -1880,12 +2012,15 @@ function orderInput(p: Parsed, action: "check" | "optimize" | "preview", readsHe
   if (action === "optimize") newsExit(p);
   if (addressHash !== undefined && (!reviewed || !/^[a-f0-9]{64}$/.test(addressHash))) throw usage("Keep --start-sha256 with the checked command.");
   if (reviewed && bool(p, "wait") && !addressHash) throw usage("Keep the original Start address digest with the wait command.");
-  if (!checking && (expected === undefined) !== (reviewed === undefined)) throw usage("Keep --workspace-id and --check-sha256 together from the original command.",
+  if (!checking && (spot.runs_on === "ours" || reviewed || startOnly) && (expected === undefined) !== (reviewed === undefined)) throw usage("Keep --workspace-id and --check-sha256 together from the original command.",
     "Run rightnow check first. It prints the optimize command to use.");
   if (here && reviewed !== undefined) throw usage("Keep the GPU type and count from the original command. No hardware was read.");
   // A run on their own GPUs starts on the Start page alone, never by an order that this command sends itself.
-  if (!checking && spot.runs_on === "theirs" && !startOnly && attempt === undefined) throw usage("A run on your own GPUs starts on its Start page. Nothing was submitted.",
-    "Run rightnow check first. It prints the optimize command to use.");
+  if (!checking && spot.runs_on === "theirs" && !startOnly && attempt === undefined) {
+    if (reviewed) throw changedApproval(p);
+    throw Object.assign(usage("A run on your own GPUs starts on its Start page. Nothing was submitted.",
+      "Run rightnow check first. It prints the optimize command to use."), { next: changedApproval(p).next });
+  }
   if (reviewed !== undefined && !/^[a-f0-9]{64}$/.test(reviewed)) throw usage("--check-sha256 takes the digest from the checked command.");
   const answers = str(p, "answers");
   if (answers !== undefined) closedWord("answers", answers, ANSWER_RULES);
@@ -1923,7 +2058,7 @@ function orderInput(p: Parsed, action: "check" | "optimize" | "preview", readsHe
     const body = RECORD.with(p, orderBody({ hf_repo: model, ...(revision ? { hf_revision: revision } : {}), ...(converted && { converted_copy: converted }), preference, ...(engine ? { engine } : {}), ...(engineVersion ? { engine_version: engineVersion } : {}), ...(goals && { focus: goals }), ...(sizes && { sizes }), ...(shared !== undefined && { shared_card: shared }), ...(half !== undefined && { half_precision: half }) }, ask));
     // What the order takes besides the GPU, as it was read: the preference when not the default, the engine and its
     // version, and the workspace pin, which guards the order as it guarded the check.
-    const kept = { revision, "converted-copy-of": converted?.model_commit, preference: preference === "speed_per_user" ? undefined : preference, engine, "engine-version": engineVersion, answers, "usual-load": usual, focus: goals ? focusText(goals) : undefined, sizes: sizes ? sizesText(sizes) : undefined, "shared-card": shared === true ? "yes" : shared, "half-precision": half === undefined ? undefined : halfText(half), workspace: workspace ?? undefined, ...RECORD.kept(p) };
+    const kept = { revision, "converted-copy-of": converted?.model_commit, preference: preference === "speed_per_user" ? undefined : preference, engine, "engine-version": engineVersion, answers, "usual-load": usual, focus: goals ? focusText(goals) : undefined, sizes: sizes ? sizesText(sizes) : undefined, "shared-card": shared === true ? "yes" : shared, "half-precision": half === undefined ? undefined : halfText(half), workspace: workspace ?? undefined, "workspace-id": expected ?? undefined, ...RECORD.kept(p) };
     // The same ask again, every flag as it was read, for check's next: following it orders the body this check sent. Yours
     // today goes by its full path, with the engine it was measured on, so the line runs from any folder and over MCP.
     const today = ask.yoursToday !== null ? { "today-engine": todayEngine, "today-engine-version": todayVersion } : {};
@@ -1940,12 +2075,51 @@ function orderInput(p: Parsed, action: "check" | "optimize" | "preview", readsHe
   };
   // The whole line reads by here, so the one without the copy does too. A recording stays out of it, because it goes with a commit.
   copyTaken(model, p.flags, () => checkLine(p, Object.entries(RECORD.none(Object.fromEntries(p.flags)))
-    .filter(([name]) => name !== "revision" && name !== "converted-copy-of" && ["dry-run", "own", "personal", "between", "workspace", ...PREVIEW_SETTINGS, ...COMPARISON_FLAGS].includes(name)), {}));
+    .filter(([name]) => name !== "revision" && name !== "converted-copy-of" && ["dry-run", "ours", "own", "personal", "between", "workspace", "workspace-id", "made-from", ...PREVIEW_SETTINGS, ...COMPARISON_FLAGS].includes(name)), parent ? { "dry-run": true } : {}));
   return { here, workspace, expected, reviewed, addressHash, attempt, startOnly, spot, prepared, why, build };
 }
 
-/** The place of a run as its two flags. A personal run says it by itself. */
-const placeFlags = (spot: Spot) => ({ personal: spot.kind === "personal" ? true as const : undefined, own: spot.kind !== "personal" && spot.runs_on === "theirs" ? true as const : undefined, between: spot.between });
+/** Validate a preparation with the same reader as its check. Work on a copy so
+ * resolving a link cannot change the original approval or watch command. */
+export function validatePreparation(p: Parsed): void {
+  const typed = copyParsed(p, { words: ["check", p.words[1]!], flags: new Map(p.flags).set("dry-run", true) });
+  const { here } = orderInput(typed, "preview", true);
+  if (!here) targetOf(typed);
+}
+
+/** A standalone check may be about another host. A preparation on this host
+ * must not send or ask for more devices than the driver can see. */
+export function requireVisibleCount(p: Parsed, visible: number): void {
+  const count = Number(p.flags.get("count"));
+  if (Number.isInteger(visible) && count > visible) throw new CliError("start_refused",
+    `This run asks for ${count} GPUs. This computer sees ${visible}.`, "machine",
+    "Use the computer with that many GPUs, or choose a smaller --count and review the new settings.",
+    { data: { reason: "count" } });
+}
+
+/** Name the place even when it was implicit, so a continuation has the same meaning in older versions. */
+export const placeFlags = (spot: Spot) => ({ personal: spot.kind === "personal" ? true as const : undefined,
+  own: spot.kind !== "personal" && spot.runs_on === "theirs" ? true as const : undefined,
+  ours: spot.runs_on === "ours" ? true as const : undefined, between: spot.between });
+
+/** A changed approval can only lead to a fresh preview. Never carry a Start attempt or the old yes into it. */
+function changedApproval(p: Parsed): CliError {
+  const flags = [...p.flags].filter(([k]) => [...PREVIEW_SETTINGS, "workspace", "workspace-id", "call", "models", "made-from", "why", "between", "own", "personal", "ours"].includes(k));
+  const step = checkLine(p, flags, { ...(unplaced(p) && { own: true }), ...(NAMED_HERE.has(p) && { gpu: "here" }), "dry-run": true });
+  return Object.assign(new CliError("usage", "The checked request, destination or action changed. Nothing was submitted.", "usage",
+    "Check again. Show the new preview and wait for permission.", { data: { sent: false }, next: [step] }), { person: `Check again:\n  ${nextLine(step)}` });
+}
+/**
+ * RightNow lists this type with another memory than its driver reads here, as of a part of a card. A person's own terminal keeps the
+ * list that said so, and their next preview shows the GPU as it was read. A process that an agent starts keeps none, so its next
+ * preview would be the same one again: that one ends here, with the reason and the line for the person.
+ */
+function partOfCard(p: Parsed, list: Catalog): CliError {
+  if (listNames() !== null) return changedApproval(p);
+  const { gpu } = NAMED_HERE.get(p)!, listed = list.gpus.find(g => g.kind === gpuHere(list, gpu, p).kind)?.memory_gb, line = ownLine("check", p.words[1]!, "--gpu", "here");
+  return new CliError("usage", `This GPU has ${gpuMemoryGiB(gpu.memory_gb)} GB here, and RightNow lists its type with ${listed} GB.`, "usage",
+    `Nothing was submitted. It counts as a part of a card, and only a person's own terminal can check one today. Ask the person to run there: ${line}`, { data: { sent: false } });
+}
 /**
  * The target goes, every other setting stays, and it is a check again: a changed ask has its own cost and needs its own yes.
  * `again` never holds a digest of the ask that was refused.
@@ -1963,10 +2137,9 @@ function noTextMeasured(model: string, again: Record<string, string | number | t
   const step = nextStep(["check"], { name: "model", value: model }, { ...again, ...Object.fromEntries(COMPARISON_FLAGS.map(name => [name, undefined])) });
   return Object.assign(new CliError("usage", "This model writes no text, so the measurement of a text server is not of it.", "usage",
     "Tell the person, and leave those numbers out: next is the same check without them. For such a model time ten calls of their own program instead, and keep those times here.", { next: [step], data: { sent, measurement_sent: measured } }),
-    { person: `${!sent ? "Nothing was sent." : measured ? "Nothing was ordered." : "Nothing was ordered, and your measurement was not sent."}\nNext: ${shellLine(step, io)}` });
+    { person: `${!sent ? "No model details were sent." : measured ? "Nothing was ordered." : "Nothing was ordered, and your measurement was not sent."}\nNext: ${shellLine(step, io)}` });
 }
 
-/** For a coding agent, so that it never takes a preview for a yes to the names. */
 /** A check for the person's own GPUs that carries no measurement of theirs: its next line asks nothing of them. */
 const THEIR_PAGE_NEXT = "Tell the person data.about_run. Then run next without another question, data.ask is not asked here: it prepares the Start page. It sends what this check sent once more, and for that page also the usual load, the rule for the answers, the hours and the reasons that next names. It places no order and costs nothing. Give them its link. Only they press Start.";
 const namesUnchecked = (load = 1, here?: "listed" | "here", signed = false): string => "Nothing was looked up. Whether RightNow knows this model and this GPU type shows only in the check. " +
@@ -1981,7 +2154,7 @@ const wordsOf = (body: Record<string, unknown>): Words => ({ preference: String(
 /** A local hint, never proof of access. Never open the keychain or substitute the default for an override. */
 export function localSignIn(): { signed_in: string | false; id?: string } {
   try {
-    if (process.env.RIGHTNOW_TOKEN || process.env.RIGHTNOW_PROFILE) return { signed_in: "unread" };
+    if (process.env.RIGHTNOW_TOKEN || (process.env.RIGHTNOW_PROFILE && !activeProfile())) return { signed_in: "unread" };
     const saved = store.savedWorkspace();
     // The store also returns null for an existing record it could not decode.
     if (!saved) return { signed_in: statSync(store.credentialsPath(process.env), { throwIfNoEntry: false }) ? "unread" : false };
@@ -1994,18 +2167,78 @@ export function localSignIn(): { signed_in: string | false; id?: string } {
 
 export function checkPreview(p: Parsed, io?: Io): Result { return besideLink(checkPreviewOf(p, io), p); }
 /** The check that was typed, as a step: these flags of it, a number as a number, and what is added. One order of them, the command's own, so a shell and a tool hand out the same line. */
-export function checkLine(p: Parsed, flags: Iterable<readonly [string, string | true]>, more: Record<string, string | true | undefined>, command: "check" | "prepare" = "check"): Next {
+export function checkLine(p: Parsed, flags: Iterable<readonly [string, string | true]>, more: Record<string, string | number | true | undefined>, command: "check" | "prepare" = "check"): Next {
   const numbers = new Set(ORDER_PARAMS.filter(param => param.type === "number").map(param => param.name)), place = (name: string) => (ORDER_PARAMS.findIndex(param => param.name === name) + 1 || ORDER_PARAMS.length + 1);
-  return nextStep([command], { name: "model", value: p.words[1]! }, { ...Object.fromEntries([...flags].sort(([a], [b]) => place(a) - place(b)).map(([name, value]) => [name, numbers.has(name) ? Number(value) : value])), ...more });
+  const typed = placeSwitches(p, flags);
+  return nextStep([command], { name: "model", value: p.words[1]! }, { ...Object.fromEntries([...typed].sort(([a], [b]) => place(a) - place(b)).map(([name, value]) => [name, numbers.has(name) ? Number(value) : value])), ...more });
 }
 
-/**
- * Which types start any run today is the catalog's answer, and reading that sends nothing of theirs. So a check that is too long for an
- * agent's output leaves that list to it. Everything else of a check is about this model, a price, a reason, a question or a step, and stays.
- */
+/** Approval and the measured comparison belong to the previous place. */
+function placePreview(n: Next): Next {
+  const { model, ...flags } = n.arguments;
+  for (const key of ["body-sha256", "record-sha256", "record-kept", "files-sha256", ...COMPARISON_FLAGS]) delete flags[key];
+  return nextStep(["check"], { name: "model", value: String(model) }, { ...flags as Record<string, string | number | true>, "dry-run": true });
+}
+
+/** Keep the typed GPU, count and workspace for a check that needs the person first. */
+export function afterCheck(r: Result, p: Parsed): Result {
+  let data = r.data as Partial<CheckData> & { places?: Place[]; this_computer?: { reason: string }; dry_run?: boolean };
+  if (!data || !p.words[1] || data.dry_run) return r;
+  if (data.this_computer && (p.flags.get("gpu") === "here" || ["gpu_busy", "already_lent"].includes(data.this_computer.reason))) {
+    const flags = [...p.flags].filter(([key]) => !["json", "human"].includes(key));
+    const id = r.ifYes?.arguments["workspace-id"] ?? r.next?.find(n => n.arguments["workspace-id"])?.arguments["workspace-id"];
+    const resume = checkLine(p, flags, { ...placeFlags(typedSpot(p)), ...(!p.flags.has("workspace-id") && typeof id === "string" && { "workspace-id": id }) });
+    const text = r.text?.split("\n").filter(line => !line.startsWith("Next: ")).join("\n");
+    return { ...r, next: undefined, ifYes: undefined, text: [text, `Resume: ${nextLine(resume)}`].filter(Boolean).join("\n"),
+      data: { ...data, resume, next_step: "Tell the person data.this_computer.says. Once that is resolved run data.resume." } };
+  }
+  const changesPlace = (n: Next) => n.argv[1] === "check" && (n.arguments.ours === true) !== bool(p, "ours");
+  let offers = r.next ?? [], text = r.text;
+  if (data.resume && changesPlace(data.resume)) {
+    const { resume, ...same } = data;
+    data = { ...same, next_step: "Ask the person before previewing a check on different GPUs." };
+    offers = [resume, ...offers];
+    text = [text?.split("\n").filter(line => !line.startsWith("Resume: ")).join("\n"), `Next: ${nextLine(resume)}`].filter(Boolean).join("\n");
+  }
+  if (!offers.length || (data.startable !== false && !data.resume && !offers.some(changesPlace))) return r;
+  // A typed preview can run immediately. Keep every alternative that needs a yes, including comparisons and recordings.
+  const pending: Next[] = [], next: Next[] = [];
+  const seen = new Set([data.resume, r.ifYes].map(n => n?.argv.join("\n")));
+  for (const offered of offers) {
+    const changed = changesPlace(offered);
+    const n = changed ? placePreview(offered) : offered;
+    const key = n.argv.join("\n");
+    if (changed) {
+      const json = text?.includes(nextLine(offered, true)) ?? false;
+      text = text?.replaceAll(nextLine(offered, json), () => nextLine(n, json));
+      if (seen.has(key)) text = text?.split("\n").filter(line => line !== `Next: ${nextLine(n, json)}`).join("\n");
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!changed && (n.argv[1] !== "check" || n.arguments["dry-run"])) { next.push(n); continue; }
+    const preview = !changed && !r.ifYes && suggestedPreview(n);
+    if (preview) {
+      next.push(preview);
+      const json = text?.includes(nextLine(n, true)) ?? false;
+      text = text?.replaceAll(nextLine(n, json), () => nextLine(preview, json));
+    } else {
+      pending.push(n);
+      for (const json of [true, false]) text = text?.replace(`Next: ${nextLine(n, json)}`, () => `Only with your yes: ${nextLine(n, json)}`);
+    }
+  }
+  if (!pending.length) return { ...r, data, text, next: next.length ? next : undefined };
+  const several = pending.length > 1 || !!r.ifYes || next.length > 0, where = several ? "data.checks" : "data.if_yes";
+  const step = data.next_step?.replace(/\b(?:data\.)?next\b(?= with --own| is for the GPUs| only with a yes| for it\.|[.,:]|$)/g, where);
+  return { ...r, next: next.length ? next : undefined, ifYes: several ? r.ifYes : pending[0],
+    data: { ...data, ...(several && { checks: pending.map(n => ({ if_yes: asTask(n) })) }),
+      next_step: [step, several ? "Ask which check they want. Run only the chosen data.checks entry's if_yes." : "Run data.if_yes only with the person's yes."].filter(Boolean).join(" ") },
+    text };
+}
+/** Leave the catalog list to its own command where the whole answer would be too long. */
 function listLeft(run: Command["run"]): Command["run"] {
   return async (p, io) => {
-    const answer = await run(p, io);
+    const typed = new Map(p.flags);
+    const answer = afterCheck(await run(p, io), copyParsed(p, { flags: typed }));
     if (!io.json || fitsAnswer(answer)) return answer;
     const { starts_today_gpus: starts, ...data } = answer.data as Record<string, unknown>;
     return starts ? { ...answer, data: { ...data, more: ownLine("catalog", "--json") } } : answer;
@@ -2049,8 +2282,8 @@ export async function recordGpuHere(p: Parsed, io: Io): Promise<(r: Result) => R
   // Without the recording the check describes such a GPU by what it is. That helps a model that needs none, and only such a one.
   const { call: _call, "record-sha256": _sha, "record-kept": _kept, ...rest } = lineAgain(p), withoutRecord = Object.entries(rest);
   const plain = none && isModelId(p.words[1] ?? "") ? checkLine(p, [...withoutRecord, ["gpu", "here"], ...(count === undefined ? [] : [["count", count] as const])], { "dry-run": true }) : null;
-  const newer = listAtHand(undefined, true)?.recordAnyCard === true, goesOn = `${newer ? `${RECORDS_NEWER.fact} ${RECORDS_NEWER.next}` : "Check with a GPU of your own from RightNow's list to use it."} ${plain ? `If the model needs no recording, the same check without it goes on with this GPU: ${shellLine(plain, io)}` : "Models that need no recording go on with this GPU: check them one by one with --gpu here."}`;
-  if (p.flags.get("gpu") === NO_KIND) throw none ? new CliError("usage", "This GPU is on no list of RightNow's yet, so the recording stays on this computer.", "usage", `Nothing was sent. ${goesOn}`, { data: { sent: false }, ...(plain && { next: [plain] }) }) : noType();
+  const newer = listAtHand(undefined, true)?.recordAnyCard === true && newerKnown(), goesOn = `${newer ? `${RECORDS_NEWER.fact} ${RECORDS_NEWER.next}` : "This version can't record a call for this GPU. Check with a GPU of your own from RightNow's list to use it."} ${plain ? `If the model needs no recording, the same check without it goes on with this GPU: ${shellLine(plain, io)}` : "Models that need no recording go on with this GPU: check them one by one with --gpu here."}`;
+  if (p.flags.get("gpu") === NO_KIND) throw none ? new CliError("usage", "This GPU is on no list of RightNow's yet, so the recording stays on this computer.", "usage", `No recording was sent. ${goesOn}`, { data: { sent: false }, ...(plain && { next: [plain] }) }) : noType();
   const says = none ? `${read} This GPU is on no list of RightNow's yet, so the recording may stay on this computer. ${goesOn}` : read;
   return r => {
     const data = r.data as Record<string, unknown>;
@@ -2058,7 +2291,9 @@ export async function recordGpuHere(p: Parsed, io: Io): Promise<(r: Result) => R
   };
 }
 function checkPreviewOf(p: Parsed, io?: Io): Result {
-  const input = orderInput(p, "preview"), { spot, why } = input, { body: typed, ask, preference } = input.build(), personal = spot.kind === "personal", body: Record<string, unknown> = { ...typed, ...spotBody(spot) };
+  const input = orderInput(p, "preview"), { spot, why } = input, { body: typed, ask, preference } = input.build(), personal = spot.kind === "personal";
+  // The preview covers everything that could go, even where an older server takes less.
+  const body = checkWithAnswers({ ...measuredBody(typed, OWN_MACHINE.get(p), ask.candidates[0]!.gpu_count), ...spotBody(spot) }, str(p, "answers"), true);
   const words = wordsOf(typed);
   // No io is the restricted, typed-only MCP preview. It cannot read the local workspace or offer a sending step.
   const saved = io && !io.agentOrder ? localSignIn() : undefined;
@@ -2093,17 +2328,18 @@ function checkPreviewOf(p: Parsed, io?: Io): Result {
   return {
     command: "check",
     // Everything that was typed, and the digest of what is shown: the line that sends exactly this, after the yes.
-    ...(saved && { ifYes: checkLine(p, flags, { "body-sha256": sha, ...(saved.id && { "workspace-id": saved.id }) }) }),
+    ...(saved && { ifYes: checkLine(p, flags, { ...placeFlags(spot), "body-sha256": sha, ...(saved.id && { "workspace-id": saved.id }) }) }),
     data: { dry_run: true, sent: false, ...(saved && { signed_in: saved.signed_in }), workspace_checked: false, names_checked: false, preference_source: namedGoal ? "supplied" : "default", body, body_sha256: sha,
       before_check: known.join(" ").replaceAll("\n", " "),
-      // A wish for the Start page alone: no member of what is sent, so it is named beside it.
+      // Settings carried to the Start page, including the answer rule when the check takes it.
       ...((p.flags.has("answers") || p.flags.has("usual-load") || p.flags.has("why") || spot.between) && { for_start_page: { ...(spot.between && { between: spot.between }), ...(p.flags.has("answers") && { answers: str(p, "answers") }), ...(p.flags.has("usual-load") && { usual_load: Number(str(p, "usual-load")) }), ...(p.flags.has("why") && { why }) } }),
       ask: io?.agentOrder ? sends(body, undefined, mayTakeFewer(p)) : checkQuestion({ body, agent: hostLabel(), fewer: mayTakeFewer(p), workspace }), next_step: namesUnchecked(ask.target?.at_load, undefined, !!workspace) },
     text: [
       prose("Local preview. Nothing sent."),
       ...rows([
         ["Hardware", hardware],
-        ["Place", body.runs_on === "theirs" ? personal ? "your own computer" : "your own GPUs" : null],
+        ...(OWN_MACHINE.get(p)?.memory_gb ? [["Memory", `${OWN_MACHINE.get(p)!.memory_gb} GB per GPU`] as [string, string]] : []),
+        ["Place", body.runs_on === "theirs" ? personal ? "your own computer" : "your own GPUs" : "RightNow's GPUs"],
         ["Hours", spot.between ? `${spot.between} by its own clock (for the Start page alone)` : null],
         ["Goal", namedGoal ? preference : "Faster answers (default)"],
         ["Target", ask.target ? `${ask.target.value} ms per token after the first` : null],
@@ -2142,6 +2378,7 @@ export async function modelWorkspace(session: Session, pin: string | null, expec
   }
   if ((saved && saved !== id) || (currentId && currentId !== id)) throw new CliError("other_workspace", "The workspace changed. " + stopped, "auth", ERRORS.other_workspace.next);
   if ((expected && expected !== id) || (pin && slug !== pin)) throw notYourWorkspace(slug ?? id, stopped);
+  noteWorkspace(id, slug ?? undefined);
   // The name as this same answer gives it, for the questions a person reads. It decides nothing.
   return { id, slug, name: obj(r.body?.workspace).name };
 }
@@ -2158,7 +2395,10 @@ async function confirmModelWorkspace(session: Session, io: Io, workspace: { id: 
     io.err(`Workspace ${companyWords(name, slug)}, API ID ${id}`);
     if (sends) io.err(fitHint(sends, 78));
     const prompt = action === "check" ? "Send model details here for a check? [y/N] " : "Submit this optimization request here? [y/N] ";
-    if (await answeredYes(prompt, signal)) return;
+    if (await answeredYes(prompt, signal)) {
+      await modelWorkspace(session, slug, id, signal);
+      return;
+    }
     throw new CliError("call_cancelled", "Stopped before sending model details.", "stopped", "Check the workspace before continuing.");
   }
   // A script in CI goes on with the workspace of its key, only named in what it prints. The record of a real call never does: the
@@ -2175,12 +2415,12 @@ async function confirmModelWorkspace(session: Session, io: Io, workspace: { id: 
     return typeof value === "string" ? [[param.name, param.type === "number" ? Number(value) : value]] : [];
   }));
   // Said yes to before the sign-in: the same check, with the same words of who it is for and the digest of what was shown.
-  const named = { ...typed, personal: bool(asked, "personal") || undefined, own: bool(asked, "own") || undefined, between: str(asked, "between"), why: action === "check" ? str(asked, "why") : undefined, ...RECORD.kept(asked), workspace: slug, "workspace-id": id };
+  const named = { ...typed, ...placeFlags(typedSpot(asked)), why: action === "check" ? str(asked, "why") : undefined, ...RECORD.kept(asked), workspace: slug, "workspace-id": id };
   const check = (more: Record<string, string | true | undefined>) => nextStep(["check"], { name: "model", value: asked.words[1]! }, { ...named, ...more });
   const said = action === "check" ? str(asked, "body-sha256") : undefined, again = check({ "body-sha256": said });
   // Only a check that a person said yes to goes on with its own line. Any other one goes on with its preview, which sends
   // nothing. A preview reads no card and no file, so where the check needs one of them there is no line to go on with.
-  const next = action !== "check" ? undefined : said !== undefined ? [again]
+  const next = action !== "check" || said !== undefined ? undefined
     : here || COMPARISON_FLAGS.some(name => asked.flags.has(name)) ? undefined : [check({ "dry-run": true })];
   const line2 = shellLine(again, io);
   throw Object.assign(new CliError("workspace_confirmation_required", `Signed in. ${line} needs confirmation. No model details were sent.`, "refused",
@@ -2193,7 +2433,9 @@ const asksOffer = (body: { focus?: unknown; sizes?: unknown; shared_card?: unkno
   !!(body.focus || body.sizes || body.shared_card !== undefined || body.half_precision !== undefined || RECORD.is(body));
 
 async function orderAsk(p: Parsed, action: "check" | "optimize", io: Io, signal?: AbortSignal) {
-  const { here, workspace, expected, reviewed, addressHash, attempt, startOnly, spot, prepared, why, build } = orderInput(p, action), personal = spot.kind === "personal", kindOf = spotBody(spot);
+  const { here, workspace, expected, reviewed, addressHash, attempt, startOnly, spot, prepared, why, build } = orderInput(p, action);
+  // Only a read of a previously registered Start uses the old, placeless body and digest.
+  const legacy = !!attempt && !p.flags.has("made-from") && unplaced(p), kindOf = legacy ? {} : spotBody(spot);
   // Validate locally before reading a sign-in, except when "here" needs the
   // catalog. Neither hardware nor the catalog is read before confirmation, but for a word that nobody here knows.
   // A line that names its workspace needs no confirmation: there the catalog leaves beside the look at the workspace.
@@ -2211,15 +2453,14 @@ async function orderAsk(p: Parsed, action: "check" | "optimize", io: Io, signal?
   // A printed line names the workspace by its ID alone. One from an older rightnow has the short address in its digest too.
   // A short address given beside the ID is compared with the sign-in's own below, whatever the digest holds.
   const matches = (local: boolean) => ready && expected && reviewed && [undefined, ready.kept.workspace].some(slug =>
-    reviewed === checkedAsk(session.base, expected, slug, { ...ready.body, ...kindOf }, bool(p, "wait"), addressHash, attempt, startOnly, spot, prepared ? shownText(prepared) : undefined, local));
+    reviewed === checkedAsk(session.base, expected, slug, { ...ready.body, ...kindOf }, bool(p, "wait"), addressHash, attempt, startOnly, spot, prepared ? shownText(prepared) : undefined, local, ready.kept.answers));
   const checkedHere = startOnly && spot.runs_on === "theirs" && !!matches(true);
   if (ready && expected && reviewed && !checkedHere && !matches(false)) {
     if (attempt || (addressHash && bool(p, "wait"))) {
       const lost = lostStart({ workspace: ready.kept.workspace, "workspace-id": expected });
       throw Object.assign(usage("The Start wait changed. Do not submit again.", lost.hint), { person: lost.person });
     }
-    throw usage("The checked request, destination or action changed. Nothing was submitted.",
-      "Review the current settings and measurements before sharing them. Run rightnow check again only with permission.");
+    throw changedApproval(p);
   }
   signal?.throwIfAborted();
   // A newer RightNow may take a word that this version does not know. Its list says so, before the person is asked anything.
@@ -2227,9 +2468,9 @@ async function orderAsk(p: Parsed, action: "check" | "optimize", io: Io, signal?
   signal?.throwIfAborted();
   // Only where the line itself names the workspace, so nobody is asked about it, and where the list is asked for in any case or by nearly
   // every such check. A profile asks for nothing before its workspace is known.
-  const early = (workspace || expected) && !activeProfile() && !BOARD_ASKED.has(p) && !justRead(session) ? EARLY_LIST.getStore() : undefined;
-  const how = !ready || asksOffer(ready.body) ? {} : kindOf.runs_on !== undefined || !ready.ask.target ? LIST_BESIDE : null;
-  const { id: workspaceId, slug, name: company } = await modelWorkspace(session, workspace, expected, signal, undefined, undefined, early && how
+  const early = !attempt && (workspace || expected) && !activeProfile() && !BOARD_ASKED.has(p) && !justRead(session) ? EARLY_LIST.getStore() : undefined;
+  const how = !ready || asksOffer(ready.body) ? {} : LIST_BESIDE;
+  const { id: workspaceId, slug, name: company } = await modelWorkspace(session, workspace, expected, signal, undefined, undefined, early
     ? () => early.leave(session.base, { method: "GET", path: "/catalog", token: session.creds.access_token, signal, ...how }) : undefined);
   // The list that the same sign-in read for the boards a moment ago is this command's list.
   const boards = BOARD_LIST.get(p);
@@ -2255,8 +2496,7 @@ async function orderAsk(p: Parsed, action: "check" | "optimize", io: Io, signal?
   if (machineLine !== null && action !== "check" && str(p, "gpu")?.split(":")[0] === NO_KIND) throw noType();
   const built = ready ?? build(), { model, gpu, count, preference, ask, kept, today, yoursToday } = built, own = action === "check" ? OWN_MACHINE.get(p) : undefined;
   // A GPU that no list holds is named by the machine alone, never by a kind that nobody else knows.
-  const { gpu_kind: _kind, gpu_count: _count, ...unnamed } = built.body as Record<string, unknown>;
-  const body: Record<string, unknown> = { ...(own ? { ...unnamed, machine: { ...own, count } } : built.body), ...kindOf };
+  const body: Record<string, unknown> = { ...measuredBody(built.body, own, count), ...kindOf };
   // Only an existing registration may continue as a read, without sending this request.
   if (!attempt && !hostedStart(built.body)) throw differentRunLocation();
   // The goals and the sizes are held to what RightNow offers today before the model is sent. A wait that goes on asks nothing anew.
@@ -2272,7 +2512,7 @@ async function orderAsk(p: Parsed, action: "check" | "optimize", io: Io, signal?
   const again = { ...askFlags(ask, yoursToday !== undefined ? resolve(pathArg(yoursToday)) : undefined), ...today, ...kept,
     // This machine's own card shares a listed name at the most. Asked again by that name, it would be another card.
     ...(own && { gpu: "here", count: p.flags.has("count") ? count : undefined }),
-    personal: personal ? true as const : undefined, own: !personal && spot.runs_on === "theirs" ? true as const : undefined, workspace: slug ?? undefined, between: spot.between, "workspace-id": workspaceId };
+    ...placeFlags(spot), ...(legacy && { ours: undefined }), workspace: slug ?? undefined, "workspace-id": workspaceId };
   if (offered && built.body.sizes) {
     // Where no size is taken, how many go in one call is no loss: it goes as the usual load. On their own GPUs a run is measured with one, and that is said.
     const most = sizesTaken(offered, spot.runs_on === "theirs"), calls = most === undefined && !ask.target ? callsOf(built.body.sizes as Size[]) : undefined;
@@ -2331,7 +2571,7 @@ async function spelledCheck(p: Parsed, io: Io, catalog: Catalog, offer: Offer, a
     for (const name of ["body-sha256", "count", "workspace"]) flags.delete(name);
     flags.set("gpu", read.map(c => `${c.clear}:${c.gpu_count}`).join(","));
     flags.set("workspace-id", o.workspaceId);
-    const again: Parsed = { ...p, flags };
+    const again = copyParsed(p, { flags });
     NOT_AGAIN.add(again);
     const says = [NAME_SAYS.get(p), ...strange.map(c => `${gpuName(c.gpu_kind)} is ${c.clear} in RightNow's list.`)].filter(Boolean).join(" ");
     const r = await REMOTE_COMMANDS.find(c => c.words.join(" ") === "check")!.run(again, io), data = r.data as Record<string, unknown>;
@@ -2370,6 +2610,7 @@ function originalOf(of: PackedOf, cause: WhyExact, o: { model: string; body: Rec
     // Whose GPUs they are goes out with it, just as that check will say it.
     body = { ...input.build().body, ...spotBody(input.spot) };
   }
+  body = checkWithAnswers(body, flags.answers, true);
   const step = own ? plain : nextStep(["check"], { name: "model", value: of.hf_repo }, { ...flags, "body-sha256": bodySha(body) });
   const ask = originalQuestion({ copy: o.model, original: of.hf_repo, fact, facts, body });
   // At their own terminal the person reads the question here, and typing the line is the yes. Anybody else brings it from them.
@@ -2384,7 +2625,7 @@ function offerCopy(command: "check" | "optimize", copy: ConvertedCopy, model: st
   const { hf_repo, hf_revision: _revision, converted_copy: _previous, ...rest } = body;
   const { model_commit, copy_commit } = copy;
   noteCopyTaken(model);
-  const sha = body.machine || flags.call ? undefined : bodySha({ hf_repo, hf_revision: copy_commit, converted_copy: { model_commit, copy_commit }, ...rest });
+  const sha = body.machine || flags.call ? undefined : bodySha(checkWithAnswers({ hf_repo, hf_revision: copy_commit, converted_copy: { model_commit, copy_commit }, ...rest }, flags.answers, true));
   const ifYes = nextStep(["check"], { name: "model", value: model }, { ...flags, ...copyFlags(copy),
     "record-sha256": undefined, "record-kept": undefined, "body-sha256": sha });
   return { command, data: { ...facts, ...(command === "check" && refused("model")), converted_copy: copy, ask: COPY_QUESTION,
@@ -2392,12 +2633,13 @@ function offerCopy(command: "check" | "optimize", copy: ConvertedCopy, model: st
     text: `${COPY_QUESTION}\nOnly after a yes: ${shellLine(ifYes, io)}` };
 }
 
-/** The yes holds for one pair of commits. Where that pair is gone and no other copy stands beside the answer, the line in next checks the model itself, without the yes. */
+/** The yes holds for one pair of commits. Checking the original after a copy disappears needs its own yes. */
 function copyGone(command: "check" | "optimize", model: string, flags: Record<string, string | number | true | undefined>, io: Io, facts: object): Result {
   const again = nextStep(["check"], { name: "model", value: model }, { ...flags, revision: undefined, "converted-copy-of": undefined,
     "record-sha256": undefined, "record-kept": undefined, "body-sha256": undefined });
-  return { command, data: { ...facts, ...(command === "check" && refused("model")), next_step: COPY_GONE }, next: [again],
-    text: `${COPY_GONE} Nothing was ordered.\nNext: ${shellLine(again, io)}` };
+  return { command, data: { ...facts, ...(command === "check" && refused("model")),
+    next_step: COPY_GONE + " Ask before checking the original. Run data.if_yes only with the person's yes." }, ifYes: again,
+    text: `${COPY_GONE} Nothing was ordered.\nOnly with your yes: ${shellLine(again, io)}` };
 }
 
 function acceptedCopy(raw: Record<string, unknown>, body: Record<string, unknown>) {
@@ -2473,7 +2715,7 @@ async function checkHereSignedOut(p: Parsed, io: Io): Promise<Result | null> {
  * the ordinary way, which says to sign in.
  */
 async function checkSignedOut(p: Parsed, io: Io): Promise<Result | null> {
-  if (NEEDS_SIGN_IN.some(name => p.flags.has(name)) || namesRecord(p.flags) || (foldersOpen() && p.flags.has("made-from"))) return null;
+  if (OWN_MACHINE.has(p) || NEEDS_SIGN_IN.some(name => p.flags.has(name) && !(io.agentOrder?.publicOnly && name === "workspace")) || namesRecord(p.flags) || (foldersOpen() && p.flags.has("made-from"))) return null;
   if (p.flags.get("gpu") === "here") return checkHereSignedOut(p, io);
   const input = orderInput(p, "check");
   if (input.here) return null;
@@ -2504,14 +2746,18 @@ async function checkSignedOut(p: Parsed, io: Io): Promise<Result | null> {
     signedOut = e;
   }
   // The yes was given to one body. What goes out here is less of the same.
-  if (shown !== undefined && shown !== bodySha({ ...body, ...spotBody(input.spot) })) throw new CliError("usage", "This check is not the one that was shown to the person.", "usage", "Nothing was sent. Run the same command with --dry-run in place of --body-sha256, show data.ask again and wait for the answer.", { data: { sent: false } });
+  if (shown !== undefined && shown !== bodySha(checkWithAnswers({ ...body, ...spotBody(input.spot) }, str(p, "answers"), true))) throw changedApproval(p);
   // The look takes no yes to a copy and would offer the same one again. The check behind the sign-in takes it.
   if (body.converted_copy) return null;
   let typed = ask.candidates[0]!;
   const here = NAMED_HERE.get(p);
-  if (shown && here && !here.settled && here.gpu.count > 1) {
+  if (shown && here && !here.settled) {
     const list = await lookList(apiBase(process.env), io.signal).then(v => v && readCatalog(v)).catch(() => null);
     io.signal?.throwIfAborted();
+    if (list && namedOnNoList(p, list) === "memory") {
+      rememberList(list);
+      throw partOfCard(p, list);
+    }
     const by = list?.lendOne ? settledBy(list, p, here) : null;
     if (list && by?.some) {
       rememberList(list);
@@ -2520,7 +2766,7 @@ async function checkSignedOut(p: Parsed, io: Io): Promise<Result | null> {
       if (by.some.asked) NAME_SAYS.set(p, by.some.asked.says.join(" "));
     }
   }
-  const about = (gpu_kind: string, once?: { retry: false; timeoutMs: number }) => look(apiBase(process.env), { hf_repo: model, ...(kept.revision && { hf_revision: kept.revision }), gpu_kind, gpu_count: typed.gpu_count, ...(personal ? { kind: "personal" as const } : input.spot.runs_on === "theirs" && { runs_on: "theirs" as const }) }, io.signal, once);
+  const about = (gpu_kind: string, once?: { retry: false; timeoutMs: number }) => look(apiBase(process.env), { hf_repo: model, ...(kept.revision && { hf_revision: kept.revision }), gpu_kind, gpu_count: typed.gpu_count, ...(personal && { kind: "personal" as const }), runs_on: input.spot.runs_on }, io.signal, once);
   // That a company asks about its own GPUs stays named as not looked at: a RightNow of before takes no member for it.
   const wished = { ...Object.fromEntries([...WISHES, "usual-load"].map(name => [name, name === "preference" ? kept.preference : str(p, name)])), ...(input.spot.runs_on === "theirs" && !personal && { own: "true" }) }, goals = body.focus as Goal[] | undefined;
   // What a run can aim for stands in a list for everybody. It is asked for beside the model, with nothing in it.
@@ -2572,7 +2818,7 @@ async function checkSignedOut(p: Parsed, io: Io): Promise<Result | null> {
     }));
     io.signal?.throwIfAborted();
     // Without a list the usual load is not named: it is for the Start page alone.
-    const looked = notLooked(lookResult(raw, { ...typed, gpu_kind, model, revision: kept.revision, copyOf: kept["converted-copy-of"], ...(input.spot.runs_on === "theirs" && !personal && { own: true as const }), ...(personal && { personal, between: input.spot.between }), ...(heard?.heard.some(h => h.word === "can_aim") && { aims: true }) }, typeStarts(list ?? read, gpu_kind), (list ?? read)?.lendOne, record),
+    const looked = notLooked(lookResult(raw, { ...typed, gpu_kind, model, revision: kept.revision, copyOf: kept["converted-copy-of"], workspace: kept.workspace, ...placeFlags(input.spot), ...(heard?.heard.some(h => h.word === "can_aim") && { aims: true }) }, typeStarts(list ?? read, gpu_kind), (list ?? read)?.lendOne, record, io.publicOrder),
       { ...asks, ...(!list && { "usual-load": undefined }) }, goals, heard, noText);
     // An update stops every run, one of the copy too, so it is told first.
     const offered = olderFiles(raw) && !ownUpdate(raw, personal || input.spot.runs_on === "theirs") && readCopy(raw.converted_copy, true);
@@ -2645,7 +2891,7 @@ function engineFirst(p: Parsed, e: unknown): unknown {
 
 /** A sign-in that is missing is found before any detail of the check leaves: said, so nobody has to guess. `asked`: the person said yes to this very check, and with it to its sign-in. */
 const unsent = (e: unknown, asked = false): unknown => (e instanceof CliError && e.code === "signed_out" && e.data?.sent === undefined
-  ? Object.assign(new CliError(e.code, e.message, e.exit, e.hint, { ...(e.retry === false && { retry: false }), next: e.next, human: e.human, data: { ...e.data, sent: false, ...(asked && e.human?.action === "sign_in" && { sent_says: `Nothing was sent yet. ${YES_COVERS_SIGN_IN}` }) } }), "person" in e ? { person: (e as { person?: unknown }).person } : {}) : e);
+  ? Object.assign(new CliError(e.code, e.message, e.exit, e.hint, { ...(e.retry === false && { retry: false }), next: e.next, human: e.human, data: { ...e.data, sent: false, ...(asked && e.human?.action === "sign_in" && { sent_says: `No check was sent yet. ${YES_COVERS_SIGN_IN}` }) } }), "person" in e ? { person: (e as { person?: unknown }).person } : {}) : e);
 
 /** Keep the reviewed request intact. An explicit one_job_closed already has the complete answer. */
 function closedFor(e: unknown, revision?: string): unknown {
@@ -2760,6 +3006,7 @@ export interface CheckData {
   /** Present only when RightNow says that it takes a converted copy of a model whose weights are in older files alone. */
   takes_converted_copy?: true;
   /** The exact reason beside it, as one closed word. A word this CLI does not know is left out. */
+  resume?: Next;
   why_exact?: WhyExact;
   /** At most: the most the run can cost, in cents, as RightNow sent it (one-job.ts atMostCents). Absent when it named none. */
   at_most_cents?: number;
@@ -2774,7 +3021,6 @@ export interface CheckData {
   /** How a kit of this run is paid for, said before Start: in the run's price, a second payment after the result, or none comes. Absent when RightNow does not say. */
   kit_payment?: KitPayment;
   /** RightNow's sentence of which GPUs the included kit covers, letter for letter as it came and as the order page says it. The CLI never writes one of its own. */
-  kit_covers?: string;
   /** What this run does and what its kit needs, one signed sentence each, for the person to read before Start. */
   about_run?: string[];
   /** The short terms beside the question before the Start page (ask-first.ts beforeYes). */
@@ -2867,8 +3113,6 @@ function readEarlier(v: unknown): Earlier | null {
 
 const cents = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
 /** What an answer says of the kit, as the member that says it. Never both: a kit that does not come is in no price. */
-/** The one sentence of a check that an agent gets as it came. It says what the kit covers and nothing else: that beginning, then letters, numbers and the signs of a sentence. Any other is dropped whole. */
-const coversSaid = (v: unknown): boolean => typeof v === "string" && /^The kit covers [A-Za-z0-9 ,;()'-]{4,280}\.$/.test(v);
 const kitWord = (b: Record<string, unknown> | null | undefined): { no_kit?: true; compiled_kit_included?: true } =>
   ({ none: { no_kit: true as const }, included: { compiled_kit_included: true as const }, second_payment: {}, unsaid: {} })[kitPayment(b) ?? "unsaid"];
 const orNull = <T extends string>(v: unknown, list: readonly T[]): T | "unknown" | null => (v === null || v === undefined ? null : word(v, list));
@@ -3009,22 +3253,26 @@ export const OWN_OR_PERSONAL = "This is for a company's GPUs. For your own use o
 /** Beside a total for their own GPUs where nobody said whose use it is: whoever rents one card at home hears a company's total and leaves. */
 export const PERSONAL_TOO = "The total on your own GPUs is a company's. Your own use, on a GPU that you own or rent, has another price: add --personal.";
 /** Several GPU types in one question got no answer about each. That says nothing of one alone, so each is asked about by itself, in the same place. */
-const oneTypeAtATime = (each: Next[], io?: Io): CliError => Object.assign(new CliError("refused", "RightNow did not say of each of these GPU types whether a run starts on your own GPUs.", "refused",
-  "No order was placed. Ask about one GPU type at a time. Ask the person which one first, then run its line in next.", { retry: false, next: each }),
-  { person: ["No order was placed. Ask about one GPU type at a time:", ...each.map(step => "  " + shellLine(step, io))].join("\n") });
+const oneTypeAtATime = (each: Next[], io?: Io): CliError => {
+  const previews = each.map(suggestedPreview), local = previews.every(n => n !== undefined);
+  return Object.assign(new CliError("refused", "RightNow did not say of each of these GPU types whether a run starts on your own GPUs.", "refused",
+    local ? "No order was placed. Preview each GPU type in next. Ask before sending a new check." : "No order was placed. Ask which GPU type they want. Only after a yes, run the chosen error.data.checks entry's if_yes.",
+    { retry: false, ...(local ? { next: previews } : { data: { checks: each.map(n => ({ if_yes: asTask(n) })) } }) }),
+    { person: ["No order was placed. Ask about one GPU type at a time:", ...(local ? previews : each).map(step => "  " + shellLine(step, io))].join("\n") });
+};
 /** What RightNow says of its own GPUs is no reason for a run on theirs. */
 const OF_OURS: readonly string[] = ["ours_closed", "our_gpus", "personal_own", "not_rented"];
 const notOnTheirsYet = (because: Because | null = null): CliError => Object.assign(new CliError("refused", because && !onlyPage(because) && !OF_OURS.includes(because.line) ? `${NOT_ON_THEIRS} ${because.says}` : NOT_ON_THEIRS, "refused",
-  "Nothing was asked or charged. Tell the person. Offer GPUs that RightNow rents only where rightnow catalog has open_counts for this GPU type. That is another check with its own total: show its preview without --personal and with the GPU type by name before you send it. Promise nothing else and name no date.", { retry: false }),
-  { person: "Nothing was asked or charged.\nWhat starts today on GPUs that RightNow rents, if anything, is in the list\n  rightnow catalog" });
+  "No order was placed or charged. Tell the person. Check the GPU on the computer that has it with --gpu here.", { retry: false }),
+  { person: "No order was placed or charged.\nCheck on the computer with the GPU using --gpu here." });
 
 function differentRunLocation(): CliError {
-  return new CliError("order_invalid", "This Start page is for production runs on our GPUs only.", "refused",
+  return new CliError("order_invalid", "This Start page does not match the selected GPUs.", "refused",
     "Keep your chosen run type and location. Do not switch GPUs or submit again.", { retry: false });
 }
 
 /** A quote or Start may omit echoes. Every identity it does give must describe the original ask. */
-function checkDecision(raw: Record<string, unknown>, model: string, ask: ReturnType<typeof oneJobAsk>, start = false, revision?: string, lendOne = false, recorded = false) {
+function checkDecision(raw: Record<string, unknown>, model: string, ask: ReturnType<typeof oneJobAsk>, start = false, revision?: string, lendOne = false, recorded = false, waiting?: Record<string, unknown>) {
   const wanted = ask.candidates;
   const offer = olderFiles(raw) ? readCopy(raw.converted_copy, true) : undefined;
   // A moved pair is a new question. Its revision never authorizes a start.
@@ -3096,7 +3344,9 @@ function checkDecision(raw: Record<string, unknown>, model: string, ask: ReturnT
   }
   if (!read.open_order_id && (start || noRun || priced || rows != null || read.reach === "quote_at_once" || read.reach === "quote_by_hand")) {
     if (!matches) throw checkMismatch();
-    if (conflict) {
+    // A public model can require a recording. The first answer then decides only whether it may go.
+    // All identity checks above still apply, and the actual offer must agree with itself.
+    if (conflict && !(waiting && !offer && RECORD.canGo(waiting, raw))) {
       if (noFit && !noRun) {
         throw new CliError("order_invalid", "The offer conflicts with the GPU fit results.", "refused",
           "None of the requested GPU choices can run this model according to the check. Review the GPU types and counts.");
@@ -3174,28 +3424,34 @@ const KEEPS_SAY = "This page has your setup and asks again by itself while it is
 const KEEPS_STEP = "Give them data.start_url too: that page has this setup, and it asks again by itself while it is in front. So they can open it now, and press Start there once a place is free.";
 /** A link that whoever pays opens later. What it says of the last start goes along with it. */
 const LAST_BESIDE = "Tell them data.before_start beside that link.";
-const CHECK_PLACE = "With their permission, repeat the check in next at or after the time shown.";
+/** A different setup needs its own yes. A typed preview can run immediately. A comparison,
+ * a recording or another look at the machine can only be offered after permission. */
+function suggestedPreview(n: Next): Next | undefined {
+  const { model, ...flags } = n.arguments;
+  if (flags.gpu === "here" || flags["body-sha256"] || flags.call || flags.models || flags["made-from"] ||
+      COMPARISON_FLAGS.some(k => flags[k] !== undefined)) return;
+  return nextStep(["check"], { name: "model", value: String(model) }, { ...flags as Record<string, string | number | true>, "dry-run": true });
+}
+const CHECK_PLACE = "With their permission, repeat the check in data.resume at or after the time shown.";
 /** A check of a GPU on which no run starts now: what it would cost in each place, why it does not start, and the setups that would. */
 export const COUNTED_STEP = countedStep("data.places[].fact.counted_with");
-const RENTED_TOO = "The same GPUs are open today as ones that RightNow rents, with a total of their own.", RENTED_LAST = "The last check in next is for the GPUs that RightNow rents: run it only if they want those.";
-/** Where next holds more than that one check. */
-export const THAT_CHECK_STEP = "Ask whether the person wants that, and only then run its own check in next.";
+export const THAT_CHECK_STEP = "Ask before sending a new check.";
 const THEIR_CHECK = "the check for their company's GPUs. For their own use on their own computer, run it with --personal in place of --own. Each has its own total.";
 function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string; folder?: string; candidates: readonly Candidate[]; /** A card of no list by its own name, as this machine reads it. */ card?: string; again: Record<string, string | number | true | undefined>; io: Io; head: (string | null)[];
-  personal: boolean; /** The answer is about the person's own GPUs alone, in a release that can use them. */ theirs?: { oursOpen: boolean } | null; /** What RightNow's own reason is about, and that reason with its step where it is not the GPUs. */ word: CheckReason | null; said?: Stop | null; /** An engine was asked for, so none is named as the way on. */ noEngine: boolean; fits?: ReturnType<typeof readCandidates>;
+  personal: boolean; /** The answer is about the person's own GPUs alone, in a release that can use them. */ theirs?: boolean; /** What RightNow's own reason is about, and that reason with its step where it is not the GPUs. */ word: CheckReason | null; said?: Stop | null; /** An engine was asked for, so none is named as the way on. */ noEngine: boolean; fits?: ReturnType<typeof readCandidates>;
   counts?: readonly number[]; here?: number; lendOne?: boolean;
   instead?: Instead | null; /** What stops new runs now, where RightNow says it. */ stop?: StartStop | null; /** New runs are stopped as well, and that is not the reason: nothing is named as open today by a list that does not know of it. */ stopped?: boolean; /** That stop is a full shop, which passes: the number of GPUs that starts is said beside it. */ full?: boolean; /** The page that a payment is made on, and what it leaves out. */ pay?: PayPage | null; /** The Start page with this very setup, while every place is taken. */ keeps?: string | null; /** The model starts by a record of one real call alone, and the way to one. */ record?: Awaited<ReturnType<typeof RECORD.missing>>;
   /** RightNow's reason in the shared words, with the step that belongs to it. It takes the place of the reason here, never of what leads on. */ face?: { no: No; act: ReturnType<typeof noAction> } }): Result {
   const asked = o.candidates[0]!;
-  // Whoever named their own GPUs hears of ours only where a run starts on them today.
-  const ranked = places.flatMap(p => p.fact?.ways ?? []).filter(w => !o.theirs || w.runs_on === "theirs" || !o.folder && w.open).filter((w, i, all) => all.findIndex(x => x.gpu === w.gpu && x.count === w.count && x.runs_on === w.runs_on) === i)
+  // Never use a hosted alternative to answer a check of the customer's GPUs.
+  const ranked = places.flatMap(p => p.fact?.ways ?? []).filter(w => !o.theirs || w.runs_on === "theirs").filter((w, i, all) => all.findIndex(x => x.gpu === w.gpu && x.count === w.count && x.runs_on === w.runs_on) === i)
     .sort(byBest);
   const starts = ranked.find(w => o.instead && w.gpu === o.instead.gpu_kind && w.count === o.instead.count && w.runs_on === "ours") ?? ranked.find(w => w.open);
   // Three are shown: the GPU type that was asked about first, one of RightNow's own, and the one that starts today, whatever it costs.
   const ways = [...ranked.filter(w => w.gpu === asked.gpu_kind), ...ranked.filter(w => w.gpu !== asked.gpu_kind)].slice(0, 3);
   for (const must of [ranked.find(w => w.runs_on === "ours"), starts]) if (must && !ways.includes(must)) ways[Math.min(ways.length, 2)] = must;
   const today = o.instead ? insteadWords(o.instead, gpuName, { noEngine: o.noEngine, theirs: !!o.theirs }) : starts?.open ? openWords(starts.gpu, starts.count, starts.runs_on === "theirs", gpuName) : "";
-  // Nobody said whose GPUs are meant, and this way on is open on the person's own alone: the next check says so, or it would ask about ours and hear no once more.
+  // An explicit hosted check may point to a setup on the customer?s own GPUs. Clear the hosted flag when changing places.
   const theirsOnly = !o.instead && !o.theirs && ownRoadHere() && starts?.open === true && starts.runs_on === "theirs" && !ranked.some(w => w.open && w.runs_on === "ours" && w.gpu === starts.gpu && w.count === starts.count);
   const whose = theirsOnly && !o.personal ? OWN_OR_PERSONAL : "";
   const noGoal = today && o.word === "goal" ? "Today's run measures the time per token, so the next check leaves --preference out." : "";
@@ -3206,25 +3462,25 @@ function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string
   const lacks = today || o.stop || o.stopped ? undefined : o.record;
   const own = !today && !lacks && o.said && why === o.word ? o.said : null;
   // The next check is for a setup that starts today, or for this one without what no run takes. Never for one that this answer refuses.
-  const again = o.instead ? insteadAgain(o.instead) : starts?.open ? { gpu: starts.gpu, count: starts.count, ...(whose && { own: true as const }), ...(o.theirs && starts.runs_on === "ours" && { own: undefined, personal: undefined, between: undefined }), ...(o.noEngine && { engine: undefined, "engine-version": undefined }) } : own?.again ?? null;
+  const again = o.instead ? insteadAgain(o.instead) : starts?.open ? { gpu: starts.gpu, count: starts.count, ...(whose && { own: true as const, ours: undefined }), ...(o.noEngine && { engine: undefined, "engine-version": undefined }) } : own?.again ?? null;
   // The other place is a way on only where this very answer says that it is open, and it is a check of its own.
   const several = why === "own_gpus" && asked.gpu_count !== null && c.own_several && c.own_several.takes < asked.gpu_count ? c.own_several : null, withOne = o.stopped && several?.computer_with_one === "starts" ? undefined : several?.computer_with_one;
   // A number on which this very model does not fit is no way on.
   const quiet = stop !== "" || o.stopped === true, fewer = !again && (!quiet || o.full && stop === "") && why === "own_gpus" && withOne !== "too_small" && places.every(p => !p.fact && !p.disk && p.why === "in_development") ? fewerOf(o.candidates, o.counts) : undefined;
-  const rented = !o.folder && !again && !quiet && !o.card && o.theirs?.oursOpen ? { own: undefined, personal: undefined, between: undefined } : null, onward = again ?? (fewer ? { count: fewer } : rented);
+  const onward = again ?? (fewer ? { count: fewer } : null);
   const next = onward ? [nextStep(["check"], { name: "model", value: o.folder ?? o.model }, { ...o.again, ...onward } as Record<string, string | number | true | undefined>)] : [];
   // The very ask would start on these GPUs of the person's own. They are named only where the GPU is what stops it, and no other setup leads on. They stand before the same GPUs as rented ones.
   const record = again || fewer ? undefined : lacks;
   const cards = !again && !quiet && !own && !fewer && !record && ownRoadHere() && ["gpu", "count", "own_gpus"].includes(why) ? (c.own_cards_open ?? []).filter(kind => kind !== asked.gpu_kind) : [];
   const cardsWhose = cards.length && !o.personal && !o.theirs ? OWN_OR_PERSONAL : "";
-  next.unshift(...cards.slice(0, OWN_CARDS_CHECKED).map(kind => nextStep(["check"], { name: "model", value: o.folder ?? o.model }, { ...o.again, ...(cardsWhose && { own: true as const }), gpu: kind, count: asked.gpu_count ?? 1 } as Record<string, string | number | true | undefined>)));
+  next.unshift(...cards.slice(0, OWN_CARDS_CHECKED).map(kind => nextStep(["check"], { name: "model", value: o.folder ?? o.model }, { ...o.again, ...(cardsWhose && { own: true as const, ours: undefined }), gpu: kind, count: asked.gpu_count ?? 1 } as Record<string, string | number | true | undefined>)));
   // Their own GPUs come first, so the record stands before the check of rented ones.
-  if (record) next.unshift(record.next);
+  const consent = record && ["models", "upgrade"].includes(record.next.argv[1]!) ? record.next : undefined;
+  if (record && !consent) next.unshift(record.next);
   // Which run is going is a read, no way on to a run: what leads on is counted before it.
-  const leadsOn = next.length > 0, going = goingAt(o.stop, !!o.theirs);
+  const leadsOn = next.length > 0 || !!consent, going = goingAt(o.stop, !!o.theirs);
   if (going) next.push(nextStep(["runs"], null, { workspace: o.again.workspace, "workspace-id": o.again["workspace-id"] }));
-  const checkLater = o.keeps && o.stop?.retry_at && !next.length;
-  if (checkLater) next.push(nextStep(["check"], { name: "model", value: o.folder ?? o.model }, o.again));
+  const checkLater = o.keeps && o.stop?.retry_at && !next.length ? nextStep(["check"], { name: "model", value: o.folder ?? o.model }, o.again) : null;
   const counted = places.some(p => p.fact?.counted_with), holds = places.find(p => p.fact?.word === "needs_gpus" && p.fact.alone)?.fact, large = places.some(p => p.fact) && !holds && !counted;
   // The names alone: how many of them stands beside it.
   const on = o.card?.replace(/^\d+x /, "") ?? [...new Set(o.candidates.map(x => gpuName(x.gpu_kind)))].join(" or ");
@@ -3232,7 +3488,7 @@ function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string
   const setup = { personal: o.personal, tooLarge: large, bench: benchFits(c, why === "kind"), count: asked.gpu_count, on, counts, here: o.here, withOne, places };
   const reason = own ? `${own.fact} ${own.step}`.trim() : "", nothing = today || stop || reason ? "" : fewer
     ? ownCountWords(counts, { here: o.here, count: fewer, lendOne: o.lendOne && lendsOne() }) + oneForAll(o.personal) + (o.stopped ? ` ${FULL_BESIDE}` : "")
-    : [record ? record.say : cards.length ? ownCardsSay(cards) : o.theirs ? nothingOnTheirs(why, { ...setup, disk: places.some(p => p.disk), rented: !!rented }) : nothingToday(why, setup), rented && RENTED_TOO].filter(Boolean).join(" ");
+    : record ? record.say : cards.length ? ownCardsSay(cards) : o.theirs ? nothingOnTheirs(why, { ...setup, disk: places.some(p => p.disk), rented: false }) : nothingToday(why, setup);
   // Its closed name for why, where neither a stop nor a word of the model says it.
   const because = !o.stop && !own && !record && c.because && !(onlyPage(c.because) && places.some(p => p.fact || p.disk)) ? (leadsOn || several && c.because.line === "several_gpus" ? withCheck(c.because, withOne === "too_small") : c.because) : undefined;
   const fallback = because && !leadsOn && !several && !places.some(p => p.fact || p.disk) ? "" : nothing;
@@ -3251,8 +3507,9 @@ function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string
   // A page is named only with this very setup in it, or for the payment.
   const { reach: _reach, why: _why, step: _step, unquoted: _unquoted, start_url: _url, ...rest } = c;
   // Its own reason is the record too, and the line beside it speaks of a run without one.
-  if (record) delete rest.because;
+  delete rest.because;
   if (because) rest.because = because;
+  if (checkLater) rest.resume = checkLater;
   // Whether the model fits is known where no run starts too. Where it does not, the rows below say what holds it.
   const fits = places.some(p => p.fact) || (hasMemory(c.checked) && o.candidates.length === 1 && !specificFit(o.fits?.[0])) ? [] : (o.fits ?? []).filter(row => row.fit.verdict !== "unknown").map((row): [string, string] => [o.card ?? `${row.gpu_count ?? "?"}x ${gpuName(row.gpu_kind)}`, fitWords(row)]);
   const width = terminalWidth(o.io.tty?.out ? o.io.tty.outColumns : undefined);
@@ -3263,22 +3520,25 @@ function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string
   const placed = placeRows(places, o.card ? null : asked.gpu_kind, undefined, asked.gpu_count, going ?? (o.stop && PLACE_STOPS.has(o.stop.start_stop) ? fullIs(o.stop) : undefined));
   const holdRows = ways.length ? [none ? "GPUs that hold it (none can be ordered today):" : "GPUs that hold it:", ...ways.map(w => `  ${wayWords(w)}`)] : [];
   if (o.face) {
-    const { no, act } = o.face, first = act.next ?? [], steps = [...first, ...next.filter(n => !first.some(x => x.argv.join("\n") === n.argv.join("\n")))];
+    const { no, act } = o.face, first = act.next ?? [], resume = act.resume ?? checkLater;
+    // A check reserved for later must not also appear as an immediate command.
+    const steps = [...first, ...next.filter(n => !first.some(x => x.argv.join("\n") === n.argv.join("\n")))]
+      .filter(n => n.argv.join("\n") !== resume?.argv.join("\n"));
     // Its own words belong to each way on. The reason is said once, above them.
-    const lead = own?.again ? own.step : fewer ? nothing : [cards.length ? ownCardsSay(cards) : "", rented && RENTED_TOO].filter(Boolean).join(" ");
-    return { command: "check", data: { ...rest, ...(c.because && { because: c.because }), ...refused(fewer || several ? "count" : why), ...noData(no), ...(o.keeps && { start_url: o.keeps }),
+    const lead = own?.again ? own.step : fewer ? nothing : cards.length ? ownCardsSay(cards) : "";
+    return { command: "check", data: { ...rest, ...(act.resume && { resume: act.resume }), ...refused(fewer || several ? "count" : why), ...noData(no), ...(o.keeps && { start_url: o.keeps }),
       next_step: [act.next_step, (ways.length || counted || holds || large) && step, going && goingStep(leadsOn || first.length > 0), o.keeps && KEEPS_STEP, beside, checkLater && CHECK_PLACE, today && [today, whose, steps.length > 1 ? THAT_CHECK_STEP : INSTEAD_STEP].filter(Boolean).join(" "), noGoal, lead,
-        cards.length > 0 && [OWN_CARDS_STEP, cardsWhose].filter(Boolean).join(" "), (rented || fewer || own?.again) && (steps.length > 1 ? rented ? RENTED_LAST : THAT_CHECK_STEP : "Ask whether they want that, and only then run next.")].filter(Boolean).join(" ") + unseen },
-      ...(steps.length && { next: steps }), ...(act.ifYes && { ifYes: act.ifYes }), ...exitOf(why, leadsOn || first.length > 0 || !!act.ifYes),
+        cards.length > 0 && [OWN_CARDS_STEP, cardsWhose].filter(Boolean).join(" "), (fewer || own?.again) && (THAT_CHECK_STEP)].filter(Boolean).join(" ") + unseen },
+      ...(act.ifYes && { ifYes: act.ifYes }), ...(steps.length && { next: steps }), ...exitOf(why, leadsOn || first.length > 0 || !!act.ifYes),
       text: [...o.head, `${marks().going} Checked ${o.model} on ${o.card ?? candidateWords(o.candidates)}. No order placed.`, ...checkedLines(c.checked), ...rows(placed), fitHint(noSays(no), 80), ...kitRows, o.keeps && `${KEEPS_SAY}\n${o.keeps}`,
-        ...holdRows, today || (lead && fitHint(lead, width)), (whose || cardsWhose) && fitHint(whose || cardsWhose, width), noGoal && fitHint(noGoal, width), act.ifYes && shellLine(act.ifYes, o.io), ...steps.map(n => `Next: ${shellLine(n, o.io)}`)].filter(Boolean).join("\n") };
+        ...holdRows, resume && `Resume: ${shellLine(resume, o.io)}`, today || (lead && fitHint(lead, width)), (whose || cardsWhose) && fitHint(whose || cardsWhose, width), noGoal && fitHint(noGoal, width), act.ifYes && shellLine(act.ifYes, o.io), ...steps.map(n => `Next: ${shellLine(n, o.io)}`)].filter(Boolean).join("\n") };
   }
   const stopLine = going ? ERRORS.runs_going.meaning : o.stop?.start_stop === "waits_for_our_look" || o.stop?.start_stop === "limit_reached" ? fitHint(stop, 80) : stop;
   const advice = today || (reason || fallback ? fitHint(reason || fallback, width) : null);
   const under = hasNo(c.checked) ? because?.says || stopLine || advice : null;
-  return { command: "check", data: { ...rest, ...refused(fewer || several ? "count" : why), ...(o.keeps && { start_url: o.keeps }), next_step: [because && becauseStep(because), step, going ? goingStep(leadsOn) : stop, o.keeps && KEEPS_STEP, beside, checkLater && CHECK_PLACE, today && [today, whose, INSTEAD_STEP].filter(Boolean).join(" "), noGoal, reason, fallback, record?.step, cards.length > 0 && [OWN_CARDS_STEP, cardsWhose].filter(Boolean).join(" "), (rented || fewer) && (cards.length || record ? RENTED_LAST : "Ask whether they want that, and only then run next.")].filter(Boolean).join(" ") + unseen }, ...(next.length ? { next } : {}), ...exitOf(why, leadsOn, nothing !== "" && why !== "shop"),
+  return { command: "check", data: { ...rest, ...refused(fewer || several ? "count" : why), ...(o.keeps && { start_url: o.keeps }), next_step: [because && becauseStep(because), step, going ? goingStep(leadsOn) : stop, o.keeps && KEEPS_STEP, beside, checkLater && CHECK_PLACE, today && [today, whose, INSTEAD_STEP].filter(Boolean).join(" "), noGoal, reason, fallback, record?.step, cards.length > 0 && [OWN_CARDS_STEP, cardsWhose].filter(Boolean).join(" "), fewer && THAT_CHECK_STEP].filter(Boolean).join(" ") + unseen }, ...(consent && { ifYes: consent }), ...(next.length && { next }), ...exitOf(why, leadsOn, nothing !== "" && why !== "shop"),
     text: [...o.head, `${marks().going} Checked ${o.model} on ${o.card ?? candidateWords(o.candidates)}. No order placed.`, ...checkedLines(c.checked, under ?? undefined, marks(), width), ...rows(fits), ...rows(placed), ...kitRows, because && !under && fitHint(because.says, width), stopLine !== under && stopLine, o.keeps && `${KEEPS_SAY}\n${o.keeps}`,
-      ...holdRows, advice !== under && advice, (whose || cardsWhose) && fitHint(whose || cardsWhose, width), noGoal && fitHint(noGoal, width), ...next.map(n => `Next: ${shellLine(n, o.io)}`)].filter(Boolean).join("\n") };
+      ...holdRows, consent && `Only with your yes: ${shellLine(consent, o.io)}`, checkLater && `Resume: ${shellLine(checkLater, o.io)}`, advice !== under && advice, (whose || cardsWhose) && fitHint(whose || cardsWhose, width), noGoal && fitHint(noGoal, width), ...next.map(n => `Next: ${shellLine(n, o.io)}`)].filter(Boolean).join("\n") };
 }
 
 /** A run on their own GPUs waits until the model is on that computer: the line that gets it there. Null on the GPUs that RightNow rents. */
@@ -3301,14 +3561,14 @@ const factsSaid = (c: Pick<CheckData, "shared_card" | "half_precision">): string
  * A run starts today on the person's own GPU, and RightNow does not list its type. No page carries such a GPU in its address:
  * it learns of it from the computer that is lent, by its code. So the total, that step and the plain page, and no registered press.
  */
-function ownCardAnswer(c: CheckData, places: readonly Place[], o: { model: string; card: string; count: number; spot: Spot; target: Target | null; usual?: number; sizes?: Size[]; /** So many sizes are taken, with no word of the place. */ most?: number; /** By RightNow's own word for this place. */ own?: number; /** Whether it takes texts, by RightNow's own word. */ texts?: boolean; /** How their program loads the model is still to be asked. */ half?: boolean; /** RightNow has the record of a call. */ recorded?: boolean; again: Record<string, string | number | true | undefined>; io: Io; head: (string | null)[]; connect: string; already: boolean; body: Record<string, unknown>; some?: SomeHere; /** What ends an offer of before on this computer. */ stop: string | null }, memoryDiffers: boolean): Result {
+function ownCardAnswer(c: CheckData, places: readonly Place[], o: { rule?: AnswerRule; rules?: AnswersOffer; model: string; card: string; count: number; spot: Spot; target: Target | null; usual?: number; sizes?: Size[]; /** So many sizes are taken, with no word of the place. */ most?: number; /** By RightNow's own word for this place. */ own?: number; /** Whether it takes texts, by RightNow's own word. */ texts?: boolean; /** How their program loads the model is still to be asked. */ half?: boolean; /** RightNow has the record of a call. */ recorded?: boolean; again: Record<string, string | number | true | undefined>; io: Io; head: (string | null)[]; connect: string; already: boolean; body: Record<string, unknown>; some?: SomeHere; /** What ends an offer of before on this computer. */ stop: string | null }, memoryDiffers: boolean): Result {
   const { reach: _reach, why: _why, step: _step, unquoted: _unquoted, start_url: _url, ...rest } = c;
   const copy = c.model_public && c.converted_copy ? c.converted_copy : undefined;
   const selected = copy ? { model: o.model, model_public: true, gpu: null, count: null } : null;
-  const noText = writesNoText(c), link = RECORD.link(withSizes(startLink(NEW_RUN_PAGE, selected, o.target, copy?.copy_commit, noText ? undefined : o.usual, o.spot, copy?.model_commit), o.sizes ?? null), o.body);
+  const noText = writesNoText(c), link = wishedLink(withAnswers(startLink(NEW_RUN_PAGE, selected, o.target, copy?.copy_commit, noText ? undefined : o.usual, o.spot, copy?.model_commit), o.rule), o.body);
   const folder = RECORD.folder(o.body), gets = folder ? FOLDER_HERE : FETCHES_MODEL;
   const payment = paysAtStart(c);
-  const one = noText && !o.target && !o.sizes, first = o.recorded ? `${recordedStep} ${o.half ? `${HALF_STEP} ` : ""}` : `${one ? `${o.own ? ownCallQuestion(o.usual, false, o.texts) : o.most ? callQuestion(o.most) : oneOnOwnStep(o.usual)} ` : ""}${noText ? `${PYTHON_ASK} ${o.half ? `${HALF_STEP} ` : ""}` : ""}`, about = [...ownTakes(c.card_hours, c.lent_press_by), ...(o.some ? [someLook()] : []), ...(c.lent_too_short ? [lentShortSay(c.lent_too_short, o.count), ...lendLonger()] : []), ...kitLengths(c.reads, !c.no_kit), ...lentNeeds(), ...(c.sizes ? [c.sizes.says, ...(c.sizes.kit_says ? [c.sizes.kit_says] : [])] : []), ...factsSaid(c), ...(o.recorded ? [CALL_MEASURED] : !one || o.most ? [] : [o.own ? oneNamed() : oneOnOwn()]), ...besideOriginal()];
+  const one = noText && !o.target && !o.sizes, first = o.recorded ? `${recordedStep} ${o.half ? `${HALF_STEP} ` : ""}` : `${one ? `${o.own ? ownCallQuestion(o.usual, false, o.texts) : o.most ? callQuestion(o.most) : oneOnOwnStep(o.usual)} ` : ""}${noText ? `${PYTHON_ASK} ${o.half ? `${HALF_STEP} ` : ""}` : ""}`, about = [...(o.rule && o.rules ? [answersSay(o.rules, o.rule)] : []), ...ownTakes(c.card_hours, c.lent_press_by), ...(o.some ? [someLook()] : []), ...(c.lent_too_short ? [lentShortSay(c.lent_too_short, o.count), ...lendLonger()] : []), ...kitLengths(c.reads, !c.no_kit), ...lentNeeds(), ...(c.sizes ? [c.sizes.says, ...(c.sizes.kit_says ? [c.sizes.kit_says] : [])] : []), ...factsSaid(c), ...(o.recorded ? [CALL_MEASURED] : !one || o.most ? [] : [o.own ? oneNamed() : oneOnOwn()]), ...besideOriginal()];
   const fact = memoryDiffers ? CARD_DIFFERENCE.memory : CARD_DIFFERENCE.type;
   const choose = copy ? "On the Start page, choose the lent computer." : "On the Start page, name the model and choose the lent computer.";
   const steps = o.already ? [TEST_DATA, choose, link, "Press Start only if At most there is no more than the total above."]
@@ -3344,7 +3604,7 @@ const payerWaitsSay = (body: Record<string, unknown> | null | undefined): string
   return `${typeof why === "string" && Object.hasOwn(PAYER_WAITS, why) ? PAYER_WAITS[why] : "New runs are paused right now."} So Start may not open at once. Whoever pays reads why on that page.`;
 };
 /** At the end of a wait a Start reads the same while its owner still reads, signs in or pays by card. */
-const PAYING_START_STEP = "Start was pressed, and its card payment is still open. The run starts by itself once it is paid. If their card was refused, they can pay with another card on that same page. Ask the person whether they want to finish the payment, then run next. It only reads, so run it again whenever they are back, until data.start_until. Never submit again.";
+const PAYING_START_STEP = `Start was pressed, and its card payment is still open. ${PAID_START} If their card was refused, they can pay with another card on that same page. Ask the person whether they want to finish the payment, then run next. It only reads, so run it again whenever they are back, until data.start_until. Never submit again.`;
 const PENDING_START_STEP = "No run is confirmed yet. The person may still be reading the page, signing in or paying by card. Never say that Start was not pressed. Ask where they are. If they pressed it already, ask: \"May I list this workspace's runs to find it?\" With their yes find it with rightnow runs, confirm its ID with them and follow it: a page that was loaded again no longer knows this wait. No such run: ask what the page says. It names what is missing where it did not take the press, nothing was ordered then, and they press Start there again once that is done. Else run next. It only reads, so run it again whenever they are back, until data.start_until. Never submit again.";
 /** The page was opened, so its link arrived. Who opened it stays unsaid. */
 const OPENED_START_STEP = "The Start page is open, and no run is confirmed yet. Never ask whether the link arrived, and never send it again. Never say that Start was not pressed: ask where they are. If they pressed it already, ask: \"May I list this workspace's runs to find it?\" With their yes find it with rightnow runs, confirm its ID with them and follow it. No such run: ask what the page says. It names what is missing where it did not take the press, nothing was ordered then, and they press Start there again once that is done. Else run next. It only reads, so run it again whenever they are back, until data.start_until. Never submit again.";
@@ -3354,8 +3614,8 @@ const REFUSED_START_STEP = "The page refused the last press, and that press orde
  * What an agent does when the watch of a Start page ends without a run (--until done). It slept until now, so each of these
  * says what to tell its person, and what is true of a press that this wait never saw.
  */
-const WATCH_PAYING_STEP = "Start was pressed, and its card payment has been open for ten minutes. The run starts by itself once it is paid. If their card was refused, they can pay with another card on that same page. Run next in the background again, then tell the person that the payment is still open on that page. Never submit again.";
-const WATCH_REFUSED_STEP = "The page refused the last press ten minutes ago, and that press ordered nothing. The page says why, and the person may press Start there again. Run next in the background again, then tell them so. It only reads. Never prepare another Start while this page is open.";
+const WATCH_PAYING_STEP = `Start was pressed, and its card payment is still open. ${PAID_START} If their card was refused, they can pay with another card on that same page. Run next in the background again, then tell the person that the payment is still open on that page. Never submit again.`;
+const WATCH_REFUSED_STEP = "The page refused the last press, and that press ordered nothing. The page says why, and the person may press Start there again. Run next in the background again, then tell them so. It only reads. Never prepare another Start while this page is open.";
 /** A press whose payment never came. It ordered nothing, and only that is said: what the card's bank did is not known here. */
 const UNPAID_SAY = endedPressSay("not_paid");
 const UNPAID_START_STEP = `Tell the person: "${UNPAID_SAY}" The same page still holds. Then run next. It only reads. Never prepare another Start while this page is open.`;
@@ -3383,7 +3643,7 @@ const otherPage = (old: OpenPage, link: string) => ({ link: old.link, expires_ut
 const openingStep = (until: string, resume: boolean) =>
   `Tell the person "${openingSay(until)}" ${resume ? "Keep waiting with next. It only reads this Start." : "Run next: it only reads the runs of this workspace. Once the run for this model stands there, confirm its ID with them. Never submit again."}`;
 const openStartStep = (pending: NonNullable<ReturnType<typeof pendingStart>>) => pending.waiting_for === "opening" ? openingStep(pending.tries_until_utc, false) : pending.waiting_for !== "payment" ? OPEN_START_STEP
-  : "Start was pressed for these settings already, and its card payment is still open, so no second page was prepared. Ask the person to finish it on that page. If their card was refused, they can pay with another card on that same page. Then ask: \"May I list this workspace's runs to find it?\" With their yes find it with rightnow runs and confirm its ID with them. Never submit again.";
+  : "Start was pressed for these settings already, and its card payment is still open, so no second page was prepared. Ask the person to finish it on that page. If their card was refused, they can pay with another card on that same page. Stay on the original Start page. Follow only the run it confirms. Never submit again.";
 /** Its step for an agent, which reads data and never the row. */
 const UNREAD_MODEL_STEP = "Hugging Face did not give RightNow this model. Check its name and revision there, then run the same check again.";
 
@@ -3480,7 +3740,7 @@ function checkText(c: CheckData & ReturnType<typeof checkCoverage> & { places?: 
     : loads?.includes_target_concurrency === true ? ". This check does not evaluate the target." : "";
   // The kit row below says where the kit runs, and the payment stands under its figure.
   const payment = paysAtStart(c);
-  const about = (c.about_run ?? []).flatMap(line => line.startsWith(KIT_IS_FOR) ? [kitMadeFor(asked.candidates.length === 1 ? gpuName(asked.candidates[0]!.gpu_kind) : null), ...(c.kit_covers && !c.no_kit ? [c.kit_covers] : [])] : [line]).filter(line => line !== payment && !line.startsWith(`${AT_MOST} `) && !(line === NO_KIT_BUILD && extra.some(row => row.endsWith(NO_KIT_LINES[0])))).map(line => fitHint(line, width));
+  const about = (c.about_run ?? []).flatMap(line => line.startsWith(KIT_IS_FOR) ? [kitMadeFor(asked.candidates.length === 1 ? gpuName(asked.candidates[0]!.gpu_kind) : null)] : [line]).filter(line => line !== payment && !line.startsWith(`${AT_MOST} `) && !(line === NO_KIT_BUILD && extra.some(row => row.endsWith(NO_KIT_LINES[0])))).map(line => fitHint(line, width));
   // Whether it fits and what it can cost at the most are the answer, so they stand first, and what a run means stands under them.
   // Only the rows that stand first take a line away here. The rows after them give way to what is said of the run, below, so nothing is left out of both.
   const ends = extra.findIndex(row => !row.startsWith("  ")), first = c.before_start || about.length ? extra.slice(0, ends < 0 ? extra.length : ends) : [], details = about.filter(line => !first.includes(line));
@@ -3531,7 +3791,7 @@ const ORDER_STATE_WORDS: Readonly<Record<OrderData["state"], string>> = { reques
 
 /** A stored order as the CLI hands it on. An answer without an order id the CLI can use is no answer. */
 export function readOrder(b: Record<string, unknown>): OrderData {
-  if (typeof b.id !== "string" || !ID.test(b.id)) throw new CliError("server", "The response did not confirm a run ID.", "network",
+  if (typeof b.id !== "string" || !ID.test(b.id)) throw new UnreadReply("order", "The response did not confirm a run ID.",
     "Confirm the original workspace and run ID. Do not submit again.", { data: { start_unconfirmed: true } });
   const opt = <T extends string>(v: unknown, list: readonly T[]) => (v === undefined || v === null ? null : word(v, list));
   const page = suppliedOrderPage(b.pay_url, b.id, b.run_url);
@@ -3567,7 +3827,8 @@ export function idempotencyKey(body: Record<string, unknown>): string {
 const END_FACE = Symbol("end face");
 /** The same for a run whose versions fell for their answers. Only its sentence is taken: title and next step are this command's own (run-agent.ts CHECK_NOT_PASSED). */
 const END_FACT = Symbol("end fact");
-interface OrderWords { [END_FACE]?: Face; [END_FACT]?: Face; says?: Says; kit_waits?: KitWaits }
+const KIT_WHERE = Symbol("last start location");
+interface OrderWords { [END_FACE]?: Face; [END_FACT]?: Face; [KIT_WHERE]?: "theirs" | "ours"; says?: Says; kit_waits?: KitWaits }
 export interface RunRow extends OrderWords {
   id: string;
   /** Resolved model commit only. A list row cannot establish a requested pin. */
@@ -3606,6 +3867,7 @@ export interface RunRow extends OrderWords {
   /** RightNow ended it before it began, and nobody cancelled it. */
   end_why?: OurEnd;
   /** How many tries a run without a gain had, as its page counts them. Absent where RightNow names no count. */
+  end_reason?: "nothing_judged";
   tries?: number;
   /** While the run goes on: it asks its owner something. What it asks and by when, where the row says it. */
   asks?: true;
@@ -3641,27 +3903,17 @@ const endNameOf = (b: Record<string, unknown>): { end_name?: EndName } => {
   const end_name = readEndName(b.end_name);
   return end_name === undefined ? {} : { end_name };
 };
-/** How many versions a run tried, or undefined where RightNow names no count that holds together. */
-function triedOf(d: RunRow | RunData): number | undefined {
-  if (!("live" in d) || !d.live) return "tries" in d ? d.tries : undefined;
-  const n = d.live.agent_work?.tries;
-  return nothingTried(d.live) ? 0 : n || undefined;
-}
-/**
- * The one title of a run that ended without a kit, over its block and its row, in a list, a watch and a wait, and alike
- * whether RightNow sent its own sentences or not. Our agent's end says it where there is one, and the order's name only
- * where there is none. "No faster version found" stands only where every version was compared: never where nothing was
- * tried, and never beside a sentence that names another reason. `said`: that sentence, where no agent's end is behind it.
- */
+/** The same verdict drives the title, the explanation and the wait exit. */
 function endTitle(d: RunRow | RunData, said?: Pick<EndWords, "line"> | null): string | null {
-  const face = d[END_FACE], none = END_NAMES.no_gain, name = d.end_name && d.end_name !== "gain" && d.end_name !== "no_gain" ? END_NAMES[d.end_name] : null;
-  if (face?.fact.startsWith(UNPACKED_LINE)) return UNPACKED.head;
-  const agent = d.own_end_why || (face && !ofAgent(face)) ? null : agentEndWords(d);
-  // Where the agent's end says only that the run ended before a try, the order's name can say the same more plainly.
-  if (agent && !(agent.head === UNTRIED.head && d.end_name === "nothing_tested")) return agent.head;
-  if (name !== null) return name;
+  const result = assessment(d), name = d.end_name;
+  if (d.state === "no_gain" && result.untested && !result.cut && !result.unpacked && !d.agent_end && !d.own_end_why) return END_NAMES.nothing_tested;
+  const agent = !d.own_end_why && agentEndWords(d);
+  if ((result.kind === "other" || result.kind === "compared") && name === "nothing_tested") return END_NAMES.nothing_tested;
+  if (agent && !agent.untried) return agent.head;
+  if (name && name !== "gain" && name !== "no_gain") return END_NAMES[name];
   if (d.state !== "no_gain") return d.state === "failed" && said ? END_NAMES.ours : null;
-  return d.own_end_why || triedOf(d) === 0 || (face?.end ? face.end !== "no_gain" : said) ? UNTRIED.head : none;
+  if (result.cut) return END_NAMES.before_end;
+  return result.untested || (!result.compared && said) ? UNTRIED.head : END_NAMES.no_gain;
 }
 /** The title over an end whose sentences RightNow sent itself. */
 const facedTitle = (d: RunRow | RunData): string => endTitle(d) ?? (d.state === "failed" || !d.end_name ? UNTRIED.head : END_NAMES[d.end_name]);
@@ -3689,24 +3941,25 @@ function runRow(x: Record<string, unknown>): RunRow | null {
     ...(held ? { held_at: held } : {}),
     ...endFacts(x),
     ...endNameOf(x),
+    ...(state === "no_gain" && x.end_reason === "nothing_judged" && { end_reason: "nothing_judged" as const }),
     ...(agent ? { agent_end: agent } : {}), ...(readSlowLine(x, agent) && { slow_line: true as const }),
     ...(whyNot ? { agent_end_why: whyNot } : {}),
   };
-  const tries = readTries(x.tries, agent);
+  const tries = readTries(x.tries, agent ?? (state === "no_gain" ? "no_gain" : null));
   if (tries !== undefined) row.tries = tries;
   if (stopPressed(x)) stopAsked.add(row);
   const own = readOwnRun(x, state, kitOnHold(row));
   if (x.runs_on === "theirs") row.runs_on = "theirs";
   if (own) row.own_run = own;
   sayOwnEnd(row, x);
-  if (kitOnHold(row)) { dropEnd(row); delete row.tries; }
+  if (kitOnHold(row)) dropEnd(row);
   // Nobody is asked anything on a run that is over, held or being stopped.
   if ((state === "waiting" || state === "measuring" || state === "provisional") && !kitOnHold(row) && !stopAsked.has(row) && endedKind(row) === null) Object.assign(row, readAsked(x));
   return currentKit<RunRow>(row, x);
 }
 
 /** While RightNow holds a result back, nothing an agent reads names how the run ended. A terminal says none of it either. */
-const END_SAID = [END_FACE, END_FACT, "says", "end_name", "again_from", "agent_end", "agent_end_why", "agent_gain", "answers_held", "focus_reached", "last_question", "our_look", "own_end_why", "end_why"] as const;
+const END_SAID = [END_FACE, END_FACT, "says", "end_name", "again_from", "agent_end", "agent_end_why", "agent_gain", "answers_held", "focus_reached", "last_question", "our_look", "own_end_why", "end_why", "end_reason", "tries"] as const;
 function dropEnd(d: Pick<RunData, (typeof END_SAID)[number]>): void {
   for (const key of END_SAID) delete d[key];
 }
@@ -3869,7 +4122,7 @@ async function showAuthorize(io: Io, seconds: number, human: Human, lines: (wait
 
 /** Only once the browser flow starts. Never repeat a name on the terminal. */
 export function browserLabelNotice(io: Pick<Io, "json" | "err">, explicitLabel: boolean): void {
-  if (explicitLabel && !io.json) io.err("--label is sent on new sign-ins. Use --device to show it on the code page.");
+  if (explicitLabel && !io.json) io.err("--label is sent on new sign-ins.");
 }
 
 /** Until when a code works: by this computer's clock at a person's own terminal, else as HH:MM UTC; null when its expiry does not read. */
@@ -4179,7 +4432,7 @@ async function runBrowser(base: string, env: Env, scope: SignInScope, label: str
   // Only the caller whose keeper published the page opens it. It knows the exact
   // request before an immediate approval can consume the record.
   if ((io.json || io.approval) && env.RIGHTNOW_LOGIN_KEEPER !== "1") {
-    const started = await startKeeper(base, env, scope, who, io, noBrowser, renew, pin, windowS);
+    const started = await startKeeper(base, env, scope, who, io, noBrowser, renew, pin, windowS, end);
     const d = started.data as { link: string; new_code: boolean };
     const opened = d.new_code && !noBrowser ? openBrowser(d.link, base, env) : undefined;
     // Nothing came up on this screen. An address and a code work in any browser, so this page ends and they are shown.
@@ -4255,7 +4508,9 @@ function browserError(outcome: BrowserOutcome, again: Next, retry: Retry): CliEr
  * A keeper never runs the device flow. One whose browser could not start ends at once, and this call then throws
  * BrowserNotStarted: the login command shows a code as a stated fallback, the only one made.
  */
-async function startKeeper(base: string, env: Env, scope: SignInScope, label: string, io: Io, noBrowser: boolean, renew: boolean, pin: string | null, windowS: number): Promise<Result> {
+async function startKeeper(base: string, env: Env, scope: SignInScope, label: string, io: Io, noBrowser: boolean, renew: boolean, pin: string | null, windowS: number, end: number | null): Promise<Result> {
+  const cancelled = () => new CliError("call_cancelled", "Stopped signing in.", "stopped", "To sign in, run the same command again.");
+  if (io.signal?.aborted) throw cancelled();
   // RIGHTNOW_LOGIN_ENTRY is a test seam: an in-process caller (the MCP tests) runs under a host whose Bun.main is not
   // this CLI's entry, so the test names the entry file the keeper spawns. Nothing else sets it.
   const self = typeof env.RIGHTNOW_LOGIN_ENTRY === "string" && env.RIGHTNOW_LOGIN_ENTRY !== "" ? [process.execPath, env.RIGHTNOW_LOGIN_ENTRY] : selfArgv();
@@ -4264,8 +4519,13 @@ async function startKeeper(base: string, env: Env, scope: SignInScope, label: st
   // an Allow from another workspace never replaces (or revokes) the sign-in saved here (S1).
   const argv = [...self, "login", "--json", "--wait", String(windowS), ...(renew ? ["--new"] : []), ...(noBrowser ? ["--no-browser"] : []), ...(scope === REQUEST_SCOPE ? ["--request"] : []), ...(pin !== null ? ["--workspace", pin] : []), "--label", label];
   const keeperEnv: Env = { ...env, RIGHTNOW_LOGIN_KEEPER: "1" };
+  // The child runs login afresh. Give it the same local store even when the
+  // caller overrode this shell's profile, without putting the name in argv.
+  const profile = typedProfile();
+  if (profile) keeperEnv.RIGHTNOW_PROFILE = profile;
   // How the keeper ended, once it has: its exit code (null when a signal or a failed spawn ended it).
   const keeper: { ended: boolean; code: number | null } = { ended: false, code: null };
+  const ended = new AbortController();
   let child: ReturnType<typeof spawn>;
   try {
     // The keeper outlives this call, so nothing that this call was handed goes to it.
@@ -4273,55 +4533,71 @@ async function startKeeper(base: string, env: Env, scope: SignInScope, label: st
     child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true, env: { ...process.env, ...keeperEnv } });
     child.on("error", () => {
       keeper.ended = true;
+      ended.abort();
     });
     child.on("exit", (code) => {
       keeper.ended = true;
       keeper.code = code;
+      ended.abort();
     });
     child.unref();
   } catch (e) {
     throw new BrowserNotStarted(e);
   }
-  // Up to 5 s for the keeper's record (it names the keeper's pid). A keeper that ends first could not start its
-  // browser (a refused push, a failed bind): the wait ends at once. The wait is async on purpose: an in-process caller
-  // (the MCP server) keeps answering while this waits, and the keeper's own push to RightNow is one of the calls it
-  // must be free to answer.
-  const started = Date.now();
-  for (;;) {
-    const r = store.readPending(env);
-    // A live keeper for this very API, scope and pin: this call's own, or one a second window started at the same
-    // moment (two agents sharing one config folder), so neither call turns the other's open page into a code. A keeper
-    // for another scope never answers: its Allow would sign in without the scope this call asked for. Nor does one for
-    // another --workspace pin, or none: its pair is checked against that pin, never this call's.
-    if (r !== null && "method" in r && r.api === base && r.scope === scope && samePin(r, pin) && r.pid !== process.pid) {
-      // A final answer can land before this first read, even if the keeper already exited.
-      // Only consume our child's answer, and leave a newer page alone under the lock.
-      const outcome = r.outcome;
-      if (outcome) {
-        if (r.pid === child.pid) {
-          await store.dropPending(() => {
-            const now = store.readPending(env);
-            return now !== null && "method" in now && now.pid === r.pid && now.link === r.link && now.outcome === outcome
-              && now.api === base && now.scope === scope && samePin(now, pin);
-          }, env).catch(() => false);
-          const request = scope === REQUEST_SCOPE;
-          throw browserError(outcome, loginAgain(renew, request, noBrowser ? "no-browser" : undefined, pin),
-            retryOf(renew, request, pin, noBrowser));
+  // Allow the full /par request plus time to start and publish. A tool's own deadline still applies.
+  const tick = monoOf(realClock), started = tick(), budget = DEFAULT_TIMEOUT_MS + 2_000;
+  const left = end === null ? Infinity : end - Date.now();
+  const interrupt = new AbortController(), press = () => interrupt.abort();
+  const stop = io.signal ?? interrupt.signal, wake = AbortSignal.any([stop, ended.signal]);
+  // An order and a tool already own their stops. Standalone login needs this handler only while starting.
+  if (io.entry === "shell" && !io.signal) process.once("SIGINT", press);
+  let said = false;
+  try {
+    while (!stop.aborted) {
+      const r = store.readPending(env);
+      // A live keeper for this very API, scope and pin: this call's own, or one a second window started at the same
+      // moment (two agents sharing one config folder), so neither call turns the other's open page into a code. A keeper
+      // for another scope never answers: its Allow would sign in without the scope this call asked for. Nor does one for
+      // another --workspace pin, or none: its pair is checked against that pin, never this call's.
+      if (r !== null && "method" in r && r.api === base && r.scope === scope && samePin(r, pin) && r.pid !== process.pid) {
+        // A final answer can land before this first read, even if the keeper already exited.
+        // Only consume our child's answer, and leave a newer page alone under the lock.
+        const outcome = r.outcome;
+        if (outcome) {
+          if (r.pid === child.pid) {
+            await store.dropPending(() => {
+              const now = store.readPending(env);
+              return now !== null && "method" in now && now.pid === r.pid && now.link === r.link && now.outcome === outcome
+                && now.api === base && now.scope === scope && samePin(now, pin);
+            }, env).catch(() => false);
+            const request = scope === REQUEST_SCOPE;
+            throw browserError(outcome, loginAgain(renew, request, noBrowser ? "no-browser" : undefined, pin),
+              retryOf(renew, request, pin, noBrowser));
+          }
+        } else if ((r.pid === child.pid || stillWaits(r)) && !keeperGone(r)) {
+          return browserPendingResult(base, env, r, loginAgain(false, scope === REQUEST_SCOPE, noBrowser ? "no-browser" : undefined, pin), io, r.pid === child.pid);
         }
-      } else if ((r.pid === child.pid || stillWaits(r)) && !keeperGone(r)) {
-        return browserPendingResult(base, env, r, loginAgain(false, scope === REQUEST_SCOPE, noBrowser ? "no-browser" : undefined, pin), io, r.pid === child.pid);
       }
+      const elapsed = tick() - started;
+      if (keeper.ended || elapsed >= Math.min(budget, left)) break;
+      if (!said && !io.json && io.tty?.err && elapsed >= STILL_ASKING_MS) {
+        said = true;
+        toPerson(io, [`${marks().wait} ${noBrowser ? "Still getting the sign-in link." : "Still opening the sign-in page."}`]);
+      }
+      await realClock.sleep(20, wake);
     }
-    if (keeper.ended || Date.now() - started > 5_000) break;
-    await Bun.sleep(20);
+  } finally {
+    process.off("SIGINT", press);
   }
   if (!keeper.ended) {
     try {
-      if (child.pid !== undefined && child.pid > 0) process.kill(child.pid);
+      child.kill();
     } catch {
       // already gone
     }
   }
+  if (stop.aborted) throw cancelled();
+  if (!keeper.ended && left < budget) throw late(loginAgain(renew, scope === REQUEST_SCOPE, noBrowser ? "no-browser" : undefined, pin));
   // The keeper's own refusal of a closed order gate (400 invalid_scope with --request) is this call's refusal too.
   if (keeper.code === EXIT.refused && scope === REQUEST_SCOPE) throw requestClosed();
   throw new BrowserNotStarted();
@@ -4522,6 +4798,7 @@ function markAccess(d: RunData, values: RunAccess): RunData {
 
 /** One run as `rightnow run` hands it on: the members named here, as closed words and numbers. */
 export interface RunData extends OrderWords {
+  tries?: number;
   converted_copy?: MeasuredCopy;
   id: string;
   /** Whether Cancel order on the run's page would still take it and return the whole amount, as this read says it. Absent from an older answer. */
@@ -4629,7 +4906,7 @@ async function orderReadback(session: Session, recorded: Extract<Io["order"], ob
     if (!ask.oneJob && !needsKitDetail(run)) return finalReading(run);
     // Start's target and load are in /detail, not the status reply. Read once after finding the ID.
     // If both replies give a target, neither may erase evidence of a different request.
-    const detail = await withDetail(session, run, signal, { requireTarget: startTarget !== null });
+    const detail = await withDetail(session, run, signal, { requireTarget: startTarget !== null, reportDelay: !!io.startConnection });
     const first = run.one_job?.target;
     if (startTarget && first && (first.value !== startTarget.value || first.at_load !== startTarget.at_load)) {
       return markAccess({ ...detail, one_job: { ...(detail.one_job ?? run.one_job!), target: first } }, runAccess.get(detail) ?? {});
@@ -4640,10 +4917,14 @@ async function orderReadback(session: Session, recorded: Extract<Io["order"], ob
     const pause = e.data?.retry_after_s;
     if (e.exit === "network" && typeof pause === "number" && Number.isSafeInteger(pause) && pause >= 0) {
       const next = nextStep(["run"], { name: "id", value: id }, { "status-only": true, ...recorded.scope });
-      const advice = `Do not submit again. Wait ${pause} seconds, then check this run.\n`;
+      const advice = io.startConnection && pause > 0 ? `Do not submit again. ${waitUntil(e)} Then check this run.\n` : `Do not submit again. Wait ${pause} seconds, then check this run.\n`;
       const delayed = new CliError(e.code, "RightNow recorded the order (" + id + "). Its status is unavailable.", e.exit,
         advice + nextLine(next, true), { data: { order_id: id, retry_after_s: pause }, next: [next] });
       throw Object.assign(delayed, { person: advice + shellLine(next, io) });
+    }
+    if (io.startConnection && !passing(e) && !isRunMismatch(e)) {
+      throw Object.assign(new CliError(e.code, e.message, e.exit, e.hint,
+        { data: { ...e.data, id, started: true }, human: e.human, retry: false }), { watched: true });
     }
     if (e.code !== "run_identity_mismatch") return null;
     throw new CliError(e.code, "RightNow recorded the order (" + id + "). The status reply could not confirm the original run.", "failed",
@@ -4678,19 +4959,31 @@ export async function readRun(session: Session, id: string, o: { timeoutMs?: num
   // Check before opening the page, producing an owner event, or using this poll.
   // Only a validated, explicitly supplied address can establish a console scope.
   const suppliedView = suppliedRunView(b, id);
+  const settings = observedSettings(id), files = reportedFiles(b, selectedFiles(settings));
+  checkRunFiles(id, settings, b.id === id ? files : null);
   const expected = expectedRunRevision(id);
+  // Older commands may carry both identities. Verify both before retiring the commit.
+  if (expected && selectedFiles(settings) && typeof files !== "string") throw revisionMismatch(id);
   if ((expected && b.hf_revision !== expected) || (b.hf_revision != null && !resolvedRevision(b.hf_revision))) throw revisionMismatch(id);
   if (b.model != null && !matchesRunModel(id, b.model)) throw revisionMismatch(id);
   checkRunPage(id, runViewHash(suppliedView, id));
   const data = runFrom(id, b);
-  const files = reportedFiles(b);
+  holdForRun(data, renewal, b);
   if (files !== undefined) markAccess(data, { files });
   return suppliedView ? markAccess(data, { suppliedView }) : data;
 }
 
 function runSettings(d: RunData, previous?: string, requireDetail = false): string | undefined {
   const access = runAccess.get(d);
-  return compareRunSettings(d, previous, requireDetail, access?.orderTarget, access?.orderChoices);
+  return compareRunSettings(d, previous, requireDetail, access?.orderTarget, access?.orderChoices, access?.files);
+}
+
+function rememberOrderSettings(scope: RunScope, now: RunData): void {
+  scope["run-settings"] = runSettings(now, scope["run-settings"]);
+  if (selectedFiles(scope["run-settings"])) {
+    delete scope.revision;
+    delete scope["run-model-sha256"];
+  }
 }
 
 // A payment or download step may be vetoed by the current GPU's sale row.
@@ -4853,16 +5146,20 @@ function runFrom(id: string, sent: Record<string, unknown>): RunData {
     const reason = word(b.end_reason, FAILED_END_REASONS);
     if (reason !== "unknown" && (reason !== "gpu_unavailable" || b.started_at == null)) d.end_reason = reason;
   }
-  const agent = b.id === undefined || b.id === id ? readAgentEnd(b) : null, gained = readAgentGain(b.agent_gain, agent);
+  const agent = b.id === undefined || b.id === id ? readAgentEnd(b) : null, gained = readAgentGain(b.agent_gain, agent, b.measured_call);
   if (agent && !kitOnHold(d) && !d.withdrawn_reason && !d.declined_reason && !d.run_cancelled && !d.kit_not_taken) d.agent_end = agent;
   const whyNot = readCannotStart(b.agent_end_why, d.agent_end ?? null);
   if (whyNot) d.agent_end_why = whyNot;
   if (readSlowLine(b, d.agent_end)) d.slow_line = true;
+  if (d.state === "no_gain" && (b.id === undefined || b.id === id) && !kitOnHold(d)) {
+    const tries = readTries(b.tries, d.agent_end ?? "no_gain");
+    if (tries !== undefined) d.tries = tries;
+  }
   if (gained && d.agent_end) d.agent_gain = gained;
   else if ((d.agent_end === "kept" || d.agent_end === "gain_no_kit") && agentGainMissing(b.agent_gain)) markAccess(d, { figureUnread: true, ...(b.agent_gain_unsaid === "figures_disagree" && { figureHeld: true as const }) });
   if (d.result) markAccess(d, { runBest: bestParts(obj(b.result).best) });
-  const held = b.id === undefined || b.id === id ? readAnswersHeld(b.answers_held) : null, sized = b.id === undefined || b.id === id ? measuredForSaid(b.measured_for) : undefined;
-  if (held && agent && d.agent_end) d.answers_held = held;
+  const sized = b.id === undefined || b.id === id ? measuredForSaid(b.measured_for) : undefined;
+
   if (sized) d.measured_for = sized;
   const reached = b.id === undefined || b.id === id ? readReached(b.focus_reached) : null;
   if (reached && !kitOnHold(d)) d.focus_reached = reached;
@@ -5009,11 +5306,15 @@ function checkUnsoldReturn(d: RunData, rawCost: unknown, summary?: RunData, view
 /** A run read with what its detail adds: its one-job members and its live view, each only when it reads. */
 export function detailOf(d: RunData, answer: Record<string, unknown>, requireTarget = false): RunData {
   const body = runAccess.get(d)?.onItsWay && answer.state === "kit_paid" && noStep(answer) ? asMaking(answer) : answer;
+  const priorFiles = runAccess.get(d)?.files;
+  const selection = selectedFiles(observedSettings(d.id)) ?? (typeof priorFiles === "string" ? fileSelection(d.id, priorFiles) : undefined);
+  const files = reportedFiles(body, selection);
+  checkRunFiles(d.id, selection, body.id === undefined || body.id === d.id ? files : null);
   // Detail need not repeat the commit. It may never substitute another for the status.
   if (body.hf_revision != null && (!resolvedRevision(body.hf_revision) ||
-      (d.hf_revision && body.hf_revision !== d.hf_revision))) throw revisionMismatch(d.id);
+      (!selection && d.hf_revision && body.hf_revision !== d.hf_revision))) throw revisionMismatch(d.id);
   if (body.model != null && !matchesRunModel(d.id, body.model)) throw revisionMismatch(d.id);
-  if (d.hf_revision && d.model && body.model != null &&
+  if (!selection && d.hf_revision && d.model && body.model != null &&
       (typeof body.model !== "string" || d.model.toLowerCase() !== body.model.toLowerCase())) throw revisionMismatch(d.id);
   const one = body.one_job;
   const rawChoices = obj(one).candidates;
@@ -5042,8 +5343,7 @@ export function detailOf(d: RunData, answer: Record<string, unknown>, requireTar
   }, { ...runAccess.get(d), ...ownAvailability(body), detailed: true, reads: runReads(body, runAccess.get(d)?.reads), fixedBack: body.no_fixed_part === true ? undefined : body.fixed_part_returned, ...(body.charged_most === "per_gpu" && { mostFixed: true as const }), ...(body.charged_most === "per_gpu_theirs" && { companys: true as const }), ...(choices && { orderChoices: choices }), noTarget: j !== null && obj(one).target === null ? true : undefined,
     ...(body.live != null && live?.result !== "ended_ours" && { failedOrder: false }),
     ...(invalid && { invalidSelection: true }) }), body, true);
-  const files = reportedFiles(body);
-  if (files !== undefined) markAccess(read, { files: togetherFiles(runAccess.get(d)?.files, files) });
+  if (files !== undefined) markAccess(read, { files: togetherFiles(priorFiles, files) });
   if (stopAsked.has(d) || stopPressed(body)) stopAsked.add(read);
   // Stopped on the person's own machine: the page goes on saying that it works, and can be stopped, until the bill is there.
   if (read.own_run?.settling && read.live) read.live = { ...read.live, stop: { can: false, requested_at: read.live.stop.requested_at } };
@@ -5398,6 +5698,26 @@ function noKitEnd(d: RunRow | RunData): boolean {
   return d.kit_not_taken === true || d.state === "no_gain" || d.state === "failed" || endedKind(d) !== null || d.step?.code === "no_kit";
 }
 
+/** Keep a possible order across sign-out, a lost reply and the wait for the kit. */
+export function holdForRun(d: RunRow | RunData, copy = renewal, source?: Record<string, unknown>): void {
+  besideRenewal(c => {
+    const final = !kitOnHold(d) && !conflictingKitEnd(d) && !awaitingSettlement(d);
+    if (final && noKitEnd(d)) c.observed(d.id, "none");
+    else if (final && atResult(d)) {
+      const end = ("live" in d && d.live?.ended_at) || signInTime(source?.ended_at) || signInTime(source?.ended_utc);
+      c.observed(d.id, "complete", end ? Date.parse(end) : undefined);
+    } else c.hold("run", d.id);
+  }, copy);
+}
+
+export function holdForStart(attempt: string, state: StartRead, copy = renewal): void {
+  besideRenewal(c => {
+    const ref = startRef(attempt);
+    if (state.state === "pending") c.hold("start", ref, true, Date.parse(state.until));
+    if (state.state === "ended" || (state.state === "started" && c.hold("run", state.id))) c.hold("start", ref, false);
+  }, copy);
+}
+
 /** A run that ends without a kit says so in one word everywhere, whatever an earlier read left behind. */
 function oneKitWord<T extends RunRow | RunData>(d: T): T {
   return noKitEnd(d) && !kitOnHold(d) && !conflictingKitEnd(d) ? { ...d, kit_state: "none" } : d;
@@ -5558,11 +5878,22 @@ function includedAdvice(summary: RunData, d: RunData, body: Record<string, unkno
 function currentKit<T extends RunRow | RunData>(d: T, source: Record<string, unknown>, second = false): T {
   if (source.id === undefined || source.id === d.id) {
     const delivery = obj(source.kit_delivery).state;
-    if (delivery !== undefined && delivery !== "pending") delete d.kit_waits;
+    if (delivery !== undefined && delivery !== "pending") { delete d.kit_waits; delete d[KIT_WHERE]; }
     else if (source.kit_waits !== undefined) {
       const wait = kitWaits(source);
+      const where = obj(source.kit_start).where;
+      if (wait?.for === "last_start" && (where === "theirs" || where === "ours")) d[KIT_WHERE] = where;
+      else delete d[KIT_WHERE];
       if (wait && !noKitEnd(d)) d.kit_waits = wait;
       else delete d.kit_waits;
+    }
+    if ("kit" in d && !kitOnHold(d) && !d.our_look && !d.kit_not_taken && endedKind(d) === null) {
+      // A customer GPU comparison can omit agent_end. A legacy result without
+      // either signal keeps its original grade, including an unknown grade.
+      const comparedHere = d.runs_on === "theirs" || d.agent_end !== undefined || !!d.live?.agent_work;
+      const held = readAnswersHeld(source.answers_held) ?? d.answers_held;
+      if (comparedHere && held && (d.state === "confirmed" || d.state === "verified" || (d.state === "no_gain" && !assessment(d).untested))) d.answers_held = held;
+      else delete d.answers_held;
     }
     if (d.end_name && !kitOnHold(d) && !["waiting", "measuring", "provisional", "unknown"].includes(d.state)) {
       const face = endFace(source.end_says) ?? d[END_FACE] ?? d[END_FACT];
@@ -5570,7 +5901,10 @@ function currentKit<T extends RunRow | RunData>(d: T, source: Record<string, unk
         for (const key of [END_FACE, END_FACT, "says"] as const) delete d[key];
         const fell = "kit" in d && d.agent_end === "different_answers" && !d.own_end_why;
         // With a key that this version does not know, its own words for such an end say more than the way to the page.
-        if (!fell || face !== PAGE_SAYS) {
+        const result = assessment(d);
+        const contradicts = /_faster(?:_check)?$/.test(face.end ?? "") ? !result.unpacked && result.kind !== "gain_no_kit" :
+          !result.compared && /^(?:no_gain|agent_(?:no_gain|cannot_ship|different_answers))(?:_|$)/.test(face.end ?? "");
+        if (!contradicts && (!fell || face !== PAGE_SAYS)) {
           d[fell ? END_FACT : END_FACE] = face;
           d.says = { ...sentences(face), fact: endFact(d.own_run, face.fact, false) };
         }
@@ -5737,9 +6071,9 @@ function kitSteps(d: RunData, here: boolean): Next[] {
   const deploy = nextStep(["deploy"], run, selection);
   if (here) return [deploy, pull];
   // First the machine with the GPUs. Then this computer, for whoever plans the change here: the kit's files hold the lines for their
-  // program. A download takes no profile, so there the one step is on that machine.
+  // program. Both downloads check the original workspace.
   const there = awayStep(deploy);
-  return activeProfile() ? [there] : [there, pull];
+  return [there, pull];
 }
 
 /** A run can say whose files it used, give the digest too, or say neither. Conflicting answers count for neither kind. */
@@ -5751,8 +6085,9 @@ function togetherFiles(a: RunFiles, b: RunFiles): RunFiles {
   if (b === true && typeof a === "string") return a;
   return null;
 }
-function reportedFiles(row: Record<string, unknown>): RunFiles {
-  if (!foldersOpen()) return undefined;
+function reportedFiles(row: Record<string, unknown>, selection?: string): RunFiles {
+  // A generated download may run on another machine where folder previews are closed.
+  if (!selection && !foldersOpen()) return undefined;
   let files: RunFiles;
   for (const part of [row, obj(row.order)]) {
     const own = part.own_files;
@@ -5780,18 +6115,19 @@ async function kitAlready(session: Session, a: { models: readonly (string | null
       const x = obj(item), row = x.gpu_kind === a.kind && x.gpu_count === a.count && x.kit_state === "ready" ? runRow(x) : null;
       let files = reportedFiles(x);
       if (x.id && x.id === a.earlier.order_id) files = earlier = togetherFiles(earlier, files);
-      return row?.model && sameFiles(files, a.files_sha256) && readyKit(row) && models.includes(row.model.toLowerCase()) && (a.revision === undefined || row.hf_revision === a.revision) &&
+      const matches = a.files_sha256 !== undefined || (row?.model && models.includes(row.model.toLowerCase()) && (a.revision === undefined || row.hf_revision === a.revision));
+      return row && matches && sameFiles(files, a.files_sha256) && readyKit(row) &&
         (a.engine === undefined || row.engine?.toLowerCase() === String(a.engine).toLowerCase()) ? [row] : [];
     });
     const row = rows.sort(newestFirst)[0];
-    return !row ? null : await orderFollowups(row.id, { "workspace-id": o.workspaceId })(async () => {
+    return !row ? null : await orderFollowups(row.id, { "workspace-id": o.workspaceId, ...(a.files_sha256 && { "run-settings": fileSelection(row.id, a.files_sha256) }) })(async () => {
       const d = await readForAction(session, row.id, { timeoutMs: 5_000, signal, sameSignIn: o.sameSignIn });
       const access = runAccess.get(d);
       if (row.id === a.earlier.order_id) earlier = togetherFiles(earlier, access?.files);
       return access?.measurementReview || !readyKit(d) || !sameFiles(togetherFiles(a.files_sha256, access?.files), a.files_sha256) ? null
         : { row, step: pullNext(d, o.here)[0] ?? nextStep(["run"], { name: "id", value: row.id }) };
     });
-  }, 8_000, o.signal).catch(() => null);
+  }, 8_000, o.signal).catch(e => { if (isRunMismatch(e)) earlier = null; return null; });
   return { kit: found === LATE ? null : found, earlier: sameFiles(earlier, a.files_sha256) };
 }
 
@@ -5811,7 +6147,7 @@ const NEXT_RUNS = (io?: Io, workspace?: string, id?: string) => `Next: ${shellLi
 // A pasted hint can land in a different profile. A slug can be reused. Bind the
 // list to the original API workspace even when an older response has no slug.
 function workspaceRuns(io: Io | undefined, id: unknown, slug: string | null): string {
-  if (personsScreen()) return ["Order a run:", startLine(), "See your runs:", ownLine("runs")].join("\n");
+  if (personsScreen() && !activeProfile()) return ["Order a run:", startLine(), "See your runs:", ownLine("runs")].join("\n");
   const original = checkedWorkspaceId(id);
   if (!original) return `Workspace ID unavailable. Confirm it before continuing.\nNext: ${nextLine(nextStep(["whoami"], null), true)}`;
   const workspace = slug && SLUG.test(slug) ? slug : undefined;
@@ -5915,7 +6251,7 @@ function runListCursor(value: unknown): value is string {
 }
 
 function unreadableRunPage(): never {
-  throw new CliError("server", "RightNow could not confirm this page of runs.", "network",
+  throw new UnreadReply("page", "RightNow could not confirm this page of runs.",
     "Stop paging. Check the original workspace and exact run ID in the console.", { retry: false });
 }
 
@@ -5941,8 +6277,12 @@ async function readRunPage(session: Session, after: string | undefined, signal?:
   if (!Array.isArray(rows)) unreadableRunPage();
   const all = rows.map(x => runRow(obj(x))).filter((x): x is RunRow => x !== null);
   const cursor = runPageCursor(r.body?.next_cursor, after, all, rows.length);
+  besideRenewal(copy => {
+    const byId = new Map(rows.map(x => [obj(x).id, obj(x)]));
+    for (const d of all) holdForRun(d, copy, byId.get(d.id));
+  });
   if (rows.length > 0 && all.length === 0) {
-    throw new CliError("server", "RightNow returned an unreadable run list.", "network", "Retry the same list in a minute.");
+    throw new UnreadReply("rows", "RightNow returned an unreadable run list.", "Retry the same list in a minute.");
   }
   return { all, cursor };
 }
@@ -5954,7 +6294,7 @@ const ROW_WAITING: Readonly<Record<Exclude<(typeof WAITING_ON)[number], "none" |
 function rowSaid(x: RunRow): string {
   const state = rowState(x);
   if (state === ASKS && x.question?.until_utc) return `${state} until ${utcWords(x.question.until_utc)}`;
-  return x.tries === undefined || x.our_look || state !== endHeading(x) || (x.tries === 0 && x.end_name === "nothing_tested") ? state : `${state}, ${triesSaid(x.tries)}`;
+  return x.tries === undefined || x.our_look || state !== endHeading(x) || (x.tries === 0 && state === END_NAMES.nothing_tested.toLowerCase()) ? state : `${state}, ${triesSaid(x.tries)}`;
 }
 /** A run that asks its owner something: its page's own word. */
 const ASKS = "needs you";
@@ -6123,11 +6463,11 @@ export function rowSign(x: RunRow): RunSign {
   // We look at it, hold it, or still settle its money: nobody else has to do anything, and nothing has failed.
   if (x.our_look || waitingReview(x) || kitOnHold(x) || conflictingKitEnd(x) || moneyOpen(x)) return "waits";
   if (x.state === "no_gain" || x.state === "failed") {
-    const end = endHeading(x);
-    if (end === END_NAMES.settings.toLowerCase()) return "gain";
-    if (end === END_NAMES.stopped.toLowerCase() || end === END_NAMES.cancelled.toLowerCase()) return "stopped";
-    if (end !== null && CUT_ENDS.has(end)) return "failed";
-    return end !== null || x.kit_not_taken ? "without" : "failed";
+    const result = assessment(x);
+    if (x.end_name === "stopped" || x.end_name === "cancelled") return "stopped";
+    if (result.cut && result.kind !== "gain_no_kit" || x.state === "failed" && !x.kit_not_taken) return "failed";
+    if (result.kind === "settings" || !x.agent_end && x.end_name === "settings") return "gain";
+    return "without";
   }
   if (atResult(x)) return x.kit_not_taken ? "without" : unpaid(x) ? "yours" : "gain";
   if (unpaid(x) || x.asks) return "yours";
@@ -6174,21 +6514,21 @@ function modelCut(s: string, w: number, ell: string): string {
  */
 /** Before any figure of a Stop: whoever presses it because nothing moves would pay for a fault of ours. */
 export const OURS_COMES_BACK = "If our records show that our side failed, your payment comes back to your balance by itself. You don't need to press Stop for that.";
-export const END_NEEDS_PERSON_HINT = "Nothing was sent. Only the person ends a run, on its run page. Before it is paid, they can also withdraw it there.";
+export const END_NEEDS_PERSON_HINT = "No change was requested. Only the person ends a run, on its run page. Before it is paid, they can also withdraw it there.";
 
 /**
  * What a person reads in a terminal an editor or a coding agent's host names (VS Code, Cursor, Codex, Claude Code), in
  * place of the code's own sentence: why this terminal was refused. It points nowhere but the run page, which the human
  * block names next.
  */
-const END_IN_HOST_TERMINAL = "Nothing was sent. This terminal is inside an editor or a coding agent, so it does not end a run.";
+const END_IN_HOST_TERMINAL = "No change was requested. This terminal is inside an editor or a coding agent, so it does not end a run.";
 
 /**
  * What a person reads on Windows when rightnow got no terminal and no coding agent is named: Git Bash's own window gives
  * a native program a pipe, never a terminal, so the question cannot be asked there (as setup agent says). Where the
  * question can be asked, or the run page. No command line.
  */
-const END_IN_GIT_BASH = "Nothing was sent. Git Bash's own window gives rightnow no terminal to ask you in: use Windows Terminal, or end the run on its page.";
+const END_IN_GIT_BASH = "No change was requested. Git Bash's own window gives rightnow no terminal to ask you in: use Windows Terminal, or end the run on its page.";
 
 /**
  * Withdrawing a run cannot be undone, so only the person withdraws one: on its run page, or by answering y to the
@@ -6204,7 +6544,7 @@ function endByPerson(io: Io, id: string, workspace: string | null, expectedId?: 
   const agent = io.json || io.entry === "mcp" || agentShell() || host || (process.env.AI_AGENT ?? "") !== "";
   const terminal = io.entry === "shell" && process.stdin.isTTY === true && io.tty?.err === true;
   if (!agent && terminal) return null;
-  const e = withdrawOnPage("Only the person withdraws a run, so nothing was sent.", id, link, endWait(id, workspace, expectedId));
+  const e = withdrawOnPage("Only the person withdraws a run, so no withdrawal was sent.", id, link, endWait(id, workspace, expectedId));
   // The person's own line (output.ts personHint): never in --json or over MCP, where the hint stays as it is.
   const person = host ? END_IN_HOST_TERMINAL : !agent && process.platform === "win32" ? END_IN_GIT_BASH : null;
   return person !== null ? Object.assign(e, { person }) : e;
@@ -6242,6 +6582,7 @@ async function runToEnd(p: Parsed, id: string, action: "withdraw" | "stop", stop
     };
     return { run, scope, page };
   } catch (e) {
+    // Whoever wants to stop a run gets its page, also where this sign-in cannot confirm it: a paid run may be behind it.
     if (stopped?.aborted) throw e;
     return e instanceof CliError && e.code === "not_found" ? { run: "none", scope } : null;
   }
@@ -6307,7 +6648,7 @@ const reportNote = (d: RunData): string | null => {
 /** No run with this ID here. Never a word that all is well, and no page or button: whoever is signed in to another company reads this about a run that can still cost money. */
 const noRunHere = (scope: RunScope): CliError =>
   new CliError("not_found", "No run with this ID is in this workspace. A run of another workspace may still be going.", "not_found",
-    "Nothing was sent. Check the workspace and the ID with rightnow runs --json (data.items[].id).", { next: [nextStep(["runs"], null, scope)] });
+    "No change was requested. Check the workspace and the ID with rightnow runs --json (data.items[].id).", { next: [nextStep(["runs"], null, scope)] });
 
 const standsPaid = (d: RunData): string => d.step?.code === "held" ? "This run is paid and on hold on our side"
   : d.live?.started_again ? "This run is in line again after a fault on our side"
@@ -6322,11 +6663,12 @@ const standsPaid = (d: RunData): string => d.step?.code === "held" ? "This run i
 function endInLine(d: RunData, id: string, wait: EndWait, act: keyof typeof END_WORDS): CliError {
   const link = d.run_url, stands = standsPaid(d);
   return Object.assign(new CliError("end_needs_person", `${stands}, so ${act === "stop" ? "there is nothing to stop yet" : "it can no longer be withdrawn"}.`, "refused",
-    "Nothing was sent. Only the person ends a run, on its run page. While that page shows Cancel order, the run never starts once it is pressed, and what was paid for it goes back to the balance in full.",
+    "No change was requested. Only the person ends a run, on its run page. While that page shows Cancel order, the run never starts once it is pressed, and what was paid for it goes back to the balance in full.",
     { human: { action: "end_run", run: id, link, say: `Confirm the workspace and run ID. ${stands}. While its page, ${link}, shows Cancel order, press it there if you want the run never to start. What you paid for it then goes back to your balance in full. This cannot be undone.`, ...wait } }),
     { press: "cancel" as const });
 }
 
+const NOTHING_PAID = "Nothing was paid or started.";
 /** Whether nobody paid for this run yet, as its step or what it waits on says. */
 const beforePayment = (d: RunData): boolean => d.state === "waiting" &&
   (["quote", "review", "payment"].includes(d.waiting_on ?? "") || ["pay_run", "start_run", "add_funds"].includes(d.step?.code ?? ""));
@@ -6344,7 +6686,7 @@ const runIsOver = (d: RunData): boolean => !UNDER_WAY.includes(d.state) && (noKi
  * page only, by the person. The answer is that page as the person's step, with the one wait line that follows the run.
  */
 function stopOnPage(id: string, workspace: string | null, expectedId?: string, link = runPage(id), charge: string | null = null): CliError {
-  return Object.assign(new CliError("end_needs_person", "A run is stopped on its run page only, so nothing was sent.", "refused", END_NEEDS_PERSON_HINT, {
+  return Object.assign(new CliError("end_needs_person", "A run is stopped on its run page only. No stop request was sent.", "refused", END_NEEDS_PERSON_HINT, {
     human: { action: "end_run", run: id, link, say: `${OURS_COMES_BACK} Confirm the workspace and run ID. ${charge ?? "Review any charge before deciding."} Press Stop run on the run's page, ${link}, if you want it to end now. This cannot be undone.`, ...endWait(id, workspace, expectedId) },
   }), charge !== null && { charge });
 }
@@ -6365,17 +6707,17 @@ function endId(p: Parsed): string {
 function notToWithdraw(d: RunData, id: string, scope: RunScope, wait: EndWait): CliError | null {
   // This sign-in has just read the run, so the same read is always the way back to it.
   const read = nextStep(["run"], { name: "id", value: id }, scope), see = `See where it stands: ${nextLine(read)}`;
-  if (goingWords(d) === "stopping") return new CliError("request_not_open", `Stop was already pressed, so the run ${id} is ending. Nothing was sent.`, "refused", see, { next: [read] });
-  if (kitMade(d)) return new CliError("request_not_open", "The work of this run is done, so it can no longer be withdrawn. Nothing was sent.", "refused", see, { next: [read] });
+  if (goingWords(d) === "stopping") return new CliError("request_not_open", `Stop was already pressed, so the run ${id} is ending. No withdrawal was sent.`, "refused", see, { next: [read] });
+  if (kitMade(d)) return new CliError("request_not_open", "The work of this run is done, so it can no longer be withdrawn. No withdrawal was sent.", "refused", see, { next: [read] });
   // Once RightNow says that the order cannot be cancelled any more, no button is named.
-  if (paidInLine(d) && d.may_cancel === false) return new CliError("request_not_open", `${standsPaid(d)}, so it can no longer be withdrawn. Nothing was sent.`, "refused", see, { next: [read] });
-  if (paidInLine(d)) return endInLine(d, id, wait, "withdraw");
+  if (paidInLine(d) && d.may_cancel === false) return new CliError("request_not_open", `${standsPaid(d)}, so it can no longer be withdrawn. No withdrawal was sent.`, "refused", see, { next: [read] });
+  if (paidInLine(d) || paidForMachine(d)) return endInLine(d, id, wait, "withdraw");
   if (d.state === "waiting" || d.state === "unknown") return null;
   // Stop run is there while the run works. Past that it has its result or its end, whatever still settles.
   const ended = (d.state !== "measuring" && d.state !== "provisional") || endedKind(d) !== null;
   const stand = ended ? `The run ${id} already ended: ${stateWords(d)}.` : `The run ${id} has started: ${stateWords(d)}.`;
   const works = !ended;
-  const e = new CliError("request_not_open", `${stand} Nothing was sent.`, "refused", works ? `Only the person ends a run that works, with Stop run on its page: ${d.run_url}\n${see}` : see, { next: [read] });
+  const e = new CliError("request_not_open", `${stand} No withdrawal was sent.`, "refused", works ? `Only the person ends a run that works, with Stop run on its page: ${d.run_url}\n${see}` : see, { next: [read] });
   return works ? Object.assign(e, { person: `To end it now, press Stop run on its page: ${d.run_url}\n${see}` }) : e;
 }
 
@@ -6386,7 +6728,7 @@ const ASK_WAITING: Readonly<Record<Exclude<(typeof WAITING_ON)[number], "none">,
  * withdraw's question in a terminal, after the workspace pin and before anything is sent. It reads the order first, the
  * way rightnow run does, and its model from the runs list (printed only when it is a model id). An order that is not
  * here, is paid, already ended or already started is said so, and nothing is sent: no further sign-in is asked for it. A
- * read that fails or is slow never holds the withdraw back: the question then names the id alone. The answer defaults to
+ * read that cannot confirm the run is unpaid hands the person its page instead. The answer defaults to
  * no: an empty line, n, Ctrl-C or the end of input sends nothing. Null when the person said yes.
  *
  * The two reads go one after the other, never at once: a sign-in at its end is refreshed by the first call, and the
@@ -6400,8 +6742,10 @@ async function withdrawAsked(session: Session, id: string, io: Io, workspace: Aw
   });
   // Optional details can be absent, but a different sign-in needs its own workspace check and decision.
   sameSignIn();
-  const closed = d === null ? null : notToWithdraw(d, id, workspace.read, endWait(id, workspace.read.workspace ?? null, workspace.read["workspace-id"]));
+  const wait = endWait(id, workspace.read.workspace ?? null, workspace.read["workspace-id"]);
+  const closed = d === null ? null : notToWithdraw(d, id, workspace.read, wait);
   if (closed !== null) throw closed;
+  if (!d || !beforePayment(d)) throw withdrawOnPage("Could not confirm that this run is unpaid. No withdrawal was sent.", id, d?.run_url ?? runPage(id), wait);
   // Only a run that can be withdrawn is worth another sign-in.
   if (workspace.refused !== null) throw workspace.refused;
   const list = await authed<{ items?: unknown }>(session, { method: "GET", path: "/optimizations", signal }, sameSignIn).catch(() => null);
@@ -6409,12 +6753,12 @@ async function withdrawAsked(session: Session, id: string, io: Io, workspace: Aw
   const items: unknown[] = list !== null && Array.isArray(list.body?.items) ? list.body.items : [];
   const row = items.map((x) => runRow((x ?? {}) as Record<string, unknown>)).find((x) => x?.id === id) ?? null;
   const model = row?.model && isModelId(row.model) ? row.model : null;
-  const gpus = d?.order.gpu_name ? `${d.order.gpu_count ?? 1}x ${gpuWords(d.order.gpu_name)}` : null;
-  const waits = d?.waiting_on && d.waiting_on !== "none" && d.waiting_on !== "unknown" ? `waiting on ${ASK_WAITING[d.waiting_on]}` : null;
+  const gpus = d.order.gpu_name ? `${d.order.gpu_count ?? 1}x ${gpuWords(d.order.gpu_name)}` : null;
+  const waits = d.waiting_on && d.waiting_on !== "none" && d.waiting_on !== "unknown" ? `waiting on ${ASK_WAITING[d.waiting_on]}` : null;
   const m = marks();
-  io.err(paintLines([`${m.wait} Withdraw run ${id}?`, ...rows([["model", model], ["GPUs", gpus], ["stage", waits]])].join("\n"), colourOn(true)));
+  io.err(paintLines([orderWorkspace(workspace.read), `${m.wait} Withdraw run ${id}?`, ...rows([["model", model], ["GPUs", gpus], ["stage", waits]]), NOTHING_PAID].join("\n"), colourOn(true)));
   if (await answeredYes("No run starts on it, it leaves rightnow runs, and it cannot be undone. [y/N] ")) return null;
-  return { command: "withdraw", data: { id, withdrawn: false }, text: `${m.going} Not withdrawn. Nothing was sent.`, exit: "refused" };
+  return { command: "withdraw", data: { id, withdrawn: false }, text: `${m.going} Not withdrawn. No withdrawal was sent.`, exit: "refused" };
 }
 
 /** Keep the validated owner link, including the original workspace and Kit tab. */
@@ -6451,10 +6795,11 @@ const creditTerms = (d: { terms_version?: string | null } | null | undefined): b
  */
 export function noGainText(d: { terms_version?: string | null; live?: RunLive | null; end_reason?: RunData["end_reason"]; end_why?: RunData["end_why"]; agent_end?: AgentEnd; agent_end_why?: CannotStart }, why = true): string {
   const agent = why ? endWords(d) : endWordsOf(d), work = workCharged(d);
-  if (agent) return (why ? agent.line + " " : "") + (agent.line.includes("no kit") && why ? "" : "There is no kit. ") + (work ?? "The run page says what happens to your payment.");
+  if (agent) return (why ? agent.line + " " : "") + (agent.line.includes("no kit") && why ? "" : "There is no kit. ") +
+    (work ?? (creditTerms(d) ? "Your payment stays as credit." : "The run page says what happens to your payment."));
   const reason = d.live?.no_gain_why ?? d.end_reason;
-  if (reason === "kernel_work_cut") {
-    return (why ? noGainWords(reason, false, oursOnRecord(d)) + " " : "") + "There is no kit. " +
+  if (reason === "kernel_work_cut" || reason === "nothing_judged" || assessment(d).untested || assessment(d).cut) {
+    return (why && reason ? noGainWords(reason, false, oursOnRecord(d)) + " " : "") + "There is no kit. " +
       (creditTerms(d) ? "Your payment stays as credit." : "The run page says what happens to your payment.");
   }
   if (reason === "budget_reached") return (why ? noGainWords(reason) + " " : "") + "No faster version found, so there is no kit.";
@@ -6512,11 +6857,11 @@ const THIS_CHECK = "To try again, start with this check. It orders nothing.";
 function checkAgain(d: RunData, preview = false): Next | null {
   const count = d.order.gpu_count, choices = runAccess.get(d)?.orderChoices, name = d.order.gpu_name;
   const face = d[END_FACE], same = face?.step === "check_again" || face?.step === "run_again";
-  const other = !face && noGainNext(d).next === OTHER_RULE;
+  const other = offerOtherRule(d);
   if (ownPaused(d) || !d.model || !isModelId(d.model) || !gpuCount(count) || (!other && !same && (d.own_run || d.runs_on === "theirs")) || runAccess.get(d)?.invalidSelection) return null;
   // The type as RightNow's catalogue writes it. A name of several words is not turned into one here.
   const kind = choices ? (choices.length === 1 && choices[0]!.gpu_count === count ? choices[0]!.gpu_kind : null)
-    : face && name && GPU_KIND.test(name) ? name
+    : (face || other) && name && GPU_KIND.test(name) ? name
     : name && /^[a-z]+\d+[a-z]*$/.test(deviceKind(name) ?? "") ? deviceKind(name) : null;
   return kind ? nextStep(["check"], { name: "model", value: d.model }, { ...((other || same) && { revision: d.hf_revision }), gpu: kind, count, ...((other || (same && d.runs_on === "theirs")) && (forWhom(d) === "personal" ? { personal: true } : { own: true })), ...(other && { answers: "as_accurate" }), "workspace-id": readWorkspaceId(), ...(preview && { "dry-run": true }) }) : null;
 }
@@ -6525,7 +6870,7 @@ const freshStep = (): string => personsScreen() ? "To try again, order a new run
 /** That step with its line, where the run's model and GPUs are known. */
 const freshLines = (again: Next, whose: string | null): string[] => {
   const { model, gpu, count, revision, own, personal, answers } = again.arguments, set = (name: string, value: unknown) => (value === undefined ? [] : [`--${name}`, String(value)]);
-  return [...(personsScreen() ? [freshStep(), "  " + ownLine("optimize", String(model), ...set("revision", revision), "--gpu", String(gpu), ...(Number(count) === 1 ? [] : ["--count", String(count)]), ...(personal ? ["--personal"] : own ? ["--own"] : []), ...set("answers", answers))]
+  return [...(personsScreen() ? [freshStep(), "  " + ownLine("optimize", String(model), ...set("revision", revision), "--gpu", String(gpu), ...(Number(count) === 1 ? [] : ["--count", String(count)]), ...(personal ? ["--personal"] : own ? ["--own"] : []), ...set("answers", answers), ...set("workspace-id", again.arguments["workspace-id"]))]
     : [THIS_CHECK, "  " + personLine(again)]), ...(own && whose ? [whose] : [])];
 };
 /** For whom a run on their own GPUs was ordered, by the settings of the line that ordered it, while this process follows it. */
@@ -6590,12 +6935,18 @@ function failureAdvice(d: RunData): string[] | null {
  * What can be done after a run without a gain, once its amounts are final. `first`: a comparison was finished, so it stands
  * before the reason, as on the run page. Settings that are the result are what comes next themselves.
  */
+function offerOtherRule(d: RunData): boolean {
+  return d.state === "no_gain" && d.runs_on === "theirs" && d.answers_held?.rule === "identical" &&
+    !d.our_look && !d.kit_not_taken && !ownPaused(d) && !hideComparison(d) && !underReview(d) &&
+    endedKind(d) === null && endTotals(d) && assessment(d).compared;
+}
 function noGainNext(d: RunData): { next: string | null; first: boolean } {
   if (d.state !== "no_gain" || !endTotals(d) || d.kit_not_taken || endedKind(d) !== null) return { next: null, first: false };
   if (ownPaused(d)) return { next: null, first: false };
+  if (offerOtherRule(d)) return { next: OTHER_RULE, first: true };
   const agent = endWords(d), why = d.end_reason ?? d.live?.no_gain_why;
   if (agent) return { next: d.agent_end === "settings_only" && d.live?.agent_work?.settings ? null : agent.next, first: agent.nextFirst === true };
-  const compared = d.live?.no_faster_version === true || why === "answers_changed";
+  const compared = assessment(d).compared;
   return { next: compared ? goesFurther(d) : why === "budget_reached" ? BUDGET_NEXT : null, first: compared };
 }
 
@@ -6605,8 +6956,8 @@ function noGainNext(d: RunData): { next: string | null; first: boolean } {
  * where the run was held to Identical, and another model or other GPUs everywhere else.
  */
 function goesFurther(d: object): string {
-  const { runs_on, answers_held } = d as { runs_on?: unknown; answers_held?: AnswersHeld };
-  return runs_on !== "theirs" ? TRY_ANOTHER : answers_held?.rule === "identical" ? OTHER_RULE : OTHER;
+  if (!("runs_on" in d) || d.runs_on !== "theirs") return TRY_ANOTHER;
+  return "kit" in d && offerOtherRule(d as RunData) ? OTHER_RULE : OTHER;
 }
 
 const SAME_NOW = "You can start the same run again now.";
@@ -6621,7 +6972,7 @@ function sameAgain(d: RunRow | RunData | Parameters<typeof noGainText>[0]): stri
 /** What only this run says: the hour of the next start, or the least that it needs. No shared sentence has either. */
 const onlyHere = (d: RunRow | RunData): string | null => sameAgain(d) ?? ("live" in d ? leastSays(d) : null);
 /** What comes next, in RightNow's own sentence, behind what only this run says. */
-const facedNext = (d: RunRow | RunData, face: Face): string | null => [onlyHere(d), endNext(face, d.id, true)].filter(Boolean).join(" ") || null;
+const facedNext = (d: RunRow | RunData, face: Face): string | null => "kit" in d && offerOtherRule(d) ? OTHER_RULE : [onlyHere(d), endNext(face, d.id, true)].filter(Boolean).join(" ") || null;
 function endWords(d: RunRow | RunData | Parameters<typeof noGainText>[0]): EndWords | null {
   const words = endWordsOf(d);
   if ("state" in d && d[END_FACE] && d.end_name) {
@@ -6637,13 +6988,27 @@ function endWords(d: RunRow | RunData | Parameters<typeof noGainText>[0]): EndWo
 function endWordsOf(d: RunRow | RunData | Parameters<typeof noGainText>[0]): EndWords | null {
   const titled = <T extends Pick<EndWords, "line" | "next">>(said: T): T & { head: string } => ({ ...said, head: ("state" in d && endTitle(d, said)) || UNTRIED.head });
   if ("own_end_why" in d && d.own_end_why) return titled(OWN_NO_RESULT_SAID[d.own_end_why]);
+  if ("state" in d && d.state === "no_gain" && ("end_reason" in d && d.end_reason === "nothing_judged" || "live" in d && d.live?.no_gain_why === "nothing_judged"))
+    return titled({ line: noGainWords("nothing_judged"), next: null });
   const words = agentEndWords(d), fact = "state" in d && d[END_FACT]?.fact;
   const agent = words && fact ? { ...words, line: fact } : words, own = agent === null && "state" in d ? ownEnd(d.own_run, d.state, d.id) : null;
   // A person's own act, where the order names it and nothing else of the end is known.
   if (agent === null && own === null && "state" in d && "live" in d && d.state === "no_gain" && (d.end_name === "stopped" || d.end_name === "cancelled") && ["unknown", undefined].includes(d.end_reason ?? d.live?.no_gain_why ?? undefined))
     return titled({ line: d.end_name === "stopped" ? "This run was stopped." : "Cancelled before it started.", next: null });
-  if (agent === null && own === null && "live" in d && untriedEnd(d.live, d.end_reason ?? d.live?.no_gain_why)) return titled(UNTRIED);
+  if (agent === null && own === null && "state" in d && d.state === "no_gain") {
+    const result = assessment(d), why = d.end_reason ?? ("live" in d ? d.live?.no_gain_why : undefined);
+    // A named budget stop remains the reason even when no attempt was measured.
+    if (why === "budget_reached" && result.untested) return titled({ line: noGainWords(why), next: null });
+    if (result.zero || ("live" in d && untriedEnd(d.live, why))) return titled(UNTRIED);
+    if (result.untested) return titled({ line: endOnPage(d.id), next: null });
+  }
+  if (!agent && !own && "state" in d && d.state === "no_gain" && d.end_name === "no_kit")
+    return titled({ line: "This run ended without a kit.", next: null });
   const said = agent === null && "state" in d ? own ?? unsaidEnd(d) : null;
+  if (!agent && !own && "state" in d && d.state === "no_gain" && assessment(d).cut) {
+    if (said && d.own_run?.end_why === "stopped" && stopAsked.has(d)) return titled(said);
+    return titled({ line: "This run ended before the comparison was complete.", next: null });
+  }
   return said !== null ? titled(said) : agent && "state" in d ? titled(agent) : agent;
 }
 /**
@@ -6674,9 +7039,12 @@ function packingStop(d: RunData, before = false): string | undefined {
   const condition = ours ? (before ? "" : " of your Stop") : " and a GPU of ours can start it";
   return `${d.kit_waits.line} ${before ? "After a Stop it" : "It"} is yours if it is packed within 20 minutes${condition}.${before ? "" : " Nothing more is charged."}`;
 }
+// Keep the numeric record for agents, but do not announce a passing check
+// beside a verdict that the submitted version failed its accuracy check.
+const shownAnswers = (d: RunData) => d.agent_end === "different_answers" && d.answers_held?.outside === 0 ? null : d.answers_held;
 function endSay(d: RunData): Pick<LiveSay, "ownPaused" | "title" | "chargeNote" | "agentEnd" | "tries" | "agentGain" | "answersHeld" | "figureUnread" | "nextFirst" | "settings" | "theirClock"> & { last: string | null } {
   const { next, first } = d[END_FACE] ? { next: null, first: false } : noGainNext(d);
-  return { ownPaused: ownPaused(d), title: titleOf(d) ?? undefined, agentEnd: endWords(d), tries: readTries(d.live?.agent_work?.tries, d.agent_end), agentGain: d.agent_gain, answersHeld: d.answers_held, figureUnread: gainUnreadSay(d) ?? undefined, chargeNote: chargeNote(d), nextFirst: first ? next : null, last: first ? null : next,
+  return { ownPaused: ownPaused(d), title: titleOf(d) ?? undefined, agentEnd: endWords(d), tries: readTries(d.live?.agent_work?.tries, d.agent_end ?? (d.state === "no_gain" ? "no_gain" : null)) ?? d.tries, agentGain: d.agent_gain, answersHeld: shownAnswers(d), figureUnread: gainUnreadSay(d) ?? undefined, chargeNote: chargeNote(d), nextFirst: first ? next : null, last: first ? null : next,
     settings: d.agent_end === "settings_only" ? "result" : d.agent_end === "kept" || d.live?.result === "gain_confirmed" ? "kit" : "other", theirClock: d.runs_on !== undefined };
 }
 
@@ -6739,11 +7107,11 @@ function endLines(d: RunData): string[] | undefined {
 function checkNext(d: RunData): Next[] {
   if (d[END_FACE]) {
     const step = d[END_FACE].step;
-    const again = step === "check_again" || step === "run_again" || step === "change_setup" ? checkAgain(d, true) : null;
+    const again = offerOtherRule(d) || step === "check_again" || step === "run_again" || step === "change_setup" ? checkAgain(d, true) : null;
     return again ? [again] : [];
   }
   // What a declined run takes is what a check shows. A run that this very model or GPU ended gets no command: the same one would end there again.
-  const again = endedKind(d) === "declined" || (endLines(d)?.includes(freshStep()) && !needsAnother(d)) ? checkAgain(d, true) : null;
+  const again = offerOtherRule(d) || endedKind(d) === "declined" || (endLines(d)?.includes(freshStep()) && !needsAnother(d)) ? checkAgain(d, true) : null;
   return again ? [again] : [];
 }
 /** The total of a company is not a person's, so a line that has to take one of the two waits for the answer. */
@@ -6795,7 +7163,7 @@ const END_MONEY = {
 };
 /** What each end says under the run's block: no kit, and where the money stands, by the run page where the CLI cannot see it. */
 const ENDED_SAY: Readonly<Record<EndedKind, string>> = {
-  quote_ended: UNPAID_END + " For a new run, confirm the workspace with rightnow whoami. With the owner's approval, use rightnow login --new --request for that workspace. Confirm it again and review a fresh rightnow check. Never replay the old submission.",
+  quote_ended: UNPAID_END + " For a new run, confirm the workspace with rightnow whoami. With the owner's approval, use rightnow login --new for that workspace. Confirm it again and review a fresh rightnow check. A person orders on the Start page. Never replay the old submission.",
   withdrawn: "Withdrawn before it started, so it never runs and nothing is charged for it.",
   declined: END_MONEY.declined + " rightnow check shows what it takes.",
   stopped: "Stopped before its end, so there is no kit. " + END_MONEY.stopped,
@@ -6809,7 +7177,7 @@ const ENDED_SAY: Readonly<Record<EndedKind, string>> = {
 const endedSay = (kind: EndedKind, fixed: boolean): string =>
   kind === "quote_ended" && scopedRead() ? UNPAID_END
   : kind === "quote_ended" && fixed
-    ? UNPAID_END + " This shell uses RIGHTNOW_TOKEN. For a new run, use a separate terminal without that setting. Have the owner authorize rightnow login --new --request for the original workspace. Confirm it with rightnow whoami and review a fresh rightnow check. Never replay the old submission."
+    ? UNPAID_END + " This shell uses RIGHTNOW_TOKEN. For a new run, use a separate terminal without that setting. Have the owner authorize rightnow login --new for the original workspace. Confirm it with rightnow whoami and review a fresh rightnow check. A person orders on the Start page. Never replay the old submission."
     : ENDED_SAY[kind];
 
 /**
@@ -6953,6 +7321,19 @@ const stateWords = (d: RunData): string => {
   return goingWords(d) ?? d.state.replace(/_/g, " ");
 };
 
+/** A saved name holds no earlier answer. Only this read can say what happened. */
+function resumeLine(d: RunData): string {
+  const unsure = underReview(d) || reviewResultOnly(d) || unreadRun(d) || runAccess.get(d)?.costConflict;
+  const money = [d.live?.phase === "ended" ? d.live.money : null, d.one_job?.cost].find(wholeAmounts);
+  const amounts = !unsure && !moneyOpen(d) && !kitOnHold(d) && money
+    ? `charged ${usd(money.charged_cents!)}, returned ${usd(money.returned_cents!)}`
+    : "charge and return unconfirmed";
+  const action = unsure || d.step?.who === "unknown" || d.waiting_on === "unknown" ? "check the run page"
+    : d.question || d.step?.who === "owner" || d.step?.who === "customer" || unpaid(d) || waitsForMachine(d)
+      ? "your action is needed" : !d.step && !runIsOver(d) ? "check the run page" : "no action needed";
+  return `Saved run ${d.id} is ${stateWords(d)}, ${amounts}, ${action}.`;
+}
+
 /** The run waits for the customer's own machine, and nothing else stands before that. */
 const waitsForMachine = (d: RunRow | RunData): boolean => d.own_run !== undefined && ownStateWord(d.own_run) !== null && goingWords(d) === ownStateWord(d.own_run);
 
@@ -7000,11 +7381,6 @@ const workedWords = (state: string): string => (state === "measuring" || state =
 const titleOf = (d: RunRow | RunData): string | null => ((d.state !== "no_gain" && d.state !== "failed") || d.our_look ? null : endWords(d)?.head ?? endTitle(d));
 /** The same inside a sentence or a row. */
 const endHeading = (d: RunRow | RunData): string | null => ((d.state === "no_gain" || d.state === "failed") && d.our_look ? LOOK_HEAD : titleOf(d)?.toLowerCase() ?? null);
-
-/** The names of an end that came before a run could look to the end. A limit that the buyer set is none of them. */
-const CUT_ENDS: ReadonlySet<string> = new Set((["stopped", "cancelled", "ours", "before_end", "could_not_run"] as const).map(name => END_NAMES[name].toLowerCase()));
-/** Whether a run at no_gain was broken off: it found nothing out about the model, so nobody hears that it found no gain. */
-const cutShort = (d: RunRow | RunData): boolean => d.state === "no_gain" && CUT_ENDS.has(endHeading(d) ?? "");
 
 /**
  * The mark a run's line starts with, so one colour means one thing: failed on a run that failed, done on a settled one,
@@ -7091,25 +7467,17 @@ function pullLine(d: RunData, here = true, width?: number): string | null {
   const next = kitSteps(d, here);
   if (d.kit_state !== "ready" || unpaid(d) || underReview(d) || !next.length) return null;
   const prose = (text: string) => width ? fitHint(text, width) : text;
-  const handoff = activeProfile() ? [
-    prose("Keep the profile in this terminal."),
-    prose("On the Linux GPU machine, check the workspace in a separate terminal without a profile."),
-    "rightnow whoami --json",
-    prose("Stop unless the original workspace slug and API ID both match."),
-  ] : [];
   // On the kit's own GPUs a person gets the one line that does it. An agent has both in next.
   const plan = here ? undefined : next.find(n => n.tool === "rightnow_kit_pull"), planHere = plan ? [prose("To plan the change on this computer:"), personLine(plan), prose(PLAN_HERE)] : [];
   if (runAccess.get(d)?.measurementReview) {
     return [
       prose("Review this run before using the kit."),
-      ...handoff,
       prose("Your kit is still available. After review, use this command for a copy."),
       personLine(next[0]!),
     ].join("\n");
   }
   if (d.step?.code === "verify_kit" && d.kit) {
     return [
-      ...handoff,
       prose(`Use the folder for kit ${d.kit.kit_id} on the Linux machine with the GPUs.`),
       prose(here ? "If you need a copy, download and check it with" : "If you need a copy there, download and check it with") + (width ? "\n" : " ") + personLine(next[0]!),
       prose("Use that exact kit folder for KIT and the approved model folder for MODEL_DIR."),
@@ -7118,7 +7486,6 @@ function pullLine(d: RunData, here = true, width?: number): string | null {
       ...planHere,
     ].join("\n");
   }
-  if (handoff.length) return [...handoff, personLine(next[0]!)].join("\n");
   return here ? `Next: ${personLine(next[0]!)}` : [`${ON_GPU_MACHINE} ${awayLine(next[0]!)}`, ...planHere].join("\n");
 }
 
@@ -7269,13 +7636,11 @@ function runBlock(d: RunData, view = true, here = true, fixed = false, watch?: {
     ? { ...live, no_gain_why: stockReason } : live;
   const face = !review && !conflict ? d[END_FACE] : undefined;
   const failure = !review && !conflict && !face ? failureAdvice(d) : null, ours = face ? null : ourEnd(d);
-  const still = stillWord(d), held = review || conflict || hideComparison(d) ? null : d.answers_held;
-  // No answer outside the rule, right under a version that our accuracy check did not pass: a reader cannot join the two.
-  const answers = d.agent_end === "different_answers" && held?.outside === 0 ? null : held;
+  const still = stillWord(d), held = review || conflict || hideComparison(d) ? null : shownAnswers(d);
   const time = stepTime(d), timeSays = time ? stepSays(time) : [];
   // A reading without the run's page still names the step's usual time, where an earlier page of this wait had it.
   const said = shown === null ? timeSays.map(line => `  ${line}`) : runLiveLines(shown, { stepTime: timeSays, best: rated, outputs, costConflict, still, settling: moneyOpen(d),
-    specificFailure: failure !== null || ours !== null, ...endSay(d), ...(ours ? { title: undefined, agentEnd: ourEndWords(ours, ownNeverBegan(d.own_run)) } : { endName: d.end_name }), agentGain: review ? null : d.agent_gain, answersHeld: answers, kitInputs: review ? undefined : d.kit?.inputs, reached: d.focus_reached, moneyNote: backOnly(d.money_note),
+    specificFailure: failure !== null || ours !== null, ...endSay(d), ...(ours ? { title: undefined, agentEnd: ourEndWords(ours, ownNeverBegan(d.own_run)) } : { endName: d.end_name }), agentGain: review ? null : d.agent_gain, answersHeld: held, kitInputs: review ? undefined : d.kit?.inputs, reached: d.focus_reached, moneyNote: backOnly(d.money_note),
     headingShown: !!face, kitWaits: d.kit_waits, packedStop: packingStop(d), heldOnOrder: d.one_job?.cost?.held_cents != null && !d.kit_not_taken, load: orderLoad(d), events: d.agent_events,
     review: review || ((conflict === true || hideComparison(d)) && shown.result === "gain_confirmed") });
   const end = endWords(d)?.line;
@@ -7356,7 +7721,7 @@ function runBlock(d: RunData, view = true, here = true, fixed = false, watch?: {
     ...(live === null && !review ? bestRows(rated, true, ended, d.agent_end !== undefined) : []),
     // The outputs, as the result says them, said in the live view's rows when there is one.
     ["outputs", live === null ? outputs : null],
-    ...(live === null && answers ? answersHeldRows(answers) : []),
+    ...(live === null && held ? answersHeldRows(held) : []),
     ["kit", d.kit_waits || (kit === "unknown" && !ended) ? null : kit],
     ...(d.question ? fitHint(questionWords(d.question), ROW_ROOM).split("\n") : []).map((line, i): [string, string] => [i === 0 ? "question" : "", line]),
     ...(d.measured_for ? fitHint(d.measured_for, ROW_ROOM).split("\n") : []).map((line, i): [string, string] => [i === 0 ? "measured for" : "", line]),
@@ -7603,7 +7968,7 @@ function reportedRun(d: RunData) {
   const time = stepTime(d), may = modelMissing(d), step = d.question ? null : ownNeeds(d) !== null ? ownNeedsStep(d) : may !== null ? `Tell the person data.own_note. This line gets the model on that computer: ${may}` : time ? stepAdvice(time) : line ? lineAdvice(line, wait?.why) : null;
   // Text and JSON lead on in the same words.
   const from = face ? onlyHere(d) : null;
-  const says = d[END_FACT] ? { fact: d[END_FACT].fact, next: endWords(d)?.next ?? d[END_FACT].next } : from && own.says && { ...own.says, next: `${from} ${own.says.next}` };
+  const says = face && own.says && offerOtherRule(d) ? { ...own.says, next: OTHER_RULE } : d[END_FACT] ? { fact: d[END_FACT].fact, next: endWords(d)?.next ?? d[END_FACT].next } : from && own.says && { ...own.says, next: `${from} ${own.says.next}` };
   return { ...data, ...(says && { says }), ...(bare && { result: ungraded }), ...(gain && { agent_gain: gain }), ...(answers && { answers_held: answers }), ...(d.may_cancel && d.live && d.live.phase !== "waiting" && { may_cancel: false }), ...ended, ...(why || ownEnd ? { why_note: unnamed([ownEnd, why && d.runs_on ? onOwnMachine(why) : why].filter(Boolean).join(" "), d) } : again ? { why_note: backNote(d) } : {}), ...(goesOn && { own_note: goesOn }), ...(quiet && { quiet_note: quiet }), ...(timeNote(d) && { time_note: timeNote(d) }), ...(time && { step_time: time }), ...(step && { next_step: step }), ...(cancelNote(d) && { cancel_note: cancelNote(d) }), ...(stopNote(d.live) && { stop_note: d.runs_on ? onOwnMachine(stopNote(d.live)!) : stopNote(d.live)! }), ...(reportNote(d) && { report_note: reportNote(d) }), ...((measurement || disputedOffer(d)) && { review_required: true }),
     ...(failure ? { failure_note: failure.join(ownPaused(d) ? "\n" : " ") } : !face && explainFailure(d) &&
       { failure_note: "RightNow could not complete this run. " + (endTotals(d) ? FRESH_CHECK : FAILURE_REVIEW) }),
@@ -7729,7 +8094,7 @@ export function orderEnded(d: RunData, fixed: boolean): CliError {
     : "Confirm the original workspace with `rightnow whoami --json`.";
   return new CliError("insufficient_scope", `This sign-in's one run, ${d.id}, has ended with no kit to come, so this sign-in may not ask again.`, "auth",
     `No new run was requested. View the ended run at ${d.run_url} ${way} Only for a new run, have the owner authorize ` +
-    "`rightnow login --new --request --json` for that workspace. Confirm the workspace again and review a fresh `rightnow check`. Never replay the old submission.",
+    "`rightnow login --new --json` for that workspace. Confirm the workspace again and review a fresh `rightnow check`. A person orders on the Start page. Never replay the old submission.",
     { data: { order_id: d.id, run_state: d.state }, ...(fixed ? {} : { next: [nextStep(["whoami"], null)] }) });
 }
 
@@ -7771,7 +8136,7 @@ export type StartWaitEnd = { id: string } | { update: OwnUpdate } | { opening: P
 
 /** The pause after a read that RightNow could not answer: the one it asked for, else twice the last. The next one doubles this. `way`: a page on the way answered, in a wait that RightNow answered before. */
 export function startRetryDelay(e: unknown, pause: number, way = false): number {
-  if (!(e instanceof CliError) || (!way && blocksRetry(e)) || !retrySafe(e.code)) throw e;
+  if (!(e instanceof CliError) || (!way && !passing(e)) || !retrySafe(e.code)) throw e;
   const asked = askedS(e);
   return asked !== null ? asked * 1000 : Math.min(pause * 2, START_PAUSE_MAX_MS);
 }
@@ -7781,17 +8146,17 @@ export const startRetrySleep = (e: unknown, delay: number): number => spreadMs(d
 /**
  * Reads the check until it names a run, `capS` seconds at most, on `clock` (a test's stand-in, else the real one). The
  * first read is the caller's, at 0; this reads on after it, in the pauses of unnamedPause. A read RightNow did not answer (retrySafe)
- * waits the time RightNow asked (Retry-After, an hour at most: two minutes asked are two minutes, never a read at one),
+ * waits the time RightNow asked (Retry-After),
  * else twice the last pause up to START_PAUSE_MAX_MS; any other refusal ends the wait as itself. The time left is read
  * again on every wake, so no read goes out at or past the limit: a 1 s wait reads only the caller's read at 0.
  */
 export async function startWait(o: { capS: number; firstPauseMs?: number; clock?: WaitClock; signal?: AbortSignal; read: (signal?: AbortSignal) => Promise<CheckData & { pending?: PendingStart | null; update?: OwnUpdate }> }): Promise<StartWaitEnd> {
-  return pollStart(o, c => c.pending?.waiting_for === "opening" ? { opening: c.pending } : c.open_order_id ? { id: c.open_order_id } : c.update ? { update: c.update } : null);
+  return pollStart(o, c => c.pending?.waiting_for ? { opening: c.pending } : c.open_order_id ? { id: c.open_order_id } : c.update ? { update: c.update } : null);
 }
 
 // A legacy check can only discover a possible order. A registered read can identify the exact press.
 // Share timing and cancellation, never the interpretation of either response.
-async function pollStart<T, R>(o: { capS: number; firstPauseMs?: number; /** How long the rounds before this one waited. */ beforeMs?: number; rest?: boolean; /** The seconds until the next read that this answer named. */ named?: (value: T) => number | undefined; clock?: WaitClock; signal?: AbortSignal; read: (signal?: AbortSignal) => Promise<T> },
+async function pollStart<T, R>(o: { capS: number; firstPauseMs?: number; /** How long the rounds before this one waited. */ beforeMs?: number; rest?: boolean; watching?: boolean; /** The seconds until the next read that this answer named. */ named?: (value: T) => number | undefined; clock?: WaitClock; signal?: AbortSignal; read: (signal?: AbortSignal) => Promise<T> },
   finish: (value: T) => R | null): Promise<R | { stopped: true } | { timed_out: true }> {
   const clock = o.clock ?? realClock;
   const tick = monoOf(clock);
@@ -7828,6 +8193,7 @@ async function pollStart<T, R>(o: { capS: number; firstPauseMs?: number; /** How
       if (o.signal?.aborted) return { stopped: true };
       // A refusal that will not change ends the wait as itself; only a read RightNow could not answer waits on.
       retryBase = startRetryDelay(e, retryBase, heardAt !== null && inTheWay(e) && tick() - heardAt < IN_THE_WAY_MS);
+      if (o.watching && askedS(e) !== null && tick() + retryBase >= deadline) throw e;
       pause = startRetrySleep(e, retryBase);
     }
   }
@@ -7843,9 +8209,9 @@ export const backToAgent = (link: string, tools: boolean): string => tools && /#
  * model, an amount, a code or a credential: a field the check did not confirm is left for the person to fill in.
  * `usual`: without a target, the requests at once their server usually has, as the person gave it.
  * `spot`: a run on the person's own GPUs is named by both of its words, so the page opens with their card and its total. A
- * page without them opens with a GPU that RightNow rents.
+ * page without them belongs to a previous release.
  */
-export function startLink(base: string, c: Pick<CheckData, "model" | "gpu" | "count" | "model_public"> | null, target: Target | null, revision?: string, usual?: number, spot: Spot = OURS, copyOf?: string): string {
+export function startLink(base: string, c: Pick<CheckData, "model" | "gpu" | "count" | "model_public"> | null, target: Target | null, revision?: string, usual?: number, spot: Spot = spotOf({}), copyOf?: string): string {
   const q = new URLSearchParams();
   if (c !== null && c.model_public === true && c.model !== null) {
     q.set("model", revision ? `https://huggingface.co/${c.model}/tree/${revision}` : c.model);
@@ -7864,11 +8230,9 @@ export function startLink(base: string, c: Pick<CheckData, "model" | "gpu" | "co
     q.set("gpu", c.gpu!);
     q.set("n", String(c.count));
   }
-  if (spot.runs_on === "theirs") {
-    q.set("kind", spot.kind);
-    q.set("runs_on", spot.runs_on);
-    if (spot.between !== undefined) q.set("hours", linkHours(spot.between));
-  }
+  q.set("kind", spot.kind);
+  q.set("runs_on", spot.runs_on);
+  if (spot.between !== undefined) q.set("hours", linkHours(spot.between));
   const s = q.toString();
   return s === "" ? base : `${base}?${s}`;
 }
@@ -7897,10 +8261,21 @@ const startWatch = (wait: Next): Next =>
   ({ argv: [...wait.argv.slice(0, -1), "--until", "done", "--json"], tool: null, arguments: { ...wait.arguments, until: "done" } });
 
 /** A check can name the price's end in its step or in the quote. The run's own end says nothing about Start. */
-function priceUntil(read: CheckData, body: Record<string, unknown> | undefined | null): number {
+function priceUntil(read: CheckData, body: Record<string, unknown> | undefined | null): number | undefined {
   const step = read.step, time = step?.code === "pay_run" || step?.code === "start_run" ? step.until_utc : null;
   const valid = utcTime(obj(body?.quote_v2 ?? body?.quote).valid_until);
-  return Math.min(time ? Date.parse(time) : Infinity, valid ? Date.parse(valid) : Infinity);
+  const ends = [time, valid].flatMap(t => t ? [Date.parse(t)] : []).filter(Number.isFinite);
+  return ends.length ? Math.min(...ends) : undefined;
+}
+
+function pageTime(page: string | null): number | undefined {
+  const end = page ? Date.parse(page) : NaN;
+  return Number.isFinite(end) ? end : undefined;
+}
+
+function pageDeadlines(order: NonNullable<Io["agentOrder"]>, page: string, price?: number) {
+  order.pageUntil = pageTime(page);
+  order.priceUntil = Number.isFinite(price) ? price : undefined;
 }
 
 /** A matching offer here counts only for the hours the check actually named. */
@@ -7924,16 +8299,16 @@ function alreadyLent(read: CheckData | null, spot: Spot, workspace: string | und
 }
 
 /** Say what ends first. The longest time from the check is the hours to lend, and one of them is to spare: it is there to be used before Start, which asks for the rest. */
-function startLimit(page: string | null, price: number, read: CheckData | null, spot: Spot, workspace: string | undefined, count: number, kind: string): string {
-  const end = page ? Date.parse(page) : Infinity;
-  const limit = price < end ? `This price holds until ${whenHere(price)}.` : page ? `This page ends at ${whenHere(end)}.` : "";
+function startLimit(page: string | null, price: number | undefined, read: CheckData | null, spot: Spot, workspace: string | undefined, count: number, kind: string): string {
+  const end = pageTime(page);
+  const limit = price !== undefined && (end === undefined || price < end) ? `This price holds until ${whenHere(price)}.` : end !== undefined ? `This page ends at ${whenHere(end)}.` : "";
   if (spot.runs_on === "theirs" && read?.lent_too_short) return [lentShortSay(read.lent_too_short, count), limit].filter(Boolean).join(" ");
   if (spot.runs_on === "theirs" && read?.lent_press_by && Date.parse(read.lent_press_by) > Date.now())
     return [lentPressSay(read.lent_press_by), limit].filter(Boolean).join("\n");
   const last = localPressBy(read, spot, workspace, count, kind);
   if (last !== null) {
     if (last <= Date.now()) return ["This computer is no longer lent for enough hours.", limit].filter(Boolean).join(" ");
-    if (last <= Math.min(end, price)) return `On this computer, start by ${whenHere(last)} to leave enough hours. Fetching the model and pauses take extra time.`;
+    if ((end === undefined || last <= end) && (price === undefined || last <= price)) return `On this computer, start by ${whenHere(last)} to leave enough hours. Fetching the model and pauses take extra time.`;
   }
   return limit;
 }
@@ -7947,7 +8322,7 @@ function startLimit(page: string | null, price: number, read: CheckData | null, 
  * until an open run needs the person's confirmation, the time runs out
  * (exit 7) or Ctrl-C stops the wait (exit 130). A registered wait can report a still-pending
  * attempt at its default limit. Offer only that lookup, never another registration or order.
- * A read RightNow does not answer (the network, a busy RightNow: retrySafe) waits on, for the time RightNow asked (up to an hour) or twice the last pause up
+ * A read RightNow does not answer (the network, a busy RightNow: retrySafe) waits on, for the time RightNow asked or twice the last pause up
  * to a minute (startWait); any other refusal (signed out, forbidden, closed) will not change, so it ends the wait as that
  * error. Before the wait the person's step goes out once: as text at a terminal, as the run_waits_on_person event
  * (action start_run) to an agent. Without an address RightNow named, the refusal stands as it came.
@@ -7976,11 +8351,11 @@ async function startHandoff(o: {
     try {
       if (!checked) await modelWorkspace(o.session, o.again.workspace ?? null, o.workspaceId, signal, o.sameSignIn);
       checked = false;
-  const recorded = namesRecord({ has: name => (o.again as Readonly<Record<string, unknown>>)[name] !== undefined });
+      const recorded = namesRecord({ has: name => (o.again as Readonly<Record<string, unknown>>)[name] !== undefined });
       const look = async (body: Record<string, unknown>) => {
-        const r = await checkAt(o.session, o.spot, body, o.sameSignIn, signal, undefined, undefined, recorded);
+        const r = await checkAt(o.session, o.spot, body, o.sameSignIn, signal, undefined, undefined, recorded, o.again.answers);
         o.model = checkedName(o.model, r.body?.model, o.body, o.again);
-        return { r, said: checkDecision(r.body ?? {}, o.model, o.ask, true, o.again.revision, PLACE_LIST.get(o.session)?.lendOne, recorded) };
+        return { r, said: checkDecision(r.body ?? {}, o.model, o.ask, true, o.again.revision, PLACE_LIST.get(o.session)?.lendOne, recorded, body !== o.body && !r.update ? o.body : undefined) };
       };
       // As in the check: the record goes along only where this very order heard before that it may. Else no page and no registration has it.
       const waits = RECORD.waits(o.body), first = await look(waits ? RECORD.none(o.body) : o.body);
@@ -8023,11 +8398,13 @@ async function startHandoff(o: {
   const first = initial === LATE ? null : initial;
   async function faceAtStart(why: No, press?: EndedWhy): Promise<Result> {
     const record = needsRecord(why) ? await first?.record(why) : undefined, no = record?.ends ?? why;
-    const { next, next_step, ifYes } = noAction(no, { record, check: own =>
-      nextStep(["check"], { name: "model", value: RECORD.folder(o.body) ?? o.model },
-        { ...o.again, ...(own && !o.again.personal && { own: true }), "dry-run": true }) });
+    const { next, next_step, ifYes, resume } = noAction(no, { record, check: own => {
+      const preview = nextStep(["check"], { name: "model", value: RECORD.folder(o.body) ?? o.model },
+        { ...o.again, ...(own && !o.again.personal && { own: true, ours: undefined }), "dry-run": true });
+      return own ? placePreview(preview) : preview;
+    } });
     return { command: "optimize", exit: "refused", ...(next && { next }), ...(ifYes && { ifYes }),
-      data: { asked: false, start_open: false, ...noData(no), ...(first?.checked && { checked: first.checked }),
+      data: { asked: false, start_open: false, ...noData(no), ...(resume && { resume }), ...(first?.checked && { checked: first.checked }),
         ...(press && { ended_why: press, waited_s: waited(), start_state: "ended", last_press: "refused" }),
         next_step: press ? `${next_step} ${PAYMENT_PAGE}` : next_step },
       text: [noSays(no), ...(press ? [PAYMENT_PAGE] : []), ...(ifYes ? [shellLine(ifYes, o.io)] : []), ...(next ?? []).map(n => `Next: ${shellLine(n, o.io)}`)].join("\n") };
@@ -8074,8 +8451,11 @@ async function startHandoff(o: {
   // An interrupted submission can receive start_open just as the user leaves.
   // A new browser action would invite a second attempt.
   if (o.io.signal?.aborted) return o.startOnly ? stoppedBeforeStart() : unconfirmed(true);
-  if (o.attempt) return waitForPress(o.attempt, o.addressHash!);
-  if (first?.pending?.waiting_for === "opening") return openAlready(first.pending);
+  if (o.attempt) {
+    // Resuming an old link does not create a new 24-hour hold. Its next confirmed reply carries the page's own end.
+    return waitForPress(o.attempt, o.addressHash!);
+  }
+  if (first?.pending && (first.pending.waiting_for || first.earlier?.state === "payment_open")) return openAlready(first.pending);
   if (first?.update) return updateAtStart(first.update);
   if (first?.no && (o.refusal || o.startOnly)) return faceAtStart(first.no);
   if (!o.refusal && !o.startOnly) {
@@ -8108,7 +8488,7 @@ async function startHandoff(o: {
       throw refusedStart(Object.assign(new CliError(first.notYet ? "not_yet" : "engine_cannot_run", `${asNamed(exactFact(cause), o.again.revision)} No order was placed.`, "refused",
         original ? original.next_step : `Do not submit again. ${exactStep(cause)}${cause === "weights_pickle_only" && first.takes_converted_copy ? " " + MAKE_COPY : ""}`,
         { data: { ...(first.notYetWord && first.notYetWord !== "unknown" && { not_yet: first.notYetWord }), ...(first.takes_converted_copy && { takes_converted_copy: true }), ...(fileReason(first.notYetWord, first.why) && { why: first.why }), ...(first.why_exact && { why_exact: first.why_exact }), ...original?.data },
-          ...(original?.step && { next: [original.step], ifYes: original.step }) }), original && { person: original.text }));
+          ...(original?.step && { ifYes: original.step }) }), original && { person: original.text }));
     }
     const because = hasNo(first.checked) && (!first.notYetWord || first.notYetWord === "unknown") ? first.because : null;
     if (first.notYet) {
@@ -8130,7 +8510,6 @@ async function startHandoff(o: {
     throw refusedStart(new CliError("request_closed", hasNo(first.checked) && first.because ? first.because.says : first.start_open === false ? START_CLOSED : "The latest check could not confirm Start.", "refused",
       "Do not submit again. If you already started a run, confirm its ID in the original workspace."));
   }
-  if (first?.pending && (first.pending.waiting_for || first.earlier?.state === "payment_open")) return openAlready(first.pending);
   function cannotLink(): Result {
     return { command: "optimize", exit: "refused",
       data: { asked: false, review_required: true, ...requestedCommit(revision) },
@@ -8146,16 +8525,16 @@ async function startHandoff(o: {
   const wish = o.again.answers as AnswerRule | undefined, asked = askedLoad(o.ask.target, o.body.focus as Goal[] | undefined, usualAt, first?.answers_with, noText);
   let rules = first?.answers ?? null;
   if (rules) {
-    const read1 = rulesByLoad(rules, asked, wish) && (!wish || o.refusal) ? await read(signal => listOnce(o.session, o.sameSignIn, signal).then(list => list && offerOf(list))) : null;
+    const read1 = rulesByLoad(rules, asked, wish) && (!wish || o.refusal) ? await read(signal => listOnce(o.session, o.sameSignIn, signal).then(list => list && offerOf(list, typeStarts, o.spot?.runs_on))) : null;
     if (o.io.signal?.aborted) return o.startOnly ? stoppedBeforeStart() : unconfirmed(true);
-    const offer = read1 === LATE ? null : read1, clash = wish ? answersStop(rules, offer, asked, wish) : null;
+    const offer = read1 === LATE ? null : read1, clash = answersStop(rules, offer, asked, wish ?? rules.stands);
     if (clash) throw refusedStart(rulesClash(clash, nextStep(["check"], { name: "model", value: RECORD.folder(o.body) ?? o.model }, { ...o.again, answers: clash.stands }), o.io));
     rules = answersAt(rules, offer, asked, wish);
   }
   // Where RightNow says nothing of the rules, the page hears what the person said, and answers it there.
   const rule = rules ? answersFor(rules, wish) : wish;
-  // After a check the question said it already. An order that was sent without one says it here.
-  let notice = [linkNotice(review), !o.startOnly && rules && rule && (rules.why || !wish && rule !== rules.stands) ? `Answers: ${answersName(rule)}.${rules.why ? ` ${rules.why}` : ""}` : ""].filter(Boolean).join(" ");
+  // State the choice on this page, even when a recommendation differs from it.
+  let notice = [linkNotice(review), rules && rule ? answersSay(rules, rule) : ""].filter(Boolean).join(" ");
   // Do not put a different model or a combination of type and count that was never requested into the Start link.
   const selected = first && { ...first, ...(review.different.includes("model") ? { model: null } : {}),
     ...(review.different.includes("hardware") ? { gpu: null, count: null } : {}) };
@@ -8165,6 +8544,7 @@ async function startHandoff(o: {
       !review.different.length && review.unconfirmed.every(field => field === "baseline") ? startAskDigest(o, selected, o.spot) : undefined;
   const address = wishedLink(withAnswers(startLink(base, selected, o.ask.target, revision, usualAt, o.spot, o.again["converted-copy-of"]), rule), o.body);
   let attempt: string | undefined, other: OpenPage | undefined, pageEnds: string | null = null;
+  let cardNote: string | undefined;
   if (first?.pending) {
     // A page for this model and these GPUs is open. One with other settings may be prepared beside it, only where the one
     // that RightNow means is known here, and it says now of each one that nobody pressed it. With the same settings the person gets that very page back.
@@ -8175,6 +8555,7 @@ async function startHandoff(o: {
       if (o.io.signal?.aborted) return stoppedBeforeStart();
       o.sameSignIn();
       // An older one that somebody pressed: no run is open any more, or this check had named it. It is used up.
+      if (said && said !== LATE) holdForStart(known.attempt, said);
       if (said && said !== LATE && said.state === "started" && known.until_ms !== Date.parse(String(first.pending.expires_utc))) continue;
       if (!said || said === LATE || (said.state !== "pending" && said.state !== "ended")) return openAlready(first.pending);
       if (said.state === "ended" && said.update) return updateAtStart(said.update, { ended_why: said.why!, waited_s: waited() });
@@ -8259,7 +8640,7 @@ async function startHandoff(o: {
     if (ack && registeredStart(ack, ref)) {
       attempt = candidate;
       pageEnds = utcTime(obj(ack.body).expires_utc);
-      await keepPage(o.session, { workspace: o.workspaceId!, ask: askHash, attempt, link: registeredPage(address, ref), until_ms: Date.parse(String(obj(ack.body).expires_utc)) });
+      cardNote = await keepPage(o.session, { workspace: o.workspaceId!, ask: askHash, attempt, link: registeredPage(address, ref), until_ms: Date.parse(String(obj(ack.body).expires_utc)) });
     }
   }
   if (o.io.agentOrder && !attempt) return { command: "optimize", exit: "refused",
@@ -8268,18 +8649,20 @@ async function startHandoff(o: {
   // failed, the freshly checked public page remains usable for manual review.
   if (o.startOnly && !attempt && (!askHash || revision)) return cannotLink();
   const page = attempt ? registeredPage(address, startRef(attempt)) : address;
+  besideRenewal(c => c.hold("start", attempt ? startRef(attempt) : startAddressHash(base), true, pageTime(pageEnds)));
   const matched = !review.different.length ? first : null;
   // Where the check could not name the place, its step was for the GPUs that RightNow rents.
   const priced = o.spot.runs_on === "ours" || PLACE_LIST.get(o.session)?.checkRunsOn === true;
-  const limit = startLimit(pageEnds, priced ? matched?.priceUntil ?? Infinity : Infinity, matched, o.spot, o.workspaceId, o.ask.candidates[0]!.gpu_count, o.ask.candidates[0]!.gpu_kind);
-  if (o.io.agentOrder && pageEnds) o.io.agentOrder.pageUntil = Math.min(Date.parse(pageEnds), priced ? matched?.priceUntil ?? Infinity : Infinity);
+  const quoteEnds = priced ? matched?.priceUntil : undefined;
+  const limit = startLimit(pageEnds, quoteEnds, matched, o.spot, o.workspaceId, o.ask.candidates[0]!.gpu_count, o.ask.candidates[0]!.gpu_kind);
+  if (o.io.agentOrder && pageEnds) pageDeadlines(o.io.agentOrder, pageEnds, quoteEnds);
   o.io.order = "checking";
   const last = heard?.told ?? await lastNow(), lastSaid = last && { last_start: last };
   if (payers) {
     const find = o.workspaceId ? nextStep(["runs"], null, { workspace: o.again.workspace, "workspace-id": o.workspaceId }) : null, say = payerReadySay(page, first?.payer_waits, last);
     return { command: "optimize", data: { asked: false, start_open: false, start_stop: "payer_only", start_url: page, model: o.model, ...(first?.converted_copy && { converted_copy: first.converted_copy }), ...lastSaid, start_review: review, ...requestedCommit(revision), next_step: PAYER_READY_STEP },
-      text: [`${marks().going} No order was created. The page is prepared for the person who pays.`, linkNotice(review), orderWorkspace(o.again), requestLine(revision), limit].filter(Boolean).join("\n"),
-      human: { action: "start_run", link: page, say: [say, limit].filter(Boolean).join("\n"), wait_command: "" }, ...(find && { next: [find] }) };
+      text: [`${marks().going} No order was created. The page is prepared for the person who pays.`, linkNotice(review), orderWorkspace(o.again), requestLine(revision), limit, cardNote].filter(Boolean).join("\n"),
+      human: { action: "start_run", link: page, say: [say, limit, cardNote].filter(Boolean).join("\n"), wait_command: "" }, cardNote, ...(find && { next: [find] }) };
   }
   const link = backToAgent(page, o.io.entry === "mcp");
   const beside = attempt && other ? otherPage(other, link) : null;
@@ -8312,29 +8695,30 @@ async function startHandoff(o: {
   // tool call asked to wait. Only the generated continuation can wait for this press.
   const needsInvitation = !!attempt && o.io.entry === "mcp";
   const waitLine = wait && !needsInvitation ? null : continueOrder(o.session, o.model, ...(attempt ? startPageAsk(o.body, o.again) : [o.body, o.again] as const), true, base, attempt);
-  const human: Human = { action: "start_run", link, say: RECORD.first(o.body, startPageSay(link, !!attempt, revision, first?.kit, [notice, limit].filter(Boolean).join(" "), connect, get, fewer, !!attempt && o.io.entry === "mcp" && !o.io.agentOrder, first?.fixed, o.io.agentOrder?.machineCode, last, agentLends)), ...(waitLine ? waitFor(waitLine) : { wait_command: "" }) };
+  const human: Human = { action: "start_run", link, say: RECORD.first(o.body, startPageSay(link, !!attempt, revision, first?.kit, [notice, limit, cardNote].filter(Boolean).join(" "), connect, get, fewer, !!attempt && o.io.entry === "mcp" && !o.io.agentOrder, first?.fixed, o.io.agentOrder?.machineCode, last, agentLends)), ...(waitLine ? waitFor(waitLine) : { wait_command: "" }) };
   const data = { asked: false, start_open: true, start_url: link, model: o.model, ...(first?.converted_copy && { converted_copy: first.converted_copy }), ...price, ...lastSaid, ...(beside && { open_page: beside }), start_review: review, ...requestedCommit(revision), about_start: aboutStart(!!attempt, get, connect !== null, limit, already, theirs, local) };
   const m = marks();
   const head = waitLine?.tool === "rightnow_optimize"
-    ? [m.going + " " + orderWorkspace(o.again) + " · No order", linkNotice(review, true), limit && fitHint(limit, 80)].filter(Boolean).join("\n")
-    : [m.going + " No order was created here. Review At most and the terms.", notice, orderWorkspace(o.again), limit && fitHint(limit, 80)].filter(Boolean).join("\n");
+    ? [m.going + " " + orderWorkspace(o.again) + " · No order", linkNotice(review, true), limit && fitHint(limit, 80), cardNote].filter(Boolean).join("\n")
+    : [m.going + " No order was created here. Review At most and the terms.", notice, orderWorkspace(o.again), limit && fitHint(limit, 80), cardNote].filter(Boolean).join("\n");
   if (waitLine) {
     const text = o.workspaceId ? head : head + "\nCheck the workspace ID and slug first, with permission. Stop if either is missing. Do not submit again.";
     // An agent with a shell gets the watch, and keeps the short wait for a host that has no background tasks (output.ts showFirst).
     const watches = !!attempt && o.io.json && o.io.entry !== "mcp";
-    return { command: "optimize", data, text, human, next: [watches ? startWatch(waitLine) : waitLine] };
+    return { command: "optimize", data, text, human, cardNote, next: [watches ? startWatch(waitLine) : waitLine] };
   }
   // The person's step comes before the wait, which can take minutes: at a terminal as text, to an agent as the one
   // structured event a run waiting on a person sends (on stderr under --json, a progress note over MCP), never a
   // second document on stdout.
   if (initial !== LATE && !o.io.signal?.aborted && left() > 0) {
     if (!o.io.json) o.io.err([head, ...humanLines(human, false, undefined, { width: terminalWidth(o.io.tty?.errColumns) }), `${m.going} Waiting for Start. Ctrl-C stops waiting, never a run.`].join("\n"));
-    event(o.io, { event: "run_waits_on_person", action: "start_run", link, before_start: [addLastStart(beforeStart(o.spot.runs_on === "theirs"), last), limit].filter(Boolean).join(" "), ...lastSaid });
+    event(o.io, { event: "run_waits_on_person", action: "start_run", link, before_start: [addLastStart(beforeStart(o.spot.runs_on === "theirs"), last), limit, cardNote].filter(Boolean).join(" "), ...lastSaid });
   }
   return attempt ? waitForPress(attempt, startAddressHash(base)) : waitForOpen();
 
   async function waitForPress(attempt: string, checkedAddress: string): Promise<Result> {
     const ref = startRef(attempt);
+    const connection = o.io.startConnection ?? openingWatch(o.io);
     let checkedNow = !!o.attempt;
     let pending: Answer<unknown> | undefined;
     let lastDeclined = false, sawDecline = false, refusedNow = false, lastLost = false, paying = false as boolean;
@@ -8362,6 +8746,8 @@ async function startHandoff(o: {
           method: "GET", path: "/starts/" + ref, signal, retry: false, pass: [404],
         }, sameWorkspace);
         const value = readRegisteredStart(reply);
+        if (value.state !== "started" || !o.io.startConnection) connection.back();
+        holdForStart(attempt, value);
         pending = value.state === "pending" ? reply : undefined;
         const open = value.state === "pending" && value.paying === true;
         const opening = value.state === "pending" ? value.opening : undefined;
@@ -8370,7 +8756,7 @@ async function startHandoff(o: {
           if (!o.io.json) o.io.err(openingSay(opening.tries_until_utc));
         }
         if (open && !paying && !o.paymentShown) event(o.io, { event: "start_pressed", waiting_for: "payment" });
-        if (open && !paying && !o.io.json) o.io.err("Start was pressed. Waiting for its card payment. The run starts by itself once it is paid.");
+        if (open && !paying && !o.io.json) o.io.err(`Start was pressed. Waiting for its card payment. ${PAID_START}`);
         // Once in this command. The page counts one opening, so after it nobody asks for the link again.
         const opens = value.state === "pending" && value.opened !== undefined;
         if (opens && !o.io.pageOpened && !open && !opening) {
@@ -8395,6 +8781,14 @@ async function startHandoff(o: {
         // failed read (including Retry-After) supersedes the last pending reply. A read that never reached RightNow, or
         // met a fault of its site, says nothing about the Start: the last pending reply stands, and the answer says so.
         if (!signal?.aborted) {
+          if (passing(error)) {
+            const wait = waitUntil(error);
+            if (!wait || (askedS(error) ?? 0) * 1000 < left()) connection.lost(error);
+            else if (!o.io.startConnection) {
+              if (!o.io.json) o.io.err(wait);
+              event(o.io, { event: "waiting", say: wait });
+            }
+          }
           if (error instanceof CliError && (error.code === "network" || error.code === "server")) lastLost = true;
           else pending = undefined;
         }
@@ -8402,7 +8796,8 @@ async function startHandoff(o: {
       }
     };
     const end = await pollStart<StartRead, StartRead>({
-      capS: left() / 1000, firstPauseMs: 0, beforeMs: o.io.waitedMs?.(), rest: o.watch, signal: o.io.signal, read: poll,
+      capS: left() / 1000, firstPauseMs: 0, beforeMs: o.io.waitedMs?.(), rest: o.watch, watching: !!o.io.startConnection, signal: o.io.signal,
+      read: signal => first ? connection.read(() => poll(signal)) : poll(signal),
       named: value => value.state === "pending" ? value.poll_after_s : undefined,
     }, value => {
       // An agent hears of an open payment only when its command ends, and its person may be waiting to be told. So the
@@ -8461,8 +8856,8 @@ async function startHandoff(o: {
         text: [
           lastLost ? "The last check did not reach RightNow. The check before it said that Start was still pending." : "Start was still pending at the last check.",
           ...(sawDecline || paying ? [] : [still.opened !== undefined ? "The Start page is open. If you have not pressed Start, press it there." : "If you have not pressed Start, use only the original Start page."]),
-          ...(paying ? ["Its card payment is still open. Once it is paid, the run starts by itself.", "If your card was refused, you can pay with another card on that page."] : ["If you pressed Start and are paying by card now, finish it on that page. The run then starts by itself."]),
-          "If you already pressed Start, get the run ID from the run page. Do not press again.",
+          ...(paying ? [`Its card payment is still open. ${PAID_START}`, "If your card was refused, you can pay with another card on that page."] : [`If you pressed Start and are paying by card now, finish it on that page. ${PAID_START}`]),
+          paying ? "Stay on the original Start page." : sawDecline ? "Stay on the same page." : "No run ID is confirmed yet.",
           `To check again, use only this private status command for the same Start. It answers until ${untilUtc(still.until)}.`,
           shellLine(resume, o.io),
         ].join("\n"), next: [resume] };
@@ -8488,8 +8883,8 @@ async function startHandoff(o: {
       const say = watchOverSay(seen, over);
       return { command: "optimize", exit: over ? "ended" : "refused",
         data: { asked: false, started: null, start_unconfirmed: true, review_required: true, ...(seen && { start_until: seen.until }),
-          ...(lastLost ? { last_check: "not_reached" } : {}), waited_s: waited(), next_step: `${say} ${watchOverStep(seen, over)}` },
-        text: `${say}\n${over && seen?.unpaid ? "If you pressed Start once more after that, the run is on your runs page. Else check again: it prepares a new page." : "If you pressed Start, the run is on your runs page. Do not press again."}` };
+          ...(lastLost ? { last_check: "not_reached" } : {}), waited_s: waited(), next_step: `${say} ${seen?.paying ? "Check the Start page for the result. Follow only the run it confirms." : watchOverStep(seen, over)}` },
+        text: `${say}\n${seen?.paying ? "Stay on the original Start page. Do not press Start again." : over && seen?.unpaid ? "If you pressed Start once more after that, the run is on your runs page. Else check again: it prepares a new page." : "If you pressed Start, the run is on your runs page. Do not press again."}` };
     }
     if ("stopped" in end || "timed_out" in end) return unconfirmed("stopped" in end, false, true);
     if (end.state !== "started") {
@@ -8501,16 +8896,22 @@ async function startHandoff(o: {
     // Commit the exact ID before a status read can time out or be interrupted. A status lookup
     // cannot authorize a payment, a download or another submission.
     const { id } = end;
-    const selectedRevision = o.again.revision;
+    // The checked wait carries the approved digest even after the local folder is gone.
+    // The parent commit belongs to the check, not to the order that used these files.
+    const written = RECORD.asWritten(o.body).own_files;
+    const files = typeof written === "string" ? written : undefined;
+    const selectedRevision = files ? undefined : o.again.revision;
     const scope: RunScope = { workspace: o.again.workspace, "workspace-id": o.workspaceId,
-      ...(selectedRevision && selectedRunModel(id, o.model, selectedRevision)) };
+      ...(files ? { "run-settings": fileSelection(id, files) } : selectedRevision && selectedRunModel(id, o.model, selectedRevision)) };
     const recorded: Extract<Io["order"], object> = { id, scope };
     o.io.order = recorded;
     if (o.spot.runs_on === "theirs") ORDERED_FOR.set(id, o.spot.kind === "personal" ? "personal" : "own");
-    const status = await read(signal => orderFollowups(id, scope)(() => orderReadback(o.session, recorded, o.ask, o.io, signal)));
+    const lookup = () => read(signal => orderFollowups(id, scope)(() => orderReadback(o.session, recorded, o.ask, o.io, signal)));
+    const status = await (o.io.startConnection ? o.io.startConnection.read(lookup) : lookup());
     const now = status === LATE ? null : status;
     const access = now && runAccess.get(now);
-    const compared = runReview(o, now, gpuWords, access?.orderChoices), other = changedOnPage(o, now, gpuWords, access?.orderChoices);
+    const compared = runReview(o, now, gpuWords, access?.orderChoices, files ? { confirmed: access?.files === files } : undefined);
+    const other = changedOnPage(o, now, gpuWords, access?.orderChoices).filter(c => !files || c.setting !== "hf_revision");
     // This order answers this very reference, so what differs is what the person changed. Only the rest is a question.
     const unexplained = compared.different.filter(k => !other.some(c => c.setting === k));
     const page = runViewHash(access?.suppliedView, id, checkedAddress);
@@ -8522,7 +8923,7 @@ async function startHandoff(o: {
     // While a person has to look first, nothing is called their own change, and all that differs stands there as before.
     const changed = reviewRequired ? [] : other, matched = reviewRequired ? compared : { ...compared, different: unexplained };
     if (page) scope["run-page-sha256"] = page;
-    if (now && !reviewRequired) scope["run-settings"] = runSettings(now);
+    if (now && !reviewRequired) rememberOrderSettings(scope, now);
     if (changed.some(c => c.setting === "hf_revision")) { delete scope.revision; delete scope["run-model-sha256"]; }
     const next = nextStep(["run"], { name: "id", value: id }, { ...scope, "status-only": reviewRequired ? true : undefined });
     return { command: "optimize", exit: stopped ? "stopped" : !now ? "network" : reviewRequired ? "refused" : "ok",
@@ -8542,7 +8943,7 @@ async function startHandoff(o: {
       read: async (signal) => {
         const reply = await check(signal);
         checkWorkspace(reply);
-        if (reply.update || reply.pending?.waiting_for === "opening") return reply;
+        if (reply.update || reply.pending?.waiting_for) return reply;
         if (!o.refusal && !reply.start_url) throw new CliError("workspace_unverified",
           "The Start address could not be verified.", "auth", "Confirm the original workspace and run ID. Do not submit again.");
         return reply;
@@ -8823,14 +9224,14 @@ export interface RunFeed {
   /** When the events read is due next by the wait's clock (RightNow's pace after the last one), so the next wait keeps it. */
   due_at?: number;
   /** A failed read still pending across watch rounds. Times are on the wait's forward-only clock. */
-  retry?: { error: CliError; run: boolean; at: number; final: boolean; /** How many reads in a row did not get through. */ tries: number };
+  retry?: { error: CliError; run: boolean; since: number; at: number; final: boolean; /** How many reads in a row did not get through. */ tries: number };
 }
 
 /** A timer can wake early. The deadline, or cancellation, releases the next request. */
 async function sleepTo(clock: WaitClock, at: number, signal?: AbortSignal): Promise<void> {
   const tick = monoOf(clock);
   do {
-    await clock.sleep(Math.max(0, Math.ceil(at - tick())), signal);
+    await clock.sleep(Math.min(2_147_483_647, Math.max(0, Math.ceil(at - tick()))), signal);
   } while (!signal?.aborted && tick() < at);
 }
 
@@ -8973,7 +9374,8 @@ export async function waitForRun(o: {
   const lost = (e: CliError, run = false): void => {
     const tries = (retry?.tries ?? 0) + 1;
     // Keep the server's pause even if onLost ends a watch while we hold its final run read.
-    retry = { error: e, run, at: tick() + pauseAfter(e, 0), final: run && stop, tries };
+    const since = tick();
+    retry = { error: e, run, since, at: since + pauseAfter(e, 0), final: run && stop, tries };
     if (feed) feed.retry = retry;
     // A watch names its own pause. With neither, this wait asks more and more seldom until RightNow is back, and never sooner
     // than the pace that RightNow gave it while it answered.
@@ -9200,7 +9602,7 @@ export async function waitForRun(o: {
   }
   // The time passed while the events read stayed lost after the run read showed a move or an end: the wait ends with
   // it, never with the failure (the next wait reads on from the same place in the events).
-  if (retry && !pending && !o.signal?.aborted) throw retry.error;
+  if (retry && !pending && !o.signal?.aborted) throw remainingPause(retry.error, tick() - retry.since);
   return done();
 }
 
@@ -9215,22 +9617,28 @@ export async function waitForRun(o: {
  * `onLost` hears each failure that is read again, so a person's terminal is never blank while it waits. `until` and spent_ms are on the clock the rest of
  * the wait counts on, its forward-only one (monoOf), so a wall clock set back or on never stretches the first read.
  */
-export async function firstRead(o: { session: Session; id: string; until: number; again: Next; signal?: AbortSignal; opening?: boolean; clock?: WaitClock; onLost?: (e: CliError) => void }): Promise<{ first: RunData; spent_ms: number }> {
+type FirstRead = { until: number; again: Next; signal?: AbortSignal; clock?: WaitClock; watch?: boolean; onLost?: (e: CliError) => void };
+export function firstRead(o: FirstRead & { session: Session; id: string; opening?: boolean; detail?: boolean }) {
+  return firstGet(o, (signal, timeoutMs) => readForAction(o.session, o.id, { timeoutMs, signal, opening: o.opening, detail: o.detail }));
+}
+
+async function firstGet<T extends object>(o: FirstRead, get: (signal: AbortSignal, timeoutMs: number) => Promise<T>): Promise<{ first: T; spent_ms: number }> {
   const clock = o.clock ?? realClock;
   const tick = monoOf(clock);
   const started = tick();
-  let failed = null as CliError | null, tries = 0;
+  let failed: CliError | null = null, since = started, tries = 0;
   for (;;) {
     const left = o.until - tick();
     if (left <= 0 || o.signal?.aborted) break;
-    let d: RunData | typeof LATE;
+    let d: T | typeof LATE;
     try {
-      d = await within((signal) => readForAction(o.session, o.id, { timeoutMs: Math.max(1_000, Math.min(30_000, left)), signal, opening: o.opening }), left, o.signal);
+      d = await within(signal => get(signal, Math.max(1_000, Math.min(30_000, left))), left, o.signal);
     } catch (e) {
-      if (!(e instanceof CliError) || e.exit !== "network" || blocksRetry(e) || unreadable4xx(e)) throw e;
+      if (!(e instanceof CliError) || !passing(e)) throw e;
       failed = e;
+      since = tick();
       tries++;
-      const pause = pauseAfter(e, askedS(e) === null ? doubled(tries) : 0);
+      const pause = pauseAfter(e, o.watch ? reconnectMs(tries) : askedS(e) === null ? doubled(tries) : 0);
       o.onLost?.(e);
       // A pause that reaches the wait's end is slept to that end, and the wait ends with this answer: no read goes out
       // at the edge of its time.
@@ -9240,8 +9648,19 @@ export async function firstRead(o: { session: Session; id: string; until: number
     if (d === LATE) break;
     return { first: d, spent_ms: failed === null ? 0 : tick() - started };
   }
-  if (failed !== null) throw failed;
-  throw new CliError("network", "RightNow did not answer before the wait's time was up.", "network", `Nothing changed. Run it again: ${nextLine(o.again)}`, { next: [o.again] });
+  if (o.watch && o.signal?.aborted) throw new CliError("call_cancelled", "Stopped reading. No stop request was sent.", "stopped");
+  if (failed !== null) {
+    const error = remainingPause(failed, tick() - since);
+    // Until a short ID or "last" resolves, the list is the safe way back.
+    throw o.watch ? watchEnds(error, o.again) : error;
+  }
+  throw waitExpired(o.again);
+}
+
+/** No status came back. A log search supplies its own retry hint without the search text. */
+function waitExpired(again?: Next): CliError {
+  return new CliError("network", "RightNow did not answer before the wait's time was up.", "network",
+    again && `Nothing changed. Run it again: ${nextLine(again)}`, { next: again && [again] });
 }
 
 /**
@@ -9251,7 +9670,7 @@ export async function firstRead(o: { session: Session; id: string; until: number
 function lostWords(e: CliError): string {
   const asked = askedS(e);
   if (e.code === "network") return "RightNow is not reached. Reading the run again until it answers";
-  if (asked !== null) return `RightNow asks this machine to wait ${span(Math.round(asked))}. Reading the run again after that`;
+  if (asked !== null) return `${waitUntil(e)} Reading the run again after that`;
   return "The run could not be read just now. Reading it again until it can be";
 }
 
@@ -9319,7 +9738,7 @@ export function outcomeOf(w: Waited): Exclude<Outcome, "stopped"> {
   if (w.atWork !== undefined) return "news";
   // A gain without a kit is a result with nothing more to wait for, as a result whose kit is not sold.
   // Nor did a run that was broken off find anything out, so it is no answer about the model.
-  if (d.state === "no_gain") return d.agent_end === "gain_no_kit" || cutShort(d) ? "ended" : "no_gain";
+  if (d.state === "no_gain") return assessment(d).cut ? "ended" : "no_gain";
   // A run that ended before a result (its quote ended, withdrawn, declined, stopped, cancelled): its own end, never failed.
   if (endedKind(d) !== null) return "ended";
   if (awaitingSettlement(d)) return "timeout";
@@ -9385,11 +9804,15 @@ function endTold(d: RunData, told: ReturnType<typeof reportedRun>, next: readonl
   if (outcome === "kit_ready" || outcome === "verified") return { say: OUTCOME_TEXT[outcome].replace(/^the /, "Your "), next_step: next.length ? kitStep(next) : KIT_NO_STEP };
   if (outcome !== "no_gain" && outcome !== "failed" && outcome !== "ended") return null;
   const kind = endedKind(d), ours = ourEnd(d), money = told.money_note ?? null, first = noGainNext(d), again = whose || next.length > 0;
+  const settings = told.live?.agent_work?.settings;
+  const showSettings = settings && (d.agent_end === "settings_only" || (kind === "stopped" && told.live?.result === "stopped"))
+    ? settings.paste ? PASTE_STEP : SETTINGS_STEP : null;
   const face = d[END_FACE];
   if (face && d.end_name && told.says) {
     const title = facedTitle(d), say = [title === UNTRIED.head ? "This run is over." : `${title}.`, told.says.fact, money ?? faceMoney(d).join(" "),
       told.gain_note, told.why_note?.replace(told.says.fact, "").trim(), facedNext(d, face)].filter(Boolean).join(" ");
-    return { say, next_step: "Tell the person data.say and show them data.run_url." + (whose ? ` Ask whether they want another run. ${WHOSE_STEP}` : again ? " Ask before checking again." : "") };
+    return { say, next_step: "Tell the person data.say and show them data.run_url." + (showSettings ? ` ${showSettings}` : "") +
+      (whose ? ` Ask whether they want another run. ${WHOSE_STEP}` : again ? offerOtherRule(d) ? ` ${OTHER_RULE_STEP}` : " Ask before checking again." : "") };
   }
   const heading = endHeading(d) ?? (kind !== null ? stateWords(d) : d.live?.result === "ended_ours" ? END_NAMES.ours.toLowerCase() : null), head = heading === null || heading === "ended" || heading === "failed" ? "This run is over." : `This run is over: ${heading}.`;
   // The advice stands last, also where the note begins with it.
@@ -9412,7 +9835,7 @@ function endTold(d: RunData, told: ReturnType<typeof reportedRun>, next: readonl
   // The sentence after the heading can begin with the heading itself.
   if (heading !== null && lines[0] === head && lines.slice(1).join(" ").toLowerCase().includes(`${heading}, so there is no kit`)) lines[0] = "This run is over.";
   // Behind what is there to be copied, the next sentence begins on a line of its own.
-  const settings = told.live?.agent_work?.settings, copied = settings ? `\n${settingsCopy(settings)}` : null;
+  const copied = settings ? `\n${settingsCopy(settings)}` : null;
   const say = lines.reduce((all, line) => (all === "" ? line : `${all}${(copied !== null && all.endsWith(copied)) || (money?.includes("\n") && all.endsWith(money)) ? "\n" : " "}${line}`), "");
   const same = say.includes(SAME.slice(0, -1)) || say.includes(SAME_NOW) || say.includes(SAME_FROM), advised = endWords(d)?.next != null || first.next !== null;
   const own = !!d.own_run || ours === "machine_gone", lapsed = kind === "quote_ended" || d.withdrawn_reason === "quote_lapsed" || d.withdrawn_reason === "unquoted_lapsed";
@@ -9424,7 +9847,7 @@ function endTold(d: RunData, told: ReturnType<typeof reportedRun>, next: readonl
   const write = told.report_note && !say.includes("/dashboard/support");
   return { say, next_step: [`Tell the person ${write ? "data.say and data.report_note" : "data.say"} word for word and show them data.run_url.`,
     modelMissing(d) ? `This line gets the model on that computer: ${modelMissing(d)}` : null,
-    d.agent_end === "settings_only" && settings ? settings.paste ? PASTE_STEP : SETTINGS_STEP : null, then].filter(Boolean).join(" ") };
+    showSettings, then].filter(Boolean).join(" ") };
 }
 
 /** Said wherever a wait ends at its time limit with nothing wrong: an agent must not read the end of a wait as a fault. */
@@ -9617,8 +10040,9 @@ function stoppedWatch(id: string, d: RunData | null, m: MarkSet, io: Io): Result
   const after = readPosition();
   const logs = logsStep(id, true, null, after);
   const notice = `${m.going} Stopped following. ${afterLocalStop(d)}`;
+  const page = d?.run_url ?? (scopedRead() ? null : runPage(id));
   const links = [
-    ["View", d?.run_url ?? (scopedRead() ? null : runPage(id))],
+    ["View", page],
     ["Follow", nextLine(watch)],
     ["Logs", nextLine(logs)],
   ] as const;
@@ -9631,8 +10055,8 @@ function stoppedWatch(id: string, d: RunData | null, m: MarkSet, io: Io): Result
     command: "run",
     data: d ? { ...reportedRun(d), following: false } : { id, following: false },
     text: personsScreen()
-      // The page was named when the watch began. A run that waits for its owner, or whose end is not read yet, keeps its own words.
-      ? `${d && !settled(d) && !endedStep(d) && !unpaid(d) ? `${m.going} Stopped following. The run goes on.` : notice}\nFollow it again:\n${nextLine(watch)}`
+      ? [d && !settled(d) && !endedStep(d) && !unpaid(d) ? `${m.going} Stopped following. The run goes on.` : notice,
+        ...(page ? [`View the run at ${page}`] : []), "Follow it again:", nextLine(watch)].join("\n")
       : [width ? fitHint(notice, width) : notice, ...choices].join("\n"),
     // A new watch replays the stages. Only logs can continue after a confirmed event page.
     next: after ? [watch, logs] : [watch],
@@ -9647,12 +10071,11 @@ const namesWatch = (e: CliError): boolean => (e.next ?? []).some((n) => n.argv.i
  * A failure that ends a watch, as logs --follow ends: the same error, code and exit, with the same watch as its last
  * next step (the run lives on RightNow, so following it again loses nothing), and that line for a person under the hint.
  */
-function watchEnds(e: unknown, id: string): unknown {
+function watchEnds(e: unknown, again: Next): unknown {
   if (!(e instanceof CliError) || isRunMismatch(e) || blocksRetry(e) || namesWatch(e)) return e;
   // A sign-in the CLI cannot make by itself (a fixed RIGHTNOW_TOKEN, refused with no human block): the watch ends with
   // the error as it is, and no next step. Following the run again would answer the same sign-in error at once.
   if ((e.code === "signed_out" || e.code === "token_expired") && e.human === undefined) return e;
-  const again = runWatch(id);
   const out = new CliError(e.code, e.message, e.exit, e.hint, { next: [...(e.next ?? []), again], data: e.data, human: e.human });
   return Object.assign(out, { person: `${personHint(e, "run")}\nNext: ${nextLine(again)}` });
 }
@@ -10088,6 +10511,7 @@ export async function watchRun(o: { session: Session; id: string; first: RunData
   let last = o.first;
   // The run's page as its read named it (run_url, checked by orderPage): the page of the run's own workspace.
   say(`View the run at ${last.run_url}`);
+  if (io.holds === undefined && !settled(last) && !endedStep(last)) say("Ctrl-C stops watching. Your run continues.");
   if (!deferFinalLine(last) && !pendingKitDetail(last)) say(watchLine(last, m));
   const tellOwn = tellsOwn(say, terminalWidth(io.tty?.errColumns), io.holds !== undefined);
   tellOwn(last);
@@ -10188,7 +10612,7 @@ export async function watchRun(o: { session: Session; id: string; first: RunData
   // person's terminal it keeps trying until RightNow answers or Ctrl-C, and says so in one dim line when it lost
   // RightNow and one when it is back. In a pipe, under --json or in an agent's shell it gives up RECONNECT_GIVE_UP_MS
   // after the last read that answered. A failure that ends it names the same watch (watchEnds).
-  const endless = live(io);
+  const endless = saidHere(io);
   let lastOk = clock.now();
   let lastOkTick = startedTick;
   const reconnectEnd = () => endless ? Infinity : lastOkTick + RECONNECT_GIVE_UP_MS;
@@ -10197,7 +10621,7 @@ export async function watchRun(o: { session: Session; id: string; first: RunData
   const quiet = (line: string): void => say(live(io) ? dimLine(line, colourOn(true)) : line);
   const onLost = (e: CliError): number => {
     const way = inTheWay(e) && tick() - lastOkTick < IN_THE_WAY_MS;
-    if ((!way && !passing(e)) || tick() >= reconnectEnd()) throw watchEnds(e, id);
+    if ((!way && !passing(e)) || tick() >= reconnectEnd()) throw watchEnds(e, runWatch(id));
     tries++;
     if (way && !waySaid) {
       waySaid = true;
@@ -10208,8 +10632,10 @@ export async function watchRun(o: { session: Session; id: string; first: RunData
       // A line on stdout carries its own time already.
       quiet(lostLine(live(io) ? lostAt : null, endless, holds()));
     }
-    event(io, { event: "reconnecting", attempt: tries, last_ok_utc: `${new Date(lastOk).toISOString().slice(0, 19)}Z` });
-    return Math.min(RECONNECT_MAX_MS, RECONNECT_FIRST_MS * 2 ** (tries - 1));
+    const wait = waitUntil(e, clock.now());
+    if (wait) quiet(wait);
+    event(io, { event: "reconnecting", attempt: tries, last_ok_utc: `${new Date(lastOk).toISOString().slice(0, 19)}Z`, ...(wait && { say: wait }) });
+    return reconnectMs(tries);
   };
   const onBack = (): void => {
     lastOk = clock.now();
@@ -10244,7 +10670,7 @@ export async function watchRun(o: { session: Session; id: string; first: RunData
         if (e instanceof CliError && namesWatch(e)) throw e;
         // The round's time passed while RightNow was lost: the next round reads on from the same place.
         if (passing(e) && tick() < reconnectEnd()) continue;
-        throw watchEnds(e, id);
+        throw watchEnds(e, runWatch(id));
       }
       if (!pipeOpen) return stoppedWatch(id, last, m, io);
       if (nothingToWait(w.data)) return reviewOffer(w.data);
@@ -10320,7 +10746,7 @@ export interface PulledHere extends Pulled {
   /** The Python that rightnow connect made here, where it has all that this kit needs and the person's own has not. */
   made_python?: Made;
   /** The lines for the person's own program, on a computer that cannot run the kit. */
-  after_check?: { use: string[]; says: string };
+  after_check?: PulledThere["after_check"];
 }
 
 /** Why a finished run has no kit, in its own page's words, or null where its read does not say it. Never a guess. */
@@ -10350,7 +10776,7 @@ const NO_KIT_ENDS: Readonly<Record<EndedKind, string | null>> = {
  * end yet. `money`: the sentence of the run's own view where it has one, and of a run with a gain the two settled amounts in the
  * same words. Null where nothing is settled yet, where two readings differ, or where the read fails: then its page says it.
  */
-export async function endBeside(session: Session, id: string, io: Pick<Io, "signal">, sameSignIn: () => void): Promise<{ says?: Says; why: string | null; money: string | null; recover_until_utc?: string; /** RightNow says that this run ended. */ over?: true }> {
+export async function endBeside(session: Session, id: string, io: Pick<Io, "signal">, sameSignIn: () => void): Promise<{ says?: Says; why: string | null; money: string | null; recover_until_utc?: string; end_why?: string; /** RightNow says that this run ended. */ over?: true }> {
   const limit = AbortSignal.timeout(5_000), signal = io.signal ? AbortSignal.any([io.signal, limit]) : limit;
   const first = await readRun(session, id, { signal, once: true, requireRunId: true, sameSignIn }).catch(() => null);
   if (first === null) return { why: null, money: null };
@@ -10363,7 +10789,7 @@ export async function endBeside(session: Session, id: string, io: Pick<Io, "sign
   const paid = !underReview(d) && !endedWithoutGain(d) && endTotals(d) && d.live?.phase === "ended" ? d.live.money : null;
   const said = paid && paid.charged_cents !== null && paid.returned_cents !== null ? moneyBack({}, { charged: paid.charged_cents, returned: paid.returned_cents }, wholeBack(d.live!), "other") : null;
   const over = brokeOff(first) || first.state === "ended" || first.state === "no_gain" || first.state === "verified" || (first.state === "confirmed" && settled(first));
-  return { ...(over && !underReview(d) && { over: true as const, ...(d.says && { says: d.says }) }), why: readyKit(d) && !underReview(d) && !kitOnHold(d) ? "Your kit is ready." : noKitWhy(d), money: d.money_note ?? (said ? moneyNote(said, paid?.usable_until) || null : null) };
+  return { ...(over && !underReview(d) && { over: true as const, ...(d.own_run?.end_why && { end_why: d.own_run.end_why }), ...(d.says && { says: d.says }) }), why: readyKit(d) && !underReview(d) && !kitOnHold(d) ? "Your kit is ready." : noKitWhy(d), money: d.money_note ?? (said ? moneyNote(said, paid?.usable_until) || null : null) };
 }
 
 /** The refusal of a run that made no kit, with its reason. The read that it names holds the money and what can come next. */
@@ -10385,7 +10811,7 @@ async function readBeside(session: Session, id: string, io: Pick<Io, "signal">):
   const limit = AbortSignal.timeout(5_000), signal = io.signal ? AbortSignal.any([io.signal, limit]) : limit;
   const d = await readRun(session, id, { signal, once: true }).catch(() => null);
   if (d === null) return null;
-  const end = endWords(d), ask = end?.line === NOTHING_PASSED || end?.line === CHECK_NOT_PASSED.line || (end === null && d.runs_on === "theirs" && d.state === "no_gain");
+  const ask = assessment(d).compared || (endWords(d) === null && d.runs_on === "theirs" && d.state === "no_gain");
   return ask && !signal.aborted ? withDetail(session, d, signal, { retry: false }).catch(() => d) : d;
 }
 
@@ -10424,7 +10850,7 @@ function pullInOwnFolder(e: unknown, id: string, flags: ReadonlyMap<string, stri
 /** A pull that brings no kit, at a person's own terminal: the run says why, and that line is the one next step. */
 function noKitYet(e: unknown, id: string): unknown {
   if (!personsScreen() || !(e instanceof CliError) || e.data?.kit_lock !== undefined || (e as CliError & { person?: string }).person !== undefined) return e;
-  const run = ownLine("run", id);
+  const run = nextLine(nextStep(["run"], { name: "id", value: id }));
   if (e.code === "no_kit") return Object.assign(e, { person: `Nothing was downloaded. How this run ended:\n${run}` });
   if (e.code === "kit_not_ready") return Object.assign(e, { person: `Nothing was downloaded. Where the run stands:\n${run}\nWhen its kit is ready, run the same pull again.` });
   return e;
@@ -10438,6 +10864,7 @@ function noKitYet(e: unknown, id: string): unknown {
 export async function pullCommand(o: PullCommandOptions): Promise<Result> {
   checkExpectedKit(o.expectKit);
   requireRunId(o.id, "Nothing was downloaded. Run `rightnow runs --json` for your runs (data.items[].id).");
+  checkRunFiles(o.id, observedSettings(o.id), undefined);
   // Validate any explicit token as usual. A missing folder cannot supply a
   // local answer, so a signed-out invocation must not create it just to lock.
   const initial = o.session ?? (process.env.RIGHTNOW_TOKEN || !existsSync(pathArg(o.dir)) ? await current() : undefined);
@@ -10453,10 +10880,15 @@ export async function pullCommand(o: PullCommandOptions): Promise<Result> {
   };
   const request = async () => {
     const session = initial ?? (await current());
+    const workspace = !session.fixed && checkedWorkspaceId(session.creds.workspace.id);
+    if (workspace && !scopedRead()) noteWorkspace(workspace);
     // A key for a server can read the kit but cannot read the run. pullKit also
     // checks the GPU against the signed list before it downloads any archive.
     try {
-      if (o.gpu !== undefined && !isKitKey(session)) await kitFor(session, o.id, o.gpu, !o.post);
+      if (!isKitKey(session)) {
+        if (o.gpu !== undefined) await kitFor(session, o.id, o.gpu, !o.post);
+        else if (selectedFiles(observedSettings(o.id))) await readForAction(session, o.id, { signal: o.io.signal });
+      }
       return await pullKit({ ...options, session, progress: downloadEvents(o.io), existingOnly: o.existingOnly, post: o.post });
     } catch (e) { throw await pullRefusal(session, o.id, e, o.io); }
   };
@@ -10518,6 +10950,7 @@ export async function pullCommand(o: PullCommandOptions): Promise<Result> {
   // One next step. How a copy moves to another machine and how updates are read stand in kit pull --help.
   if (there) said.push(...there.lines);
   else said.push(`Next: ${shellLine(next[0]!, o.io)}`);
+  if (lines && !there?.after_check) said.push(lines.before_use);
   if (lines) said.push("The lines for your own program, once its check passed on the machine with the GPUs:", ...lines.use.map(l => `  ${l}`));
   return { command: "kit pull", data, text: said.join("\n"), next };
 }
@@ -10602,7 +11035,7 @@ function signInRows(source: "fixed" | "session", data: { role: string | null; ca
   const admin = data.role === "admin", ends = data.expires_utc === null ? NaN : Date.parse(data.expires_utc);
   return rows([
     ["your role", admin ? "admin, for reading runs and paid kits" : data.role],
-    ["a new run", admin ? "an owner starts it" : source === "session" && data.can_request ? "you press Start in the browser. This sign-in may also ask for one" : "you press Start in the browser"],
+    ["a new run", admin ? "an owner starts it" : "you press Start in the browser"],
     ["sign-in", source === "fixed" ? `the key in RIGHTNOW_TOKEN${Number.isFinite(ends) ? `, until ${untilTime(ends, Date.now())}` : ""}` : data.expires_note === RENEWS ? "renews by itself" : data.expires_note ?? null],
     ["kept in", source === "fixed" || !kept ? null : kept === "keychain" ? "this computer's keychain" : "a private file on this computer"],
   ]);
@@ -10625,6 +11058,7 @@ export function whoamiResult(body: Record<string, unknown>, source: "kit_key" | 
     role: source !== "kit_key" && (body.role === "owner" || body.role === "admin") ? body.role : null,
     kit_key: source === "kit_key" ? kitKeyOf(body) : null,
   };
+  if (data.workspace.id) noteWorkspace(data.workspace.id, data.workspace.slug ?? undefined);
   const name = workspaceSaid(data.workspace.name);
   if (data.kit_key) {
     const { name: called, run } = data.kit_key;
@@ -10644,18 +11078,14 @@ export function whoamiResult(body: Record<string, unknown>, source: "kit_key" | 
   // Reading the catalog, checking a model or following a run never requires permission to order.
   const text = [
     `${marks().done} Signed in to ${data.workspace.slug ? `${name} (${data.workspace.slug})` : name}`,
-    // "can order" speaks of an agent's own order. A person orders on the Start page, whatever stands there.
     ...(personsScreen() ? signInRows(source === "fixed" ? "fixed" : "session", data, kept)
       : data.role === "admin" ? rows([["signed in as", "an admin: it reads this workspace's runs and downloads its paid kits"]])
-      : rows([["can order", data.can_request ? "yes" : "no. A person orders on the Start page"]])),
+      : rows([["a new run", "A person orders on the Start page"]])),
     ...(!personsScreen() && data.expires_note ? [data.expires_note] : []),
     ...(personsScreen() || data.role === "admin" || data.can_request || source === "fixed" ? []
-      : ["You can read the catalog, check a model and follow a run.",
-        data.workspace.id
-          ? `For a direct order only: ${shellLine(nextStep(["login"], null, { request: true, workspace: data.workspace.slug ?? undefined }), io)}`
-          : "Confirm the workspace before asking to place a direct order."]),
+      : ["You can read the catalog, check a model and follow a run."]),
     // An admin's sign-in reads runs and starts none.
-    personsScreen() && data.role === "admin" ? `See your runs:\n${ownLine("runs")}` : workspaceRuns(io, data.workspace.id, data.workspace.slug),
+    personsScreen() && data.role === "admin" ? `See your runs:\n${nextLine(nextStep(["runs"], null))}` : workspaceRuns(io, data.workspace.id, data.workspace.slug),
   ].join("\n");
   return { command: "whoami", data, text };
 }
@@ -10695,9 +11125,9 @@ export const REMOTE_COMMANDS: Command[] = [
     summary: "Sign in here. Only the workspace owner presses Authorize. Open the returned browser link here if needed. For a device code, enter it on the page, press Continue, then Authorize. " + LOGIN_DETAILS + " Reuses matching access unless renewed or expanded. A server key in RIGHTNOW_TOKEN reads GET /me without signing in. Returns data.state kit_key and whoami fields. Refuses --request and --new.",
     params: [
       { name: "wait", type: "number", numeric: { minimum: 0, maximum: 900 }, description: "Seconds to wait for Authorize. Default 90. With --json a new code, or a link that no browser opened, comes back at once. Use 0 to return a page at once too. While pending, follow data.next_step." },
-      { name: "label", type: "string", description: "Both browser and device sign-ins send this label, even if you enter a machine name. Shown for device codes only (--device). Up to 64 ASCII letters, digits, spaces, dots, dashes or underscores." },
+      { name: "label", type: "string", description: "Both browser and device sign-ins send this label, even if you enter a machine name. Up to 64 ASCII letters, digits, spaces, dots, dashes or underscores." },
       { name: "new", type: "boolean", description: "Start a new sign-in even if signed in." },
-      { name: "request", type: "boolean", description: "Ask first. The owner may allow one direct order. Access ends after one order or earlier. It never pays. Ordinary access covers the catalog, checks and status." },
+      { name: "request", type: "boolean", description: "For a terminal withdrawal. A person orders on the Start page. Ordinary access covers the catalog, checks and status." },
       { name: "device", type: "boolean", description: "Use a device code, including over SSH. Keep --device on the returned wait to reuse that code." },
       { name: "no-browser", type: "boolean", description: "Show the link for you to open here. Without a browser, use a device code." },
       { ...WORKSPACE_PARAM, description: "Require the slug from rightnow whoami --json (data.workspace.slug). A mismatch returns other_workspace, exit 4." },
@@ -10851,7 +11281,7 @@ export const REMOTE_COMMANDS: Command[] = [
   },
   {
     words: ["whoami"],
-    summary: "Show the workspace and scopes. can_request allows a direct order. Ordinary access covers the catalog, checks and run status.",
+    summary: "Show the workspace and scopes. Ordinary access covers the catalog, checks and run status.",
     params: [],
     readOnly: true,
     async run(p, io) {
@@ -10877,7 +11307,7 @@ export const REMOTE_COMMANDS: Command[] = [
   },
   {
     words: ["optimize"],
-    summary: "Prepare a run for a Hugging Face model. Ask first. Use the exact step from check. Ordinary access covers browser review and the status wait. Only the workspace owner presses Start and pays. Direct orders require rightnow login --request.",
+    summary: "Prepare a run for a Hugging Face model. Ask first. Use the exact step from check. Ordinary access covers browser review and the status wait. Only the workspace owner presses Start and pays. Use the Start page from that step.",
     params: [
       ...ORDER_PARAMS.map(p => (p.name === "shared-card" || p.name === "half-precision" ? { ...p, description: "As checked." } : p)),
       ...modelsParams("optimize"),
@@ -10895,10 +11325,10 @@ export const REMOTE_COMMANDS: Command[] = [
       ...NO_LEND,
       { name: "timeout", type: "number", generated: true, numeric: { minimum: 1, maximum: START_WAIT_MAX_S }, description: `Seconds --wait waits at most: default ${START_WAIT_DEFAULT_S}, at most ${START_WAIT_MAX_S}. If no run ID is confirmed, list runs only in the original confirmed workspace. Never submit again.` },
     ],
-    booleans: ["wait", "start-only", "payment-shown", ...NO_LEND.map(f => f.name), ...OWN_PLACES.filter(f => f.type === "boolean").map(f => f.name)],
+    booleans: ["wait", "start-only", "payment-shown", ...modelsParams("optimize").filter(f => f.type === "boolean").map(f => f.name), ...NO_LEND.map(f => f.name), ...OWN_PLACES.filter(f => f.type === "boolean").map(f => f.name)],
     readOnly: false,
     sendsOut: true,
-    run: offersPlace(saysTheLink(withModels("optimize", async (p, io) => {
+    run: offersPlace(withModel("optimize", async (p, io) => {
       const startWait = bool(p, "wait");
       const startTimeout = num(p, "timeout", 1, START_WAIT_MAX_S);
       if (startTimeout !== undefined && !startWait) throw usage("--timeout goes with --wait.");
@@ -10906,8 +11336,27 @@ export const REMOTE_COMMANDS: Command[] = [
       const window = startWindow(io, startWait, watch ? Math.min(START_WATCH_S, io.watchS ?? Infinity) : startTimeout);
       // Ctrl-C can arrive in the very turn the local sign-in resolves, before
       // the timer race has had a chance to cancel its own reads.
-      const prepared = await window.read(signal => orderAsk(p, "optimize", io,
-        startWait && signal && io.signal ? AbortSignal.any([signal, io.signal]) : signal));
+      const prepare = (signal?: AbortSignal) => orderAsk(p, "optimize", io,
+        startWait && signal && io.signal ? AbortSignal.any([signal, io.signal]) : signal);
+      // A standalone registered wait also begins with GET /me. Only its lookup can be repeated here.
+      const registered = startWait && p.flags.has("start-attempt");
+      type Prepared = Awaited<ReturnType<typeof orderAsk>>;
+      const opening = async (): Promise<Prepared | typeof LATE> => {
+        if (!registered) return window.read(prepare);
+        if (io.startConnection) return io.startConnection.read(() => window.read(prepare));
+        const connection = openingWatch(io);
+        const end = await pollStart<Prepared, { value: Prepared }>({
+          capS: window.left() / 1000, firstPauseMs: 0, signal: io.signal,
+          read: signal => connection.read(() => prepare(signal)).catch(e => {
+            if (passing(e)) connection.lost(e);
+            throw e;
+          }),
+        }, value => ({ value }));
+        if (!("value" in end)) return LATE;
+        connection.back();
+        return end.value;
+      };
+      const prepared = await watchReads(registered, opening);
       function beforeOrderEnded(): Result {
         // No verified workspace is available for a follow-up after a timed-out lookup.
         const checking = p.flags.has("start-sha256"), stopped = io.signal?.aborted === true;
@@ -10936,8 +11385,8 @@ export const REMOTE_COMMANDS: Command[] = [
             "start-attempt": prepared.attempt, "payment-shown": paid, wait: true }) : undefined;
         const resume = (paid: true | undefined) => { const step = plain(paid); return step && watch ? startWatch(step) : step; };
         const paymentShown = bool(p, "payment-shown");
-        return startHandoff({ session, io, spot, model, body, ask, again, workspaceId, addressHash, sameSignIn, here: READ_HERE.get(p), refusal: null,
-          window, attempt: prepared.attempt, startOnly: prepared.startOnly, checkedHere: prepared.checkedHere, prepared: prepared.prepared, resumeRead: resume(paymentShown || undefined), resumePaid: resume(true), paymentShown, watch });
+        return watchReads(registered, () => startHandoff({ session, io, spot, model, body, ask, again, workspaceId, addressHash, sameSignIn, here: READ_HERE.get(p), refusal: null,
+          window, attempt: prepared.attempt, startOnly: prepared.startOnly, checkedHere: prepared.checkedHere, prepared: prepared.prepared, resumeRead: resume(paymentShown || undefined), resumePaid: resume(true), paymentShown, watch }));
       }
       if (io.agentOrder) throw usage("Preparation cannot submit an order.");
       // The order ask is idempotent by key (2.2.0): the same body from the same sign-in, sent again whenever after a lost
@@ -10945,8 +11394,14 @@ export const REMOTE_COMMANDS: Command[] = [
       // machine.
       // Credential renewal can use the rest of the wait. Check once more before
       // dispatch, but never discard a reply or change an in-flight order's retry key.
+      const orderBody = asTaken(body, await takesPlace(session, sameSignIn, io.signal));
+      const orderKey = idempotencyKey(orderBody);
       const beforeOrder = () => {
-        if (!startWait || window.left() > 0) return sameSignIn();
+        if (!startWait || window.left() > 0) {
+          sameSignIn();
+          besideRenewal(c => c.hold("start", orderKey));
+          return;
+        }
         if (io.order !== "submitting" && io.order !== "rate_limited") throw LATE;
         // A 401 can trigger a successful refresh after the first attempt.
         // Keep the saved sign-in, without a late send or a claim we never tried.
@@ -10963,10 +11418,12 @@ export const REMOTE_COMMANDS: Command[] = [
       let r: Answer<Record<string, unknown>>;
       try {
         r = await sendUnlessStopped<Record<string, unknown>>(session, io, {
-          method: "POST", path: "/optimizations", body, idempotencyKey: idempotencyKey(body),
+          method: "POST", path: "/optimizations", body: orderBody, idempotencyKey: orderKey,
           retryWindow: { left: startWait ? window.left : undefined, signal: io.signal, response },
         }, { sameSignIn: beforeOrder });
       } catch (e) {
+        if (!uncertain && e instanceof CliError && (e.code === "start_open" || e.code === "target_not_taken"))
+          besideRenewal(c => c.hold("start", orderKey, false));
         if (e === LATE) return beforeOrderEnded();
         if (e instanceof CliError && explained(e.data)) throw e;
         // RightNow starts runs on the Start page (2.6.17): nothing was stored, and the person gets that page filled in.
@@ -10978,6 +11435,9 @@ export const REMOTE_COMMANDS: Command[] = [
       }
       // Only a 201 (including the same idempotency key's original answer) links an ID to this request.
       let order = readOrder(r.status === 201 ? r.body ?? {} : {});
+      besideRenewal(c => {
+        if (order.state === "declined" || endedStep(order) || c.hold("run", order.id)) c.hold("start", orderKey, false);
+      });
       // Preserve every confirmed constraint. A saved sign-in may only name the API ID.
       const revision = again.revision;
       const requested = requestedCommit(revision);
@@ -11060,7 +11520,7 @@ export const REMOTE_COMMANDS: Command[] = [
             next: [reviewRead()] };
         }
         // Observations cannot select a commit or become arguments of a new order.
-        scope["run-settings"] = runSettings(now);
+        rememberOrderSettings(scope, now);
         if (now.state !== "waiting" || stale) {
           const result = follow(() => askedBefore(now, model, here, order));
           return { ...result, data: { ...obj(result.data), ...identity, start_review: review },
@@ -11096,7 +11556,7 @@ export const REMOTE_COMMANDS: Command[] = [
       const text = [
         `View the run at ${order.link}`,
         `${declined || step?.code === "cannot_run" ? m.failed : m.done} Asked for ${model} on ${candidateWords(ask.candidates)}.` +
-          (terminal && !declined && step?.code !== "cannot_run" ? "" : " Nothing was paid or started."),
+          (terminal && !declined && step?.code !== "cannot_run" ? "" : " " + NOTHING_PAID),
         ...rows([
           ["run", order.id],
           ["state", stateWords],
@@ -11121,7 +11581,7 @@ export const REMOTE_COMMANDS: Command[] = [
       return { command: "optimize", data, text: machineLine ? `${machineLine}\n${text}` : text, ...(human ? { human } : {}),
         ...(shownOrderPage ? { shownOrderPage } : {}),
         ...(terminal && io.signal?.aborted ? { exit: "stopped" as const } : {}), ...(next.length ? { next } : {}) };
-    }))),
+    })),
   },
   {
     words: ["catalog"],
@@ -11152,7 +11612,13 @@ export const REMOTE_COMMANDS: Command[] = [
         ...((step => step && { next_step: step })([focus && FOCUS_STEP, (sizesMost || ownMost) && SIZES_STEP].filter(Boolean).join(" "))),
       });
       const answer = (catalog: Catalog, anonymous = false): Result => {
-        const c = kind ? catalogOf(catalog, kind) : catalog, whole = full(c);
+        const selected = kind ? catalogOf(catalog, kind) : catalog;
+        // Counts open on hosted hardware say nothing about a customer's computer.
+        const own = onOwnToday(selected);
+        const c = { ...selected, gpus: selected.gpus.filter(g => !g.places || g.places.includes("theirs") || own?.has(g.kind))
+          .map(({ open_counts: _hosted, places, ...g }) => ({ ...g, counts: [...(typeStarts(selected, g.kind) ?? g.counts)], ...(places && { places: ["theirs" as const] }) })) };
+        TYPES.set(c, typesOf(catalog));
+        const whole = full(c);
         const unlisted = kind && !c.gpus.length ? `RightNow's list names no GPU type ${kind}. The check of the model answers for it: on the computer that has it, run rightnow check ORG/NAME --gpu here.` : null;
         const data = unlisted ? { ...whole, today: unlisted } : io.json && !all && !kind ? firstList(c, whole) : whole;
         return { command: "catalog", data: anonymous ? { signed_in: false, ...data } : data,
@@ -11162,7 +11628,7 @@ export const REMOTE_COMMANDS: Command[] = [
       try {
         session = await current();
       } catch (e) {
-        // A profile names one workspace, so an answer for anybody is not the one that was asked for.
+        // A profile asks for its own catalog. Only the menu can offer public GPU types before sign-in.
         if (profile || !(e instanceof CliError) || e.code !== "signed_out") throw e;
         const read = await lookList(apiBase(process.env), io.signal).catch((why: unknown): CliError => { if (io.signal?.aborted || !(why instanceof CliError)) throw why; return why; });
         if (read instanceof CliError) throw noListCame(read, e);
@@ -11192,12 +11658,12 @@ export const REMOTE_COMMANDS: Command[] = [
     { name: "body-sha256", type: "string", generated: true, description: "data.body_sha256 of the preview the person said yes to." },
     { name: "wait", type: "boolean", description: "If a signature is required, wait until signed and show the check. Other answers return immediately." },
     { name: "timeout", type: "number", numeric: { minimum: 1, maximum: SIGNATURE_WAIT_MAX_S }, description: `Seconds --wait looks again at most: default ${SIGNATURE_WAIT_DEFAULT_S}, at most ${SIGNATURE_WAIT_MAX_S}.` },
-    { name: "dry-run", type: "boolean", description: `Preview data.body and the locally saved workspace. Only --gpu here${ownRoadHere() ? ", --own and --personal read" : " reads"} GPUs. Record previews check availability and workspace online. Omit --yours-today. Ask data.ask before sending.` }],
-    booleans: ["dry-run", "personal", "wait", ...OWN_PARAM.filter(f => f.type === "boolean").map(f => f.name)],
+    { name: "dry-run", type: "boolean", description: `Preview data.body and the locally saved workspace. The CLI can read local GPUs. Record previews check availability and workspace online. A brief can request the catalog. Omit --yours-today. Ask data.ask before sending.` }],
+    booleans: ["dry-run", "personal", "wait", ...modelsParams("check").filter(f => f.type === "boolean").map(f => f.name), ...OWN_PARAM.filter(f => f.type === "boolean").map(f => f.name)],
     // A host may auto-approve a read. This tool can share the model and local measurements.
     // Only the separate plan-only preview always stays on this machine.
     readOnly: false,
-    run: listLeft(offersPlace(tellsBusy(mayAskEarly(saysTheLink(namesBoard(withModels("check", saysWhatStarts(async (p, io) => {
+    run: listLeft(offersPlace(tellsBusy(mayAskEarly(withModel("check", saysWhatStarts(async (p, io) => {
       // The page would show it as the person's own word. An agent's guess at it is none: there the page names only what this command knows by itself.
       if (p.flags.has("why") && !io.noQuestion && !personalTerminal(io, process.env)) throw usage("--why is only for a person at their own terminal.", "Leave it out. The Start page then names only what this command knows by itself.");
       // A preview reads only the saved workspace locally and, for "here", this computer's GPU.
@@ -11219,33 +11685,38 @@ export const REMOTE_COMMANDS: Command[] = [
       const { spot, kept, session, workspaceId, company, machineLine: asHere, why: chosenWhy, sameSignIn } = rest, own = OWN_MACHINE.has(p);
       CHECKED_BY.set(p, session);
       // Every page and every command from here on keeps the place. Where the road is not open yet, a page names none.
-      const theirs = spot.runs_on === "theirs", startSpot = ownRoadHere() ? spot : OURS;
+      const theirs = spot.runs_on === "theirs", startSpot = spot;
       let machineLine = asHere;
       const workspaceLine = company ? `Workspace: ${company}` : orderWorkspace(again);
       // The yes was given to one body. Another one is another question.
       const shown = str(p, "body-sha256");
       // With a record it was given for one workspace too, and what they measured themselves was in no preview.
-      const yesTo = (): string => RECORD.yes(startPageAsk(body, again)[0], workspaceId) ?? bodySha(body);
-      if (shown !== undefined && shown !== yesTo()) throw new CliError("usage", "This check is not the one that was shown to the person.", "usage", "Nothing was sent. Run the same command with --dry-run in place of --body-sha256, show data.ask again and wait for the answer.", { data: { sent: false } });
-      // The names of RightNow's list, where this command holds one at this moment: a check of their own GPUs reads it before it goes, any other one asks for none.
+      const yesTo = (): string => RECORD.yes(checkWithAnswers(startPageAsk(body, again)[0], again.answers, true), workspaceId) ??
+        bodySha(checkWithAnswers(body, again.answers, true));
+      if (shown !== undefined && shown !== yesTo()) throw changedApproval(p);
+      // The names of RightNow's list, where this command holds one at this moment: it says whether this check can name its place.
       // The yes covers that ("also as RightNow writes that name"). The digest of every line from here on is that of the body which really goes.
-      const placed = body.runs_on !== undefined;
-      let placeSaid = placed ? await takesPlace(session, sameSignIn, io.signal) : undefined;
+      const placed = theirs;
+      let placeSaid: boolean | undefined = await takesPlace(session, sameSignIn, io.signal);
       if (io.agentOrder) {
         // The first question of rightnow prepare named a GPU that is on no list. It is described before RightNow is asked, and that has a yes of its own.
         const difference = placed && !own && namedOnNoList(p, PLACE_LIST.get(session));
         if (difference) io.agentOrder.onNoList = difference;
-        if (difference || (io.agentOrder.described && !(own && io.agentOrder.described(sends(body))))) throw new CliError("usage", difference ? `${CARD_DIFFERENCE[difference]}.` : "The GPU description needs your approval.", "usage", "Nothing about it was sent. Run the same line again.", { data: { sent: false } });
+        if (difference || (io.agentOrder.described && !(own && io.agentOrder.described(sends(checkWithAnswers(body, again.answers, true)))))) throw new CliError("usage", difference ? `${CARD_DIFFERENCE[difference]}.` : "The GPU description needs your approval.", "usage", "Nothing about it was sent. Run the same line again.", { data: { sent: false } });
       }
       if (!own && !NOT_AGAIN.has(p)) {
         const inHand = placed ? PLACE_LIST.get(session) : justRead(session) ?? listAtHand();
+        if (shown && namedOnNoList(p, inHand) === "memory") {
+          if (inHand) rememberList(inHand);
+          throw partOfCard(p, inHand!);
+        }
         ({ body, ask, again } = asListedHere(p, inHand, { body, ask, again }) ?? asListed(p, inHand, { body, ask, again }, placed) ?? { body, ask, again });
       }
       // A different GPU count changes neither the target nor the machine that produced the comparison.
       // A different request needs fresh approval. Keep any explicit workspace
       // selection on its example, never the digest of the old request.
       const measured = ask.todayGpu ?? ask.candidates[0]!;
-      const retry = { ...kept, personal: again.personal, own: again.own, between: again.between, workspace: again.workspace, "workspace-id": again["workspace-id"], "target-ms": again["target-ms"], "at-load": again["at-load"],
+      const retry = { ...kept, ...placeFlags(spot), between: again.between, workspace: again.workspace, "workspace-id": again["workspace-id"], "target-ms": again["target-ms"], "at-load": again["at-load"],
         ...(ask.yoursToday ? { "yours-today": again["yours-today"], "today-gpu": `${measured.gpu_kind}:${measured.gpu_count}`,
           "today-engine": again["today-engine"], "today-engine-version": again["today-engine-version"] } : {}) };
       /** The check of another setup. It stays a check: nothing is ordered by it, and the person is asked first. */
@@ -11254,13 +11725,13 @@ export const REMOTE_COMMANDS: Command[] = [
       const post = async (sends = body): Promise<PlaceAnswer> => { try {
         const said = placeSaid;
         placeSaid = undefined;
-        const answer = await checkAt(session, spot, sends, sameSignIn, io.signal, said, waitLeft, namesRecord(p.flags)), word = own ? kindOf(answer.body?.gpu) : null;
+        const answer = await checkAt(session, spot, sends, sameSignIn, io.signal, said, waitLeft, namesRecord(p.flags), again.answers), word = own ? kindOf(answer.body?.gpu) : null;
         model = checkedName(model, answer.body?.model, body, again, kept, retry);
         if (RECORD.folder(body)) p.flags.set("made-from", model);
         else p.words[1] = model;
         // This computer's GPU went out by its driver's name. RightNow answers with its own list's word for it, which holds from here on as if it had been typed.
         // Only a word of which every part stands in the driver's name is one for this GPU. Any other one is refused below, as another GPU.
-        if (word && namesGpu(word, ownMachineOf(p)!.name)) ask = { ...ask, candidates: ask.candidates.map(c => ({ ...c, gpu_kind: word.toLowerCase() })) };
+        if (word && (namesGpu(word, ownMachineOf(p)!.name) || PLACE_LIST.get(session)?.boardKinds?.some(b => b.kind === word && b.maker === ownMachineOf(p)!.maker && sameCard(ownMachineOf(p)!.name, b.maker)(b.card)))) ask = { ...ask, candidates: ask.candidates.map(c => ({ ...c, gpu_kind: word.toLowerCase() })) };
         return answer;
       } catch (e) {
         if (e instanceof CliError && e.message === CHECK_MISMATCH) throw e;
@@ -11300,16 +11771,17 @@ export const REMOTE_COMMANDS: Command[] = [
       const askFirst = async (): Promise<PlaceAnswer> => {
         const numbers = ask.yoursToday !== null, waits = RECORD.waits(body);
         if (!waits && (!numbers || knownText(model, kept.revision))) return post();
-        const plain = RECORD.none(startPageAsk(body, again)[0]), { gpu_kind: _kind, gpu_count: _count, ...unnamed } = plain;
+        const setup = startPageAsk(body, again)[0], plain = body.record === "none" ? setup : RECORD.none(setup);
+        const { gpu_kind: _kind, gpu_count: _count, ...unnamed } = plain;
         const first = await post(own ? unnamed : plain);
         if (first.update) return first;
-        const { read, noRun, startBlocked, offer } = checkDecision(first.body ?? {}, model, ask, false, kept.revision, PLACE_LIST.get(session)?.lendOne, namesRecord(p.flags));
+        const { read, noRun, startBlocked, offer } = checkDecision(first.body ?? {}, model, ask, false, kept.revision, PLACE_LIST.get(session)?.lendOne, namesRecord(p.flags), waits ? body : undefined);
         if (offer) return first;
         const goes = RECORD.goes(body, first.body ?? {}, !noRun && !startBlocked, again, kept, retry);
         // Read from the answer itself: a word for its output that this version does not know is no text either.
         if (numbers && writesNoText(first.body ?? {})) throw noTextMeasured(RECORD.folder(body) ?? model, again, io);
         if (goes) return post();
-        return !numbers || noRun || read.open_order_id || readSignature(first.body?.signature, model) ? first : post(RECORD.none(body));
+        return !numbers || noRun || read.open_order_id || readSignature(first.body?.signature, model) ? first : post(body.record === "none" ? body : RECORD.none(body));
       };
       const revision = kept.revision, card = own ? `${ask.candidates[0]!.gpu_count}x ${ownMachineOf(p)!.name}` : undefined;
       // Where a person has to sign for the model first: both steps, and the check again once they did. Nothing here signs.
@@ -11317,10 +11789,10 @@ export const REMOTE_COMMANDS: Command[] = [
         const read = readCheck(answered, PLACE_LIST.get(session)?.lendOne, namesRecord(p.flags)), pair = own ? null : ask.candidates[0]!, connect = startLink(read.start_url ?? NEW_RUN_PAGE, read.start_url ? { model, gpu: pair?.gpu_kind ?? null, count: pair?.gpu_count ?? null, model_public: true } : null, read.start_url ? ask.target : null, revision, theirs && writesNoText(read) ? undefined : kept["usual-load"], startSpot, kept["converted-copy-of"]);
         const lines = signatureLines(s, connect), step = nextLook(s, 0) === null ? null : nextStep(["check"], { name: "model", value: RECORD.folder(body) ?? model }, { ...again, "body-sha256": shown && yesTo(), wait: true, timeout });
         const byThem = s.step !== "owner_reviews" && s.step !== "owner_refused";
-        return { command: "check", data: { ...read, step: null, start_url: undefined, signature: s, ...refused("access"), next_step: signatureStep(s), ...more },
+        return { command: "check", data: { ...read, because: undefined, step: null, start_url: undefined, signature: s, ...(step && { resume: step }), ...refused("access"), next_step: signatureStep(s), ...more },
           text: [machineLine, workspaceLine, requestLine(revision), `${marks().going} Checked ${model} on ${card ?? candidateWords(ask.candidates)}. No order placed.`, ...checkedRefusal(read.checked, lines.map(l => `  ${l}`)),
             ...(more.waited_s === undefined ? [] : [`${more.stopped ? "Stopped looking" : "Not signed yet"} after ${span(more.waited_s)}. Nothing was ordered.`])].filter(Boolean).join("\n"),
-          ...(byThem && { human: { action: "sign_model" as const, link: s.step === "connect_again" ? connect : s.page, say: lines.join(" "), wait_command: step ? nextLine(step, true) : "" } }), ...(step && { next: [step] }), ...(more.stopped && { exit: "stopped" as const }) };
+          ...(byThem && { human: { action: "sign_model" as const, link: s.step === "connect_again" ? connect : s.page, say: lines.join(" "), ...(step ? waitFor(step) : { wait_command: "" }) } }), ...(step && byThem && { next: [step] }), ...(more.stopped && { exit: "stopped" as const }) };
       };
       // A name of no list is another spelling first, and no word about the GPU. The list is read only where that is the reason.
       let listed: Catalog | null | undefined;
@@ -11328,7 +11800,7 @@ export const REMOTE_COMMANDS: Command[] = [
         // Where an engine was named too, the reason can be about that one. This machine's own card is named by itself.
         if (own || body.engine != null) return null;
         listed ??= PLACE_LIST.get(session) ?? await listOnce(session, sameSignIn, io.signal);
-        return !listed?.gpus.length ? null : spelledCheck(p, io, listed, offerOf(listed), ask.candidates, { ...(words && { words }), model, workspaceId, theirs, flags: { ...again, "yours-today": undefined, "today-gpu": undefined, "today-engine": undefined, "today-engine-version": undefined, "workspace-id": undefined, workspace: undefined } }, checked);
+        return !listed?.gpus.length ? null : spelledCheck(p, io, listed, offerOf(listed, typeStarts, spot.runs_on), ask.candidates, { ...(words && { words }), model, workspaceId, theirs, flags: { ...again, "yours-today": undefined, "today-gpu": undefined, "today-engine": undefined, "today-engine-version": undefined, "workspace-id": workspaceId, workspace: undefined } }, checked);
       };
       // What a personal run hears of a type that RightNow does not know is that it was not taken as one. The spelling is looked at before that.
       let r = await askFirst().catch(async (e: unknown) => {
@@ -11372,6 +11844,7 @@ export const REMOTE_COMMANDS: Command[] = [
       const { read, candidates: cands, noRun, notYet, notYetWord, matches, reviewOnly, startBlocked, packedOf, offer: copyOffer } = checkDecision(r.body ?? {}, model, ask, false, revision, PLACE_LIST.get(session)?.lendOne, namesRecord(p.flags));
       // What already runs is the whole answer. No place, no pause, no missing price and no other GPU stands beside it.
       if (read.open_order_id) {
+        besideRenewal(c => c.hold("run", read.open_order_id!));
         const id = read.open_order_id, same = matches && !revision, one = ask.candidates.length === 1 ? ask.candidates[0]! : null;
         const most = same && !reviewOnly ? atMostCents(readQuote(r.body?.quote_v2 ?? r.body?.quote), runPrice(r.body ?? {})) : null;
         // The answer is about the open run's own GPUs. Another type of the same check was looked at by nobody, so it is a check of its own.
@@ -11488,8 +11961,8 @@ export const REMOTE_COMMANDS: Command[] = [
       // RightNow's word about Start is about the first type asked. The one that starts is known by its own places, whichever stands first.
       const opened = !noRun && !read.start_stop ? (cands ?? []).filter(row => row.gpu_kind !== null && row.gpu_count !== null && row.level !== "not_yet" && row.places?.some(p => p.open)) : [];
       const starting = closed ? opened[0] : ask.candidates.length > 1 && opened.length === 1 && cands?.every(row => row.places) ? opened[0] : undefined;
-      // Open on their own GPUs alone: its check keeps saying so, else it would ask about GPUs that RightNow rents.
-      const placeOf = (row: { gpu_kind: string | null; places?: Place[] }) => !theirs && !own && ownRoadHere() && row.places?.some(p => p.open) && !row.places.some(p => p.open && p.where === "ours") ? { own: true as const } : {};
+      // A customer-only setup replaces an explicit hosted choice.
+      const placeOf = (row: { gpu_kind: string | null; places?: Place[] }) => !theirs && !own && ownRoadHere() && row.places?.some(p => p.open) && !row.places.some(p => p.open && p.where === "ours") ? { own: true as const, ours: undefined } : {};
       const other = !theirs && !runs && !read.pass_by ? read.instead ?? null : null, instead = starting && (other?.gpu_kind !== starting.gpu_kind || other?.count !== starting.gpu_count) ? null : other;
       if (!instead) delete c.instead;
       // The list does not know of a stop: beside one it promises nothing.
@@ -11510,24 +11983,24 @@ export const REMOTE_COMMANDS: Command[] = [
       const readList = () => listOnce(session, sameSignIn, io.signal), listAsked = !instead && (!paused || byLoad) && ofList;
       let list = listed;
       if (listAsked && list === undefined) list = await readList();
-      const offer = offerFor(listAsked && list ? offerOf(list) : null, { named: ruleList, open: runs, answersWith: read.answers_with });
+      const offer = offerFor(listAsked && list ? offerOf(list, typeStarts, spot.runs_on) : null, { named: ruleList, open: runs, answersWith: read.answers_with });
       // Only a page that RightNow named for this workspace and these GPUs. Without one the person finds the run in the dashboard.
       const payReview = ways && r.status === 200 && read.start_url && again["workspace-id"] && !revision && !mine && ask.candidates.length === 1 && read.gpu !== null && read.count !== null
         ? linkReview({ model, body, ask }, read, startSpot) : null;
       /** Whether the page of whoever pays opens with exactly these settings. */
       const payersPage = (): boolean => !!read.start_url && read.model_public === true && ask.candidates.length === 1 && !linkReview({ model, body, ask }, read, startSpot).different.length;
       const eligible = !noRun && !closed && (read.reach === "quote_at_once" || read.reach === "quote_by_hand");
-      const ofCheck = forPage && (eligible || closed) ? read.answers : undefined, clash = ofCheck && wish ? answersStop(ofCheck, offer, asked, wish) : null;
+      const ofCheck = forPage && (eligible || closed) ? read.answers : undefined, clash = ofCheck ? answersStop(ofCheck, offer, asked, wish ?? ofCheck.stands) : null;
       // The same setup again is said before it is offered. An open run is named by its ID already. Start was pressed and its payment
       // arrived: that comes before any no about a rule for the answers, which has no part in what was pressed.
-      const open = !noRun && !closed ? pendingReview(r, read, { model, body, ask }, startSpot) : null, arrived = open?.waiting_for === "opening";
+      const open = !noRun && !closed ? pendingReview(r, read, { model, body, ask }, startSpot) : null, arrived = !!open?.waiting_for;
       if (clash && !arrived) throw checkedError(rulesClash(clash, checkOf({ answers: clash.stands }), io), read.checked);
       const rules = ofCheck ? answersAt(ofCheck, offer, asked, wish) : read.answers;
       if (rules) c.answers = rules;
       const rule = rules ? answersFor(rules, wish) ?? undefined : wish;
       const pay = payReview && !payReview.different.length ? { link: wishedLink(withAnswers(startLink(read.start_url!, read, ask.target, undefined, usualAt, startSpot), rule), body), review: payReview } : null;
       if (ways && !pay) delete c.start_url;
-      const askedOf = (c: { gpu_kind: string | null; gpu_count: number | null; places?: Place[] }) => ({ gpu: c.gpu_kind, count: c.gpu_count, open: (c.places ?? (ask.candidates.length === 1 ? places : null))?.some(p => p.open),
+      const askedOf = (c: { gpu_kind: string | null; gpu_count: number | null; places?: Place[] }) => ({ gpu: c.gpu_kind, count: c.gpu_count, open: (c.places ?? (ask.candidates.length === 1 ? places : null))?.some(p => p.open && p.where === spot.runs_on),
         engine: body.engine, version: body.engine_version, load: ask.target?.at_load, preference: body.preference, focus: retry.focus });
       // The exact reason and its one step come first, with what can be ordered in its place where the list says it.
       const kind = ask.candidates.length === 1 ? ask.candidates[0]!.gpu_kind : null, strange = kind !== null && !!listed?.gpus.length && !listed.gpus.some(g => g.kind === kind);
@@ -11542,12 +12015,13 @@ export const REMOTE_COMMANDS: Command[] = [
         c.step = null;
         delete c.start_url;
         delete c.instead;
+        delete c.because;
         const move = hasNo(c.checked), reason = `${exactFact(cause)} No order was placed.`;
         const text = checkText(notYet ? c : { ...c, reach: "cannot_run" }, { model, candidates: ask.candidates, card, target: ask.target, said: exact }, notYet, notYet && !move ? [fitHint(reason, width)] : [], false, null, width,
           move ? [notYet && reason, original.text].filter(Boolean).join("\n") : undefined);
         return { command: "check", data: { ...c, ...refused("model"), ...original.data, next_step: original.next_step },
           text: [machineLine, workspaceLine, requestLine(revision), asNamed(text, revision), !move && original.text].filter(Boolean).join("\n"),
-          ...(original.step ? { next: [original.step], ifYes: original.step } : {}), ...exitOf("model", original.step !== null) };
+          ...(original.step ? { ifYes: original.step } : {}), ...exitOf("model", original.step !== null) };
       }
       // Somebody else pays, and this very setup starts once the shop opens it again: their link still comes, and why no run starts now stands beside it.
       const payerWaits = byPlace && stop?.start_stop === "payer_only" && payersPage() ? payerWaitsSay(r.body) : undefined;
@@ -11560,11 +12034,12 @@ export const REMOTE_COMMANDS: Command[] = [
       // The next check is for other GPUs. What the person measured stays with the ones it was measured on.
       const catalog = PLACE_LIST.get(session), counts = theirs ? ownStarts(p, catalog, ask.candidates[0]!.gpu_kind) : undefined, local = READ_HERE.get(p), saidHere = theirs ? ownCardSaid(r.body?.own_card, checkedGpu) : undefined;
       // Said wherever this answer leads to Pay: by the next step, by the page that learns of a GPU from their computer, or by a link for later or for whoever pays.
-      const byTheirPage = own && theirs && !noRun && !closed && openPlace?.where === "theirs";
+      const byTheirPage = own && theirs && !arrived && !noRun && !closed && openPlace?.where === "theirs";
       const payersOwn = !byPlace && closed && read.start_stop === "payer_only" && payersPage();
       const toPay = eligible || byTheirPage || !!keeps || !!pay || !!payerWaits || payersOwn;
       const last = toPay && !noRun && ask.candidates.length === 1 ? lastStartOf(catalog, startSpot, ask.candidates[0]!.gpu_kind, local, saidHere) : undefined;
       if (last) c.last_start = last;
+      const firstThere = !!r.weRent && last !== "theirs" && (saidHere ? saidHere !== "theirs" : !(local && catalog?.firstHere));
       // An answer that ends before the money sentence below hands an agent these words alone.
       const lastAlone = last && { before_start: addLastStart(undefined, last) };
       // Whoever pays can start it, so their page stays the way on.
@@ -11573,26 +12048,28 @@ export const REMOTE_COMMANDS: Command[] = [
       const face = heardNo && recordFirst?.ends || heardNo;
       if (recordFirst && !recordFirst.ends && io.agentOrder) io.agentOrder.recordFirst = recordFirst.say;
       // Their own GPUs take this very run too, or alone. That is a check of its own, with its own total and its own question.
-      const onOwn = !theirs && !own && !noRun && ask.candidates.length === 1 ? openOnTheirs(places) : null, ownCheck = onOwn && checkOf({ own: true }), homeCheck = onOwn && checkOf({ personal: true });
+      const onOwn = !theirs && !own && !noRun && ask.candidates.length === 1 ? openOnTheirs(places) : null;
+      const ownCheck = onOwn && placePreview(checkOf({ own: true, ours: undefined })), homeCheck = onOwn && placePreview(checkOf({ personal: true, ours: undefined }));
       // Nobody said whose run it is, so the total of that place is a company's. At home it is another one.
       const ownSay = onOwn ? `Your own GPUs take this run today${typeof onOwn.at_most_cents === "number" ? `, at most ${usd(onOwn.at_most_cents)} for a company${onOwn.personal_at_most_cents !== undefined ? ` and ${usd(onOwn.personal_at_most_cents)} for your own use` : ""}` : ""}.` : "";
-      const act = face && !waysOf(stop) ? noAction(face, { record: recordFirst, check: own => checkOf(own && !personal ? { own: true } : {}),
+      const act = face && !waysOf(stop) ? noAction(face, { record: recordFirst, check: own => own ? placePreview(checkOf(personal ? {} : { own: true, ours: undefined })) : checkOf({}),
         change: exact?.again ? checkOf(exact.again) : instead ? checkOf(insteadAgain(instead)) : undefined }) : undefined;
       if (face && act && !byPlace) {
         const why = stop ? "shop" : places?.length ? placesReason(places, { gpu: ask.candidates[0]!.gpu_kind, count: ask.candidates[0]!.gpu_count, word, own: !!card, theirs, instead }) : word ?? "unknown";
-        const { ifYes } = act, also = ownCheck && !act.next?.some(n => n.argv.join("\n") === ownCheck.argv.join("\n")) ? ownCheck : null, next = [...(act.next ?? []), ...(also ? [also] : [])];
-        const next_step = [act.next_step, keeps && KEEPS_STEP, onOwn && `${ownSay} Tell the person. The one in next with --own is ${THEIR_CHECK} Run it only with their yes.`].filter(Boolean).join(" ");
+        const { ifYes } = act, also = !ifYes && ownCheck && !act.next?.some(n => n.argv.join("\n") === ownCheck.argv.join("\n")) ? ownCheck : null, next = [...(act.next ?? []), ...(also ? [also] : [])];
+        const next_step = [act.next_step, keeps && KEEPS_STEP, onOwn && `${ownSay} Tell the person. The line with --own is ${THEIR_CHECK} Ask before sending it.`].filter(Boolean).join(" ");
         // No Start is open here, so the link of one stays out. Only the page of a full shop asks again by itself.
         const { start_url: _url, ...said } = c;
+        if (recordFirst?.ends) delete said.because;
         const shown = places?.length ? placeRows(places, read.gpu, undefined, read.count)
           : (cands ?? []).flatMap(row => placeRows(row.places ?? null, row.gpu_kind, undefined, row.gpu_count));
-        return { command: "check", data: { ...said, ...refused(why), ...noData(face), ...(keeps && { start_url: keeps }), next_step }, ...(next.length && { next }), ...(ifYes && { ifYes }), ...exitOf(why, next.length > 0 || !!ifYes),
+        return { command: "check", data: { ...said, ...refused(why), ...noData(face), ...(act.resume && { resume: act.resume }), ...(keeps && { start_url: keeps }), next_step }, ...(ifYes && { ifYes }), ...(next.length && { next }), ...exitOf(why, next.length > 0 || !!ifYes),
           text: [machineLine, workspaceLine, requestLine(revision), `${marks().going} Checked ${model} on ${card ?? candidateWords(ask.candidates)}. No order placed.`,
-            ...checkedLines(c.checked), ...rows(shown), fitHint(noSays(face), 80), ...kitLine(places, kitPayment(c)), keeps && `${KEEPS_SAY}\n${keeps}`, onOwn && fitHint(`${ownSay} ${OWN_OR_PERSONAL}`, 80),
+            ...checkedLines(c.checked), ...rows(shown), fitHint(noSays(face), 80), ...kitLine(places, kitPayment(c)), act.resume && `Resume: ${shellLine(act.resume, io)}`, keeps && `${KEEPS_SAY}\n${keeps}`, onOwn && fitHint(`${ownSay} ${OWN_OR_PERSONAL}`, 80),
             ...(ifYes ? [shellLine(ifYes, io)] : []), ...next.map(n => `Next: ${shellLine(n, io)}`)].filter(Boolean).join("\n") };
       }
       if (byPlace && !payerWaits) return placesAnswer({ ...c, ...lastAlone }, places, { model, folder: RECORD.folder(body), candidates: ask.candidates, ...(card && { card }), again: { gpu: again.gpu, count: again.count, ...retry, ...(word === "goal" && { preference: undefined }) }, io, head: [machineLine, workspaceLine, requestLine(revision)],
-        personal, theirs: theirs && ownRoadHere() ? { oursOpen: r.oursOpen === true } : null, counts, here: local?.count, lendOne: catalog?.lendOne, word, said: onGpus ? null : exact ?? (notYetWord !== null && (word === "load" || word === "engine" || word === "choice") ? { fact: notYetSay(notYetWord, read.why), step: asSentence(notYetStep(notYetWord, model, retry)) ?? "" } : null), noEngine: body.engine != null || body.engine_version != null, ...(cands && { fits: cands }), instead: RECORD.folder(body) ? null : instead, record: recordFirst, ...(face && act && { face: { no: face, act } }), stop, stopped: beside, full: beside && (sent?.start_stop === "shop_full" || sent?.start_stop === "engine_full_today"), pay, keeps });
+        personal, theirs, counts, here: local?.count, lendOne: catalog?.lendOne, word, said: onGpus ? null : exact ?? (notYetWord !== null && (word === "load" || word === "engine" || word === "choice") ? { fact: notYetSay(notYetWord, read.why), step: asSentence(notYetStep(notYetWord, model, retry)) ?? "" } : null), noEngine: body.engine != null || body.engine_version != null, ...(cands && { fits: cands }), instead: RECORD.folder(body) ? null : instead, record: recordFirst, ...(face && act && { face: { no: face, act } }), stop, stopped: beside, full: beside && (sent?.start_stop === "shop_full" || sent?.start_stop === "engine_full_today"), pay, keeps });
       const cardNote = selected?.asked?.says.join(" ") ?? (local && counts && !counts.includes(local.count) && counts.some(n => n < local.count)
         ? ownCountWords(counts, { here: local.count }) : undefined);
       if (cardNote && !selected?.asked) machineLine = [machineLine, fitHint(cardNote, 80)].filter(Boolean).join("\n");
@@ -11613,9 +12090,9 @@ export const REMOTE_COMMANDS: Command[] = [
       const folder = RECORD.folder(body);
       const lend = byTheirPage ? folder ? folderLine(spot, model, some?.choose ? gpuForm(some.choose) : some?.gpus) : lendLine(spot, some?.choose ? gpuForm(some.choose) : some?.gpus, model, revision ?? read.model_revision) : null;
       if (lend !== null && places) {
-        const memoryDiffers = !!catalog && !!local && otherMemoryHere(catalog, local);
-        const answer = ownCardAnswer({ ...c, ...facts, ...(here.own && { own_sizes_most: here.own, ...(saidSizes && { sizes: saidSizes }) }) }, places, { model, card: card!, count: ask.candidates[0]!.gpu_count ?? 1, spot: startSpot, target: ask.target, usual: kept["usual-load"], ...(here.most && { most: here.most }), ...(here.own && { own: here.own }), ...((texts => texts !== undefined && { texts })(takesText(r.body))), half: halfOpen, recorded: RECORD.took(body), ...(body.sizes ? { sizes: body.sizes as Size[] } : {}), again, io, head: [machineLine, workspaceLine, requestLine(revision)], connect: lend, body, some, already, stop: stopFirst(some?.gpus) }, memoryDiffers);
-        if (io.agentOrder?.described && typeof openPlace?.at_most_cents === "number") io.agentOrder.plainPage = { ...(memoryDiffers && { otherMemory: true as const }), at_most_cents: openPlace.at_most_cents, count: ask.candidates[0]!.gpu_count ?? 1, link: String((answer.data as { start_url: string }).start_url), card: card!, connect: lend, ...(some?.gpus && { gpus: some.gpus }), ...(revision && { revision }), ...(kitPayment(r.body) && { kit: kitPayment(r.body) }), fixed: fixedPart(r.body?.fixed_share, r.body?.no_fixed_part), until: priceUntil(read, r.body) };
+        const memoryDiffers = !!catalog && !!local && onNoList(catalog, gpuHere(catalog, local), local) === "memory";
+        const answer = ownCardAnswer({ ...c, ...facts, ...(here.own && { own_sizes_most: here.own, ...(saidSizes && { sizes: saidSizes }) }) }, places, { rule, rules: rules ?? undefined, model, card: card!, count: ask.candidates[0]!.gpu_count ?? 1, spot: startSpot, target: ask.target, usual: kept["usual-load"], ...(here.most && { most: here.most }), ...(here.own && { own: here.own }), ...((texts => texts !== undefined && { texts })(takesText(r.body))), half: halfOpen, recorded: RECORD.took(body), ...(body.sizes ? { sizes: body.sizes as Size[] } : {}), again, io, head: [machineLine, workspaceLine, requestLine(revision)], connect: lend, body, some, already, stop: stopFirst(some?.gpus) }, memoryDiffers);
+        if (io.agentOrder?.described && typeof openPlace?.at_most_cents === "number") io.agentOrder.plainPage = { ...(memoryDiffers && { otherMemory: true as const }), at_most_cents: openPlace.at_most_cents, count: ask.candidates[0]!.gpu_count ?? 1, kind: ask.candidates[0]!.gpu_kind, link: String((answer.data as { start_url: string }).start_url), card: card!, connect: lend, ...(some?.gpus && { gpus: some.gpus }), ...(revision && { revision }), ...(kitPayment(r.body) && { kit: kitPayment(r.body) }), fixed: fixedPart(r.body?.fixed_share, r.body?.no_fixed_part), until: priceUntil(read, r.body) };
         return answer;
       }
       // One word of RightNow's covers an engine too. Where the reason is not the GPU type, or may not be, no answer names it alone.
@@ -11638,15 +12115,15 @@ export const REMOTE_COMMANDS: Command[] = [
       const stands = eligible ? rule : undefined;
       const held = rules && stands ? [answersSay(rules, stands)] : [];
       // The rule that is named here goes with the next command, identical too: that command reads RightNow's list again, and the page has to open with this very one.
-      // Whoever named none gets the recommended one, so the ready line taken word for word never opens the page with a rule that we advise against.
       const typedThen = usualAt === kept["usual-load"] ? again : { ...again, "usual-load": undefined }, byItself = !wish && rules && stands ? { ...typedThen, answers: stands } : typedThen;
       // An open page with other settings stops nothing: the next command asks RightNow about it again before it prepares another one.
       const address = open && read.start_url ? wishedLink(withAnswers(startLink(read.start_url, read, ask.target, revision, usualAt, startSpot, kept["converted-copy-of"]), rule), body) : "";
-      const known = address && (arrived || !open!.waiting_for) && read.earlier?.state !== "payment_open"
+      const known = address && (arrived || read.earlier?.state !== "payment_open")
         ? openPages(session, again["workspace-id"], startAskDigest({ model, body, ask }, read, startSpot), open!.expires_utc) : [];
       // Only the page that RightNow means right now is known to be unpressed. An older one is asked about by the next command.
       const samePage = known.find(page => addressOf(page.link) === address && page.until_ms === Date.parse(open!.expires_utc)), openPage = known.length && !samePage && !arrived ? otherPage(known.at(-1)!, address) : null, pending = openPage ? null : open;
       if (openPage) c.open_page = openPage;
+      if (samePage) besideRenewal(copy => copy.hold("start", startRef(samePage.attempt), true, samePage.until_ms));
       // A kit that this workspace already has comes before a new run. It is said only where its own step can stand in `next`.
       const foundKit = read.earlier && kind !== null && !pending && !instead && !starting && again["workspace-id"]
         ? await kitAlready(session, { models: [model, read.model], kind, count: ask.candidates[0]!.gpu_count, revision, engine: body.engine, earlier, ...selection },
@@ -11678,13 +12155,17 @@ export const REMOTE_COMMANDS: Command[] = [
       if (pending) {
         delete c.start_url;
         c.step = null;
-        if (pending.waiting_for === "opening") {
-          // An agent of a new session has no wait of its own. The page that this computer kept has one, else the runs tell it.
+        if (pending.waiting_for) {
+          // The page that this computer kept has a wait of its own.
           const wait = samePage ? continueOrder(session, model, ...startPageAsk(body, byItself), true, read.start_url, samePage.attempt) : null;
+          const step = !wait ? openStartStep(pending) : pending.waiting_for === "opening" ? openingStep(pending.tries_until_utc, true)
+            : `${openStartStep(pending)} Keep waiting with next. It only reads this Start.`;
           return { command: "check",
-            data: { ...c, ...refused("open_start"), start_pending: pending, review_required: true, next_step: wait ? openingStep(pending.tries_until_utc, true) : openStartStep(pending) },
+            data: { ...c, ...refused("open_start"), start_pending: pending, review_required: true, next_step: step },
             text: [workspaceLine, requestLine(revision), pendingReviewText(pending)].filter(Boolean).join("\n"),
-            next: [wait ? io.json && io.entry !== "mcp" ? startWatch(wait) : wait : nextStep(["runs"], null, { workspace: again.workspace, "workspace-id": again["workspace-id"] })] };
+            // The payment arrived and the run opens: an agent of a new session finds it among the runs. Before that there is none to find.
+            ...(wait ? { next: [io.json && io.entry !== "mcp" ? startWatch(wait) : wait] }
+              : pending.waiting_for === "opening" && { next: [nextStep(["runs"], null, { workspace: again.workspace, "workspace-id": again["workspace-id"] })] }) };
         }
         if (payment) c.about_run = [payment];
         const limit = samePage ? startLimit(pending.expires_utc, priceUntil(read, r.body), read, startSpot, again["workspace-id"], ask.candidates[0]!.gpu_count, ask.candidates[0]!.gpu_kind) : "";
@@ -11694,7 +12175,7 @@ export const REMOTE_COMMANDS: Command[] = [
         if (samePage) {
           if (io.agentOrder && c.at_most_cents !== undefined) {
             c.before_yes = terms(true);
-            io.agentOrder.pageUntil = Math.min(Date.parse(pending.expires_utc), priceUntil(read, r.body));
+            pageDeadlines(io.agentOrder, pending.expires_utc, priceUntil(read, r.body));
           }
           const waitLine = continueOrder(session, model, ...startPageAsk(body, byItself), true, read.start_url, samePage.attempt);
           return { command: "check", data: { ...c, ...refused("open_start"), start_pending: pending, review_required: true, next_step: KNOWN_START_STEP }, text: lines.filter(Boolean).join("\n"),
@@ -11714,7 +12195,8 @@ export const REMOTE_COMMANDS: Command[] = [
       }
       // What RightNow names for this very ask stands in place of the reason's own step, whatever the reason. It is asked about with a check, never ordered.
       if (instead || starting) {
-        if (c.because) c.because = withCheck(c.because);
+        if (exact || notYet || (!closed && !hasNo(c.checked))) delete c.because;
+        else if (c.because) c.because = withCheck(c.because);
         const said = instead ? insteadWords(instead, gpuName, { noEngine: body.engine != null || body.engine_version != null, theirs: body.kind === "personal" || body.runs_on === "theirs" }) : openWords(starting!.gpu_kind!, starting!.gpu_count!, !starting!.places!.some(p => p.open && p.where === "ours"), gpuName) + (placeOf(starting!).own ? ` ${OWN_OR_PERSONAL}` : "");
         const step = checkOf(instead ? insteadAgain(instead) : { gpu: starting!.gpu_kind!, count: starting!.gpu_count!, ...placeOf(starting!) }), shut = starting ? "Start takes one GPU type and count." : NOT_THIS_SETUP;
         const why = read.why && read.why !== "unknown" ? CANNOT_RUN_WORDS[read.why] : "the run cannot start. The check did not confirm why";
@@ -11740,7 +12222,7 @@ export const REMOTE_COMMANDS: Command[] = [
       // Goals of their own say it better than the usual one, so the two never stand side by side.
       if (eligible && !c.focus && read.answers_with) c.goal_says = goalSays(body.preference, read.answers_with);
       if (eligible && kit) c.kit_payment = kit;
-      if (eligible && kit === "included" && coversSaid(r.body?.kit_covers)) c.kit_covers = r.body!.kit_covers as string;
+
       if (ask.yoursToday !== null && writesNoText(read)) throw noTextMeasured(folder ?? model, again, io, true, true);
       const browser = eligible && (read.start_open === true || r.body?.start_return === true);
       const startNeeds = !browser ? null : ask.candidates.length !== 1 ? "hardware"
@@ -11760,7 +12242,7 @@ export const REMOTE_COMMANDS: Command[] = [
       const takes = theirs ? ownTakes(c.card_hours, c.lent_press_by) : [];
       const computer = theirs ? [...takes, ...(some ? [someLook()] : []), ...lentShort, ...(lentShort.length ? lendLonger() : []),
         // On a computer that RightNow rents none like, a new version starts here first. No line says the other place beside it.
-        ...lengths, ...lentNeeds(), ...(r.weRent && (saidHere ? saidHere !== "theirs" : !(local && catalog?.firstHere)) ? [FIRST_THERE] : [])] : [];
+        ...lengths, ...lentNeeds(), ...(firstThere ? [FIRST_THERE] : [])] : [];
       if (eligible) c.about_run = [...before, ...(c.focus ? [c.focus.says] : []), ...(c.sizes ? [c.sizes.says] : c.measured_says ? [c.measured_says] : []), ...factsSaid(c), ...targets, ...held, ...(means.length ? [`${AT_MOST} ${means.join(" ")}`] : []), ...computer, ...aboutRun(ask.candidates, asked.heard ? asked.load! : callsAt, !!ask.target, several, kit, unsaid || (noText && saysSeveral(c.measured_says)), noText, there), ...(read.answers_with === "text" ? [TEXT_NOT_TESTED] : []), ...licenceLine, ...noGainReturns(r.body?.no_fixed_part === true ? undefined : r.body?.no_gain_returns_fixed)];
       // Facts specific to this run go into the Start question when it is asked.
       const onThisRun = [...lengths, ...targets, ...(c.sizes && c.sizes.measured !== "all" ? [c.sizes.says] : []), ...(c.sizes?.kit_says ? [c.sizes.kit_says] : []), ...factsSaid(c), ...(!usual || rules?.why ? [] : ruleThere ? several : unsaid ? [] : (c.about_run ?? []).filter(line => line.startsWith(WE_MEASURE))), ...licenceLine];
@@ -11784,8 +12266,8 @@ export const REMOTE_COMMANDS: Command[] = [
       // When the page follows without a question, the agent reads the time from about_run.
       const timeInQuestion = withFigures !== undefined || kitRun || before.length ? [...takes, ...lentShort] : [];
       const asks = startOnly && forStart && again["workspace-id"] ? startQuestion({ body, company: again.workspace && company, fit: cands?.length === 1 ? cands[0] : undefined, fitWords: cands?.length === 1 ? fitWords(cands[0]!) : "", atMostCents: c.at_most_cents, goal: read.answers_with && c.goal_says,
-        // A rule that nobody chose and that nothing explains is the page's to show. One that we put there in place of the standing one is said.
-        answers: wish || rules && (rules.why || !rules.offered.includes("identical") || stands !== rules.stands) ? stands : undefined, usualLoad: usualAt, calls: noText, why: [rules?.why, ...timeInQuestion, ...onThisRun].filter(Boolean).join(" ") || undefined, place: theirs && ownRoadHere() ? personal ? "personal" : "company" : onOwn ? "ours" : undefined, measured: withFigures !== undefined ? figures : null }) : null;
+        // The question names the same rule as the link, then any recommendation.
+        answers: stands, usualLoad: usualAt, calls: noText, why: [rules?.why, rules?.recommended && `RightNow recommends --answers ${rules.recommended}.`, ...timeInQuestion, ...onThisRun].filter(Boolean).join(" ") || undefined, place: theirs && ownRoadHere() ? personal ? "personal" : "company" : onOwn ? "ours" : undefined, measured: withFigures !== undefined ? figures : null }) : null;
       // Their own figures go to the page only behind the question that says so, and only where somebody is shown it.
       const figuresShown = asks !== null && withFigures !== undefined, handed = figuresShown ? withFigures : hand(null, asks !== null || !!io.noQuestion || personsScreen());
       const checkedHere = startOnly && theirs && !io.agentOrder && (!!checkedGpu || BOARD_HERE.has(p));
@@ -11799,7 +12281,8 @@ export const REMOTE_COMMANDS: Command[] = [
       if (rules?.next_step) c.answers = { ...rules, ...askRule(rules.offered, rules.stands, rules.recommended, ANSWER_RULES.find(r => r === next[0]?.arguments.answers)) };
       // A run RightNow does not start: its reason on a line of its own, said once, and nothing asked.
       const underNo = hasNo(c.checked) && (noRun || closed);
-      const because = underNo && noRun && !exact && !otherCount.length && (!notYetWord || notYetWord === "unknown") ? c.because : null;
+      const because = !c.open_order_id && !exact && !otherCount.length && ((closed && !noRun) || (underNo && noRun && (!notYetWord || notYetWord === "unknown"))) ? c.because : null;
+      if (!because) delete c.because;
       const reason = !notYet ? [] : exact ? [`${exact.fact} No order was placed.`] : [because?.says ?? notYetSay(notYetWord, read.why)];
       const extra = underNo ? pricing : [...pricing, ...reason, ...otherCount];
       // A person reads the same next step as the agent: the very order next names, every flag of the check kept. A reason
@@ -11884,7 +12367,7 @@ export const REMOTE_COMMANDS: Command[] = [
             : "Confirm the workspace and GPUs on the page. Stop if either differs.",
           "Next: continue this run at " + link].filter(Boolean).join("\n")
         : generic ? "Check the default workspace and GPU settings first.\nNext: continue this run at " +
-          startLink(NEW_RUN_PAGE, { ...read, gpu: null, count: null }, null)
+          startLink(NEW_RUN_PAGE, { ...read, gpu: null, count: null }, null, undefined, undefined, startSpot)
         : available && !again["workspace-id"] ? resolveWorkspace
         : pricePage ? "No workspace Start link was confirmed. Keep the original settings and check the workspace before continuing." : null;
       // Show the open ID for confirmation without an executable suggestion.
@@ -11904,7 +12387,7 @@ export const REMOTE_COMMANDS: Command[] = [
       const elsewhere = ownCheck && homeCheck && `${ownSay}\nCheck it for your company:\n  ${shellLine(ownCheck, io)}\nOr for your own use on your own computer:\n  ${shellLine(homeCheck, io)}`;
       const action = [elsewhere, takeKit, takeKit && step ? `Or a new run. ${start!.replace(/^Next: /m, "New run: ")}` : start].filter(Boolean).join("\n");
       const checkLater = keeps ? checkOf({}) : null;
-      const answer = [machineLine, workspaceLine, requestLine(revision), text, action, keeps && KEEPS_SAY, keeps, checkLater && `Next: ${shellLine(checkLater, io)}`].filter(Boolean).join("\n");
+      const answer = [machineLine, workspaceLine, requestLine(revision), text, action, keeps && KEEPS_SAY, keeps, checkLater && `Resume: ${shellLine(checkLater, io)}`].filter(Boolean).join("\n");
       // The terminal has its own rows. In JSON keep a fact in the question itself when the person must read it there.
       // The one page of `rightnow prepare` never shows this question, so there the check keeps every sentence.
       if (!io.agentOrder && question && c.before_start && question.includes(c.before_start)) delete c.before_start;
@@ -11917,13 +12400,13 @@ export const REMOTE_COMMANDS: Command[] = [
       const said = startNeeds === "hardware" ? "Start takes one GPU type and count. Ask the person which one, and run the check in next for it."
         : startNeeds === "target" ? "Ask the person for a target: milliseconds per token after the first, and how many requests run at once. Then check again with target-ms and at-load added and every other setting kept."
         : payerNext || payerLink ? `${payerNext ? PAYER_ASK_STEP : PAYER_LINK_STEP}${c.payer_waits ? " Tell them data.payer_waits beside the link." : ""}${last ? ` ${LAST_BESIDE}` : ""}`
-        : lighter ? `${leavesOut!.said} If that is fine for the person, run next. It checks the same setup without ${left}.`
+        : lighter ? `${leavesOut!.said} Ask before sending a check without ${left}.`
         // The private link is in data.start_url, and the model name is untrusted text an agent already holds.
         : (ownStep?.split("\n").filter(line => line !== link).map(line => line.trim()).join(" ") ?? otherCount[0])?.replaceAll(model, "this model");
       if (because) c.next_step = becauseStep(because);
       else if (!exact && read.reach === "cannot_run" && read.why == null && read.declined_reason === "model_unreadable") c.next_step = UNREAD_MODEL_STEP;
       else if (!exact && (read.why === "private_model" || read.not_yet === "internal") && !read.open_order_id) c.next_step = MODEL_STEP;
-      else if (exact) c.next_step = [exact.fact, exact.step, ...(word === "goal" && exact.again ? ["Ask whether that is fine, and only then run next."] : []), ...(ownStep?.split("\n").slice(1) ?? otherCount.slice(1))].join(" ").replaceAll(model, "this model");
+      else if (exact) c.next_step = [exact.fact, exact.step, ...(word === "goal" && exact.again ? [THAT_CHECK_STEP] : []), ...(ownStep?.split("\n").slice(1) ?? otherCount.slice(1))].join(" ").replaceAll(model, "this model");
       // The fact comes with the step: a bare word such as "architecture" was explained to a person by a guess.
       else if (!next.length && notYet) c.next_step = [notYetSay(notYetWord, read.why), said].filter(Boolean).join(" ").replaceAll(model, "this model");
       // A stop says why beside its time: a time alone was told to a person as a pause that nobody explains.
@@ -11932,7 +12415,7 @@ export const REMOTE_COMMANDS: Command[] = [
       if (ways) c.next_step = payAgent(stop!, pay !== null);
       if (goingRuns) c.next_step = goingStep(!!ownCheck || !!kitRun);
       // Closed is the other place alone, and the way on is theirs.
-      if (closed && ownCheck) c.next_step = `${ownSay} Tell the person, and with their yes run next: it is ${THEIR_CHECK} On GPUs that RightNow rents: ${c.next_step ?? "no run starts today."}`;
+      if (closed && ownCheck) c.next_step = `${ownSay} Tell the person. Ask before sending ${THEIR_CHECK} On GPUs that RightNow rents: ${c.next_step ?? "no run starts today."}`;
       // How many go in one call is asked once, before any page that a run starts from. On their own GPUs it is one, and that is said.
       if (noText && (pay || link || payerLink || payerNext || (next.length > 0 && !unresolved)))
         c.next_step = [...(RECORD.took(body) ? [recordedStep] : [!body.sizes && asked.load === undefined && (here.own ? ownCallQuestion(kept["usual-load"], false, takesText(r.body)) : theirs && !here.most ? oneOnOwnStep(kept["usual-load"]) : callQuestion(mostSizes)), PYTHON_ASK]), halfOpen && HALF_STEP, c.next_step].filter(Boolean).join(" ");
@@ -11940,11 +12423,12 @@ export const REMOTE_COMMANDS: Command[] = [
       // What the text shows as the next check stands in next too, whole. An order's own next step is never one of these.
       if (keeps) {
         c.start_url = keeps;
+        if (checkLater) c.resume = checkLater;
         c.next_step = [c.next_step, KEEPS_STEP, last && LAST_BESIDE, CHECK_PLACE].filter(Boolean).join(" ");
       }
-      const leads = [...(kitRun ? [kitRun.step] : []), ...(next.length ? next : checkLater ? [checkLater] : payerNext ? [payerNext] : pairs.length ? pairs : exact?.again ? [checkOf(exact.again)] : lighter ? [lighter] : ownCheck ? [ownCheck] : [])];
+      const leads = [...(kitRun ? [kitRun.step] : []), ...(next.length ? next : payerNext ? [payerNext] : pairs.length ? pairs : exact?.again ? [checkOf(exact.again)] : lighter ? [lighter] : ownCheck ? [ownCheck] : [])];
       // While the question stands nothing is to be run: a yes to it is a yes to the page alone, and with a kit "kit" is the other answer.
-      const waiting = question !== null && c.next_step !== THEIR_PAGE_NEXT, ifYes = waiting ? next[0] : payerNext && leads.includes(payerNext) ? payerNext : question !== null ? null : undefined;
+      const waiting = question !== null && !inAbout, ifYes = waiting ? next[0] : payerNext && leads.includes(payerNext) ? payerNext : question !== null ? null : undefined;
       if (waiting && kitRun) c.if_kit = asTask(kitRun.step);
       if (c.next_step) c.next_step = asNamed(kitRun ? `${c.if_kit ? "data.if_kit" : `The ${leads.length > 1 || goingRuns ? "first " : ""}command in next`} gets the kit that this workspace already has. About a new run: ${c.next_step}` : c.next_step, revision);
       const why: CheckReason | null = noRun ? word ?? "unknown" : closed ? "shop" : lighter ? ("engine" in leavesOut!.without ? "engine" : "choice")
@@ -11957,8 +12441,8 @@ export const REMOTE_COMMANDS: Command[] = [
         : available && !plain && !again["workspace-id"] ? { ...c, ...decided, review_required: true, workspace_help: resolveWorkspace }
         : closed || reviewRevision || reviewBrowser || privateReview || pricePage ? { ...c, ...decided, ...(payerLink && { payer_link: payerLink }), review_required: true }
         : leftOut && step && !figuresShown ? { ...c, ...decided, start_review: leftOut } : { ...c, ...decided },
-        text: answer, ...(cardNote && { cardNote }), ...(leads.length || goingRuns ? { next: [...leads, ...(goingRuns ? [goingRuns] : [])] } : {}), ...(ifYes !== undefined && { ifYes }), ...exitOf(why, leads.length > 0) };
-    })))))))),
+        text: answer, ...(cardNote && { cardNote }), ...((leads.length || goingRuns) && { next: [...leads, ...(goingRuns ? [goingRuns] : [])] }), ...(ifYes !== undefined && { ifYes }), ...exitOf(why, leads.length > 0) };
+    })))))),
   },
   {
     words: ["withdraw"],
@@ -11994,6 +12478,8 @@ export const REMOTE_COMMANDS: Command[] = [
       // Only the person's terminal reaches the question. JSON and agents get the page above.
       const no = await withdrawAsked(session, id, io, workspace, sameSignIn);
       if (no !== null) return no;
+      // The workspace that the question named, once more at the yes. One that RightNow never confirmed keeps nobody from withdrawing.
+      if (workspace.read["workspace-id"]) await modelWorkspace(session, workspace.read.workspace ?? pin, workspace.read["workspace-id"], io.signal, sameSignIn, "No withdrawal was sent.");
       let r: { body: Record<string, unknown> | null };
       try {
         // The person's own send carries the key of this run in this workspace: sent again after a lost answer, RightNow
@@ -12025,14 +12511,15 @@ export const REMOTE_COMMANDS: Command[] = [
       only(p, ["workspace", "workspace-id"]);
       const pin = pinOf(p), typed = endId(p), expected = expectedWorkspace(p);
       // The newest run, or the first part of an ID, is looked for in the workspace of the sign-in. Where another one was named, nothing is looked for.
-      if ((pin || expected) && isRunPart(typed) && !(typed === LAST_RUN && !personHere(io, process.env)) && !kitKeySet(process.env)) await modelWorkspace(await current(), pin, expected, io.signal, undefined, "Nothing was sent.");
+      if ((pin || expected) && isRunPart(typed) && !(typed === LAST_RUN && !personHere(io, process.env)) && !kitKeySet(process.env)) await modelWorkspace(await current(), pin, expected, io.signal, undefined, "No run was looked for.");
       const id = await wholeRunId(typed, io, true);
       // Whoever wants to stop a run hears first whether there is one to stop, in a shell and over MCP alike.
       const seen = await runToEnd(p, id, "stop", io.signal);
-      // A stop is the run page's alone: RightNow takes no stop from a terminal, so nothing is asked or sent, for any
+      // A stop is the run page's alone: RightNow takes no stop from a terminal, so no stop is sent, for any
       // caller. The person's own terminal gets the same page as an agent does.
       if (seen === null) throw stopOnPage(id, pin, expected);
       if (seen.run === "none") throw noRunHere(seen.scope);
+      const checked = seen.scope["workspace-id"];
       const d = seen.run, about = { id, state: d.state, ...(d.end_name !== undefined ? { end_name: d.end_name } : {}), run_url: d.run_url };
       // The wait after this answer looks in the workspace that this read was made in.
       const goesOn = (): Next => orderFollowups(id, seen.scope)(() => runUntilDone(id));
@@ -12049,6 +12536,11 @@ export const REMOTE_COMMANDS: Command[] = [
       };
       if (goingWords(d) === "stopping" && !d.kit_waits) return stopping(d);
       const made = (kit: RunData): Result => {
+        if ((kit[KIT_WHERE] ?? kit.runs_on) === "theirs") {
+          const waits = kit.kit_waits?.line ?? (ownSay(kit).join(" ") || KIT_ONCE_MORE);
+          const text = `There is no Stop on the run page now. ${waits}${typeof OWN_ROAD_LEFT_OUT === "undefined" ? " Interrupting rightnow connect can still interrupt a last start on your computer and leave you without the kit." : ""}`;
+          return { command: "stop", data: { ...about, over: false, kit: "last_start", ...(kit.kit_waits && { kit_waits: kit.kit_waits }), next_step: text }, text, next: [goesOn()] };
+        }
         if (kit.kit_waits?.for === "last_start") {
           const text = "The work is done. A Stop changes nothing now.";
           return { command: "stop", data: { ...about, over: false, kit: "last_start", kit_waits: kit.kit_waits, next_step: text }, text, next: [goesOn()] };
@@ -12060,17 +12552,17 @@ export const REMOTE_COMMANDS: Command[] = [
       if (kitMade(d) || d.kit_waits?.for === "last_start") return made(d);
       if (paidInLine(d) && d.may_cancel === false) {
         // The run goes on, so whoever asked for a stop never reads this as done.
-        throw new CliError("run_not_running", `${standsPaid(d)}, so there is nothing to stop yet. Nothing was sent.`, "refused", `Once it works, its page shows Stop run: ${d.run_url}`, { next: [goesOn()], data: { ...about, over: false, may_cancel: false } });
+        throw new CliError("run_not_running", `${standsPaid(d)}, so there is nothing to stop yet. No stop request was sent.`, "refused", `Once it works, its page shows Stop run: ${d.run_url}`, { next: [goesOn()], data: { ...about, over: false, may_cancel: false } });
       }
-      if (paidInLine(d) || paidForMachine(d)) throw endInLine(d, id, endWait(id, pin, expected), "stop");
-      if (beforePayment(d)) throw withdrawOnPage("This run is not paid yet, so there is nothing to stop and nothing was sent.", id, d.run_url, endWait(id, pin, expected));
+      if (paidInLine(d) || paidForMachine(d)) throw endInLine(d, id, endWait(id, pin, checked), "stop");
+      if (beforePayment(d)) throw withdrawOnPage("This run is not paid yet, so there is nothing to stop and no stop request was sent.", id, d.run_url, endWait(id, pin, checked));
       const page = await seen.page?.();
       if (page?.kit_waits?.for === "last_start") return made(page);
       if (page && goingWords(page) === "stopping") return stopping(page);
       if (page && kitMade(page)) return made(page);
       if (goingWords(d) === "stopping") return stopping(d);
       const charge = [stopNote(page?.live), packingStop(page ?? d, true)].filter(Boolean).join(" ") || null;
-      throw stopOnPage(id, pin, expected, d.run_url, charge !== null && page?.runs_on ? onOwnMachine(charge) : charge);
+      throw stopOnPage(id, pin, checked, d.run_url, charge !== null && page?.runs_on ? onOwnMachine(charge) : charge);
     },
   },
   {
@@ -12113,6 +12605,7 @@ export const REMOTE_COMMANDS: Command[] = [
       // Newer runs can push the place where this list goes on to an older page. The cursor takes it along.
       const older = cursor && from?.id && !onPage.length ? cutCursor(cursor, from.id, from.at) : cursor;
       const id = verified ?? checkedWorkspaceId(session.creds.workspace?.id);
+      if (id) noteWorkspace(id, slug);
       /** The answer with the first `count` of them. The cursor and the step go on at the first one that it leaves out. */
       const listOf = (count: number) => {
         const shown = new Set(matched.slice(0, count)), left = matched.slice(count), unfinished = left.filter(x => !runOver(x)).length;
@@ -12176,7 +12669,7 @@ export const REMOTE_COMMANDS: Command[] = [
   },
   {
     words: ["run"],
-    summary: "Show one run's GPUs, state, measurements, kit and page. --wait returns changed for a state, kit, trace or result change. For an outcome use --wait --until done. Read data.outcome before interpreting the exit code. For a ready kit, use kit pull or deploy on the intended Linux GPU machine. Keep --no-send unless sharing is approved.",
+    summary: "Show one run's GPUs, state, measurements, kit and page. --wait returns changed for a state, kit, trace or result change. For an outcome use --until done. Read data.outcome before interpreting the exit code. For a ready kit, use kit pull or deploy on the intended Linux GPU machine. Keep --no-send unless sharing is approved.",
     params: [
       { name: "id", type: "string", positional: true, required: true, description: "The run id, its first 8 characters, or last for the newest run." },
       ...READ_WORKSPACE_PARAMS,
@@ -12196,12 +12689,12 @@ export const REMOTE_COMMANDS: Command[] = [
       { name: NEWS_EXIT, type: "string", generated: true, mcp: false, enum: ["0"], description: "With wait and until done, exit 0 on gpu_started, first_faster and news. Read data.outcome. Other exits stay unchanged. Keep this option from next." },
       { name: "watch", type: "boolean", mcp: false, description: "Follow the run and kit without buying anything. Human output leads with the measured result. Shows the page, changes, stages and one link per owner decision. Reconnects after drops. If retryable, next repeats the watch. Ctrl-C leaves the run going and exits 130. Exit 0 for a ready or verified kit, 3 for no gain, 1 for failure. Exit 9 for an ended run, no kit or unknown ending. Over MCP use --wait --until done." },
       { name: "open", type: "boolean", mcp: false, description: "Open the run's page in this computer's browser, from your own shell only. The page is printed either way. Not with --json and not over MCP." },
-      { name: "until", type: "string", enum: ["done"], description: "With --wait, follow until completion, Start, payment or timeout. Read error.code on failure. Interpret exits only with data.outcome. 0 kit_ready or verified, 3 no_gain, 1 failed, 9 ended or still. For still, show the page and stop. 6 payment may mean Start or clearing. Never ask for a second payment. 7 timeout, 130 stopped. During review continue only an approved settlement read. For timeout or no outcome, require data.settled false. Also require a settling step or data.kit_not_taken true. Resume only the unchanged wait in next for the same confirmed run and workspace. JSON also pauses for gpu_started, first_faster or news with 7, or 0 with --news-exit 0. Stage updates come at most once every 15 minutes. Say data.say word for word and run next." },
+      { name: "until", type: "string", enum: ["done"], description: "Wait for completion, Start, payment or timeout. Read error.code on failure. Interpret exits only with data.outcome. 0 kit_ready or verified, 3 no_gain, 1 failed, 9 ended or still. For still, show the page and stop. 6 payment may mean Start or clearing. Never ask for a second payment. 7 timeout, 130 stopped. During review continue only an approved settlement read. For timeout or no outcome, require data.settled false. Also require a settling step or data.kit_not_taken true. Resume only the unchanged wait in next for the same confirmed run and workspace. JSON also pauses for gpu_started, first_faster or news with 7, or 0 with --news-exit 0. Stage updates come at most once every 15 minutes. Say data.say word for word and run next." },
     ],
     booleans: ["all", "wait", "watch", "open", "status-only", "agent-config"],
     short: { w: "wait" },
     readOnly: true,
-    run: inShort(resumableRead(async (p, io) => {
+    run: inShort(resumableRead((p, io) => watchReads<Result>(bool(p, "watch") || bool(p, "wait"), async () => {
       only(p, ["all", "wait", "timeout", "until", "watch", "open", "workspace", "workspace-id", "run-page-sha256", "status-only", "revision", "run-model-sha256", "run-settings", "save-resume", "question-shown", "told", "heard", "news-cursor", NEWS_EXIT]);
       const shownQuestion = str(p, "question-shown");
       if (shownQuestion !== undefined && (!bool(p, "wait") || !isQuestionId(shownQuestion))) throw usage("--question-shown goes with --wait and takes the ID from the wait before it.", "Run the returned next as it is.");
@@ -12216,8 +12709,26 @@ export const REMOTE_COMMANDS: Command[] = [
       if (statusOnly && ["wait", "timeout", "until", "watch", "open"].some(flag => p.flags.has(flag))) {
         throw usage("Use --status-only without --wait, --timeout, --until, --watch or --open.");
       }
-      const id = await wholeRunId(runId(p, 1, true), io);
-      const waits = bool(p, "wait");
+      const typed = runId(p, 1, true), waits = bool(p, "wait"), watch = bool(p, "watch");
+      const until = str(p, "until");
+      if (watch && (waits || until !== undefined || p.flags.has("timeout"))) {
+        throw usage("--watch follows the run and its kit, so it goes with no --wait, --until or --timeout.", p.flags.has("timeout")
+          ? "Keep the original --timeout, run ID and workspace. For a bounded wait, use --wait without --watch."
+          : `Follow the run: ${nextLine(runWatch(typed))}`);
+      }
+      // A wait for the run's end lasts as long as a run does (hours, its queue included); a wait for one move stays short.
+      const timeout = num(p, "timeout", 1, until === "done" ? UNTIL_DONE_MAX_S : 3600);
+      if (until !== undefined && until !== "done") throw usage("--until takes done.", `Wait until the run is done: ${nextLine(waitAgain(typed, true, timeout))}`);
+      if (until !== undefined && !waits) throw usage("--until done cannot disable --wait.", `Wait until the run is done: ${nextLine(waitAgain(typed, true, timeout))}`);
+      if (timeout !== undefined && !waits) throw usage("--timeout goes with --wait or --until done.", `Wait on the run: ${nextLine(waitAgain(typed, false, timeout))}`);
+      const mono = monoOf(realClock), started = mono();
+      const end = waits && io.waitCapS !== undefined ? started + io.waitCapS * 1000 : null;
+      const budget = timeout !== undefined ? Math.min(started + timeout * 1000, end ?? Infinity) : end;
+      // Until a lookup succeeds only the original selection is known. Keep the same checks and timeout on either retry.
+      const remember = (id: string) => rememberRead(() => waits ? waitAgain(id, until !== undefined, timeout, shownQuestion, toldBefore, heardBefore, cursorBefore)
+        : nextStep(["run"], { name: "id", value: id }, statusOnly ? { "status-only": true } : {}), nextLine);
+      const id = await wholeRunId(typed, io, false, watch, budget !== null && isRunPart(typed) ? { end: budget, again: remember(typed) } : undefined);
+      checkRunFiles(id, observedSettings(id), undefined);
       // The run's page in the person's own browser: their own shell only, never for an agent or over MCP. Only a page
       // RightNow named for this run opens (openRunPage), and the page is printed whatever opens.
       const open = bool(p, "open");
@@ -12225,42 +12736,29 @@ export const REMOTE_COMMANDS: Command[] = [
       const openPage = (d: RunData, s: Session): void => {
         if (open && !io.signal?.aborted) openRunPage(d.run_url, id, s.base);
       };
-      if (bool(p, "watch")) {
-        if (waits || str(p, "until") !== undefined || p.flags.has("timeout")) {
-          throw usage("--watch follows the run and its kit, so it goes with no --wait, --until or --timeout.", p.flags.has("timeout")
-            ? "Keep the original --timeout, run ID and workspace. For a bounded wait, use --wait without --watch."
-            : `Follow the run: ${nextLine(runWatch(id))}`);
-        }
+      if (watch) {
         if (io.waitCapS !== undefined) throw usage("--watch is not a tool call: one call over MCP waits a bounded time.", `Over MCP, follow a run with: ${nextLine(runUntilDone(id))}`);
-        rememberRead(() => runWatch(id), nextLine);
+        const again = rememberRead(() => runWatch(id), nextLine);
         const session = await current();
+        const until = saidHere(io) ? Infinity : monoOf(realClock)() + RECONNECT_GIVE_UP_MS;
+        const opening = openingWatch(io, line => live(io) ? io.err(line) : io.out(`${stamp(realClock.now())}  ${line}`));
         let first: RunData;
         try {
-          first = await readForAction(session, id, { signal: io.signal, opening: open });
+          const read = await opening.read(() => firstRead({ session, id, until, again, signal: io.signal, opening: open, detail: resumedRun(p), watch: true, onLost: opening.lost }));
+          first = read.first;
+          opening.back();
         } catch (e) {
           if (isRunMismatch(e)) throw e;
           if (io.signal?.aborted) return stoppedWatch(id, null, marks(), io);
           // RightNow not reached, or a sign-in to make first: the same watch follows the run once it can.
-          throw e instanceof CliError && (e.exit === "network" || e.exit === "auth") ? watchEnds(e, id) : e;
+          throw e instanceof CliError && (e.exit === "network" || e.exit === "auth") ? watchEnds(e, runWatch(id)) : e;
         }
+        if (confirmResume(p)) io.err(resumeLine(first));
+        else if (!unreadRun(first) && !reviewResultOnly(first)) offerResume(p, id, io);
         openPage(first, session);
         return watchRun({ session, id, first: await withLastStart(session, first, null, io.signal), io });
       }
-      const until = str(p, "until");
-      // A wait for the run's end lasts as long as a run does (hours, its queue included); a wait for one move stays short.
-      const timeout = num(p, "timeout", 1, until === "done" ? UNTIL_DONE_MAX_S : 3600);
-      if (until !== undefined && until !== "done") throw usage("--until takes done.", `Wait until the run is done: ${nextLine(waitAgain(id, true, timeout))}`);
-      if (until !== undefined && !waits) throw usage("--until goes with --wait.", `Wait until the run is done: ${nextLine(waitAgain(id, true, timeout))}`);
-      if (timeout !== undefined && !waits) throw usage("--timeout goes with --wait.", `Wait on the run: ${nextLine(waitAgain(id, false, timeout))}`);
-      // Keep explicit short waits too. Otherwise the next MCP call can take the default 50 seconds.
-      const again = rememberRead(() => waits ? waitAgain(id, until !== undefined, timeout, shownQuestion, toldBefore, heardBefore, cursorBefore)
-        : nextStep(["run"], { name: "id", value: id }, statusOnly ? { "status-only": true } : {}), nextLine);
-      // Over MCP a wait ends by io.waitCapS as one whole call: the sign-in check and the first read count, and the wait
-      // gets the time left. A first read that is not back by then is cancelled, and the same wait is named again. In a
-      // terminal a Ctrl-C cancels it.
-      const mono = monoOf(realClock);
-      const started = mono();
-      const end = waits && io.waitCapS !== undefined ? started + io.waitCapS * 1000 : null;
+      const again = remember(id);
       // The wait of an agent in a shell, where nobody typed a limit. A script that names --told first_faster alone goes on in one piece.
       const quietScript = toldBefore === "first_faster" && heardBefore === undefined && cursorBefore === undefined;
       const ownLimit = timeout === undefined && until !== undefined && io.json && io.entry !== "mcp" && !quietScript;
@@ -12268,7 +12766,6 @@ export const REMOTE_COMMANDS: Command[] = [
       // Both interfaces spend one explicit timeout, including a successful first
       // read. The host cap can shorten it. Keep the cap separate for retry reporting.
       const waitEnd = started + waitS * 1000;
-      const budget = waits && timeout !== undefined ? Math.min(waitEnd, end ?? Infinity) : end;
       // A tool can report the reads already in this wait. Never send the run,
       // page, event text or error, and never change the reader's retry delay.
       const progress = waits && io.entry === "mcp" ? io.onEvent : undefined;
@@ -12278,7 +12775,10 @@ export const REMOTE_COMMANDS: Command[] = [
       const interrupted = (e?: CliError) => {
         failures++;
         progress?.({ event: "reconnecting", attempt: failures });
-        if (tells && failures === 1) event(io, { event: "reconnecting", attempt: 1, say: `RightNow could not be read just now. Trying again.${known ? " The run goes on." : ""}` });
+        // An agent and a person hear of an outage once, and again only of a pause of more than two minutes that RightNow named.
+        const wait = (askedS(e) ?? 0) > 120 ? waitUntil(e) : undefined;
+        if (tells && (failures === 1 || wait)) event(io, { event: "reconnecting", attempt: failures, say: wait ?? `RightNow could not be read just now. Trying again.${known ? " The run goes on." : ""}` });
+        if (wait && known && !io.json) io.err(wait);
         // Once in an outage, also where the line was gone before: the person can sign in to that network, and nothing else is to do.
         if (tells && known && !waySaid && inTheWay(e)) { waySaid = true; event(io, { event: "network_in_the_way", say: `${IN_THE_WAY} The run goes on, and this wait too for an hour. They can sign in to the network, or use another one.` }); }
         return undefined;
@@ -12345,6 +12845,7 @@ export const REMOTE_COMMANDS: Command[] = [
       if (!waits) {
         await checkOwnStarts(session, first, io.signal);
         // The one-shot read has checked detail before opening the browser.
+        const saved = confirmResume(p);
         openPage(first, session);
         const here = io.servesKits !== false;
         // A plain read can identify a known ending without understanding a new step.
@@ -12358,8 +12859,10 @@ export const REMOTE_COMMANDS: Command[] = [
               "For update instructions, run", "rightnow version --human"].join("\n"),
           }
           : runResultOf(first, runText(first, here, session.fixed, width), here, checkedFollow(first, p), session.fixed);
+        if (saved) return { ...result, text: resumeLine(first) + "\n" + result.text };
         return saveConfirmedRun(p, session, id, result, io);
       }
+      if (!unreadRun(first)) offerResume(p, id, io);
       openPage(first, session);
       const left = budget === null ? Infinity : Math.max(0, (budget - mono()) / 1000);
       // A first read that had to be read again took its time out of the wait's (with a budget, left already holds it).
@@ -12388,6 +12891,8 @@ export const REMOTE_COMMANDS: Command[] = [
       // again on it (a new session) never sits silent until its time is up. The wait then goes on without saying it again.
       if (unpaid(first)) event(io, { event: "run_waits_on_person", action: "pay", link: ownerPage(first), ...beforeFunding(first) });
       const stages = until !== undefined && status.on ? stageList(m) : null;
+      // A quiet terminal keeps the usual poll schedule and prints only changes in the pages it already reads.
+      const quietStages = until !== undefined && live(io) && quietOn() ? stageList(m) : null;
       // An MCP server can outlive the current sign-in. Resume only within the same known workspace.
       const workspaceId = readWorkspaceId() ?? checkedWorkspaceId(session.creds.workspace.id);
       const feedKey = workspaceId ? `${session.base} ${workspaceId} ${id}` : null;
@@ -12481,6 +12986,7 @@ export const REMOTE_COMMANDS: Command[] = [
             if (backInLine(last, d)) {
               news?.stage(null);
               stages?.reset();
+              quietStages?.reset();
               figures.forget();
               stageSaid = stepSaid = undefined;
               if (status.on) sayBackInLine(say, m);
@@ -12506,6 +13012,12 @@ export const REMOTE_COMMANDS: Command[] = [
           } : {}),
           // An agent that waits in the background hears each stage once.
           ...(tells && !stages ? { onEvents: newStage } : {}),
+          ...(quietStages ? { onEvents: (rows: RunEvent[], page: Attempt) => {
+            if (!quietStages.add(rows, page)) return;
+            for (const done of quietStages.finished(false)) say(done.line);
+            const step = quietStages.going();
+            if (step) say(step.line);
+          } } : {}),
           // A person's terminal reads the events at once, so the live line names the stage under way from the start.
           ...(stages ? {
             onEvents: (rows: RunEvent[], page: Attempt) => {
@@ -12558,7 +13070,10 @@ export const REMOTE_COMMANDS: Command[] = [
           // access within the same deadline even in a short agent wait.
           const needsResult = atResult(w.data) && (w.data.one_job?.target || deliveryLocked(w.data) ||
             previouslyVerified(w.data) || (gain && w.data.step?.code === "sale_not_open"));
-          const measured = !w.data.under_review && (needsResult || (remaining > 1_000 && (missingStock || gain)));
+          // A settled Stop can still return settings in the detail, without an agent_end or a best measurement.
+          const stoppedHere = w.data.runs_on === "theirs" && w.data.end_name === "stopped" && endedKind(w.data) === "stopped" &&
+            !underReview(w.data) && !kitOnHold(w.data);
+          const measured = !w.data.under_review && (needsResult || (remaining > 1_000 && (missingStock || gain || stoppedHere)));
           if ((!ambiguous && !stock && !measured) || io.signal?.aborted) return w;
           const ms = Math.min(1_000, remaining);
           if (ms <= 0) return w;
@@ -12585,7 +13100,7 @@ export const REMOTE_COMMANDS: Command[] = [
       if (pendingKitDetail(first)) say(watchLine(final.data, m, true));
       const told = toldNow(w), saidTo = said.at(-1)?.n ?? heard;
       return waitedResult(final, until !== undefined, { viewed: saidHere(io), report: saidHere(io) ? report : undefined, timeout, here: io.servesKits !== false, fixed: session.fixed, told, cursor: news?.cursor(w.news, w.news !== undefined || atWork !== undefined, told === NEED_TOLD, w.silent), saidTo, newsWell });
-    })),
+    }))),
   },
   kitPullCommand(),
 ];
@@ -12659,7 +13174,7 @@ export function kitPullCommand(d: { keys?: Readonly<Record<string, string>>; ses
       { name: "dir", type: "string", description: "Download into this folder (default: the current folder). Use data.kit_dir for this exact kit and data.home for updates when available." },
       { name: "gpu", type: "string", description: "The GPU type whose kit to pull, one kit per GPU type (default: the run's best fit)." },
       EXPECT_KIT_PARAM,
-      { name: "refresh", type: "boolean", description: "Ask RightNow for the current kit even with a checked local copy. Workspace checks and keys for servers always ask. Kit downloads cannot use a local profile." },
+      { name: "refresh", type: "boolean", description: "Ask RightNow for the current kit even with a checked local copy. Workspace checks and keys for servers always ask." },
       { name: "post", type: "boolean", description: "Send RightNow the error code for a refused kit. Incompatible with --no-send, --workspace and --workspace-id." },
       { name: "no-send", type: "boolean", description: "The default: an error code stays here. The kit can still download." },
       ...DOWNLOAD_WORKSPACE_PARAMS,
@@ -12668,7 +13183,7 @@ export function kitPullCommand(d: { keys?: Readonly<Record<string, string>>; ses
     booleans: ["post", "no-send", "refresh", SHARED_PARAM.name],
     readOnly: false,
     run: downloadCommand(async (p, io) => {
-      only(p, ["dir", "gpu", "expect-kit", "refresh", "post", "no-send", "workspace", "workspace-id", SHARED_PARAM.name]);
+      only(p, ["dir", "gpu", "expect-kit", "refresh", "post", "no-send", "workspace", "workspace-id", "expect-files", SHARED_PARAM.name]);
       const typed = runId(p, 2, true);
       const post = bool(p, "post");
       if (post && bool(p, "no-send")) throw usage("--no-send and --post do not go together.", "Leave both out to keep an error code here. Use --post only with the person's yes to sending it.");

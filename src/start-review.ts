@@ -4,7 +4,7 @@ import { resolvedRevision } from "./core/read-workspace.ts";
 import { OURS, saysSpot, type Spot } from "./place.ts";
 
 /** Only closed field names cross the handoff. Never echo a different model or a runtime from a status reply. */
-type Field = "place" | "model" | "hf_revision" | "hardware" | "alternatives" | "target" | "load" | "preference" | "engine" | "engine_version" | "baseline" | "run";
+type Field = "place" | "model" | "files" | "hf_revision" | "hardware" | "alternatives" | "target" | "load" | "preference" | "engine" | "engine_version" | "baseline" | "run";
 type Review = { different: Field[]; unconfirmed: Field[] };
 type Request = {
   model: string;
@@ -21,7 +21,7 @@ type Readback = {
 const names: Record<Field, string> = {
   place: "whose GPUs", model: "model", hf_revision: "model revision", hardware: "GPU type and count", alternatives: "other GPU choices", target: "latency target",
   load: "simultaneous requests", preference: "optimization preference", engine: "runtime", engine_version: "runtime version",
-  baseline: "current measurements", run: "run details",
+  baseline: "current measurements", run: "run details", files: "the model's file list",
 };
 const fields = (items: Field[]) => items.map((k) => names[k]).join(", ");
 
@@ -32,10 +32,10 @@ function compare(r: Review, key: Field, want: unknown, have: unknown): void {
 }
 
 /** The kind and count must belong to the same requested candidate. A single choice says nothing about the others. */
-function settings(o: Request, model: string | null, kind: string | null, count: number | null, engine?: string | null, version?: string | null): Review {
+function settings(o: Request, model: string | null, kind: string | null, count: number | null, engine?: string | null, version?: string | null, files = false): Review {
   const r: Review = { different: [], unconfirmed: [] };
   // The Hub may restore the publisher's capitalization. A renamed repository is still different.
-  compare(r, "model", o.model.toLowerCase(), model?.toLowerCase());
+  if (!files) compare(r, "model", o.model.toLowerCase(), model?.toLowerCase());
   // A catalog kind must match exactly. A display name can also include a vendor, series or memory size.
   const sameGpu = (want: string) => !kind || (kind.includes(" ") ? gpuNamed(kind, want) : kind.toLowerCase() === want);
   const matches = o.ask.candidates.some((c) => sameGpu(c.gpu_kind) && (count === null || c.gpu_count === count));
@@ -63,12 +63,13 @@ export function linkNotice(r: Review, compact = false): string {
 }
 
 /** Compare only the order acknowledged for the submitted request, never a model's open run. */
-export function runReview(o: Request, d: Readback | null, gpuName: (name: string) => string, choices?: readonly Candidate[]): Review {
-  if (d === null) return { different: [], unconfirmed: ["run"] };
+export function runReview(o: Request, d: Readback | null, gpuName: (name: string) => string, choices?: readonly Candidate[], files?: { confirmed: boolean }): Review {
+  if (d === null) return { different: [], unconfirmed: files ? ["run", "files"] : ["run"] };
   const a = d.order;
   const first = choices?.[0];
   const r = settings(o, d.model ?? null, first?.gpu_kind ?? (a.gpu_name ? gpuName(a.gpu_name) : null),
-    first?.gpu_count ?? a.gpu_count, a.engine, a.engine_version);
+    first?.gpu_count ?? a.gpu_count, a.engine, a.engine_version, !!files);
+  if (files && !files.confirmed) r.unconfirmed.push("files");
   if (first) {
     // Only the first row identifies the order. A later alternative cannot
     // stand in for it, even when its count and display name match.
@@ -81,7 +82,7 @@ export function runReview(o: Request, d: Readback | null, gpuName: (name: string
       if (choices.length !== o.ask.candidates.length || !choices.every((c, i) => !i || matches(c, i))) r.different.push("alternatives");
     }
   }
-  compare(r, "hf_revision", o.body.hf_revision, resolvedRevision(d.hf_revision));
+  if (!files) compare(r, "hf_revision", o.body.hf_revision, resolvedRevision(d.hf_revision));
   compare(r, "target", o.ask.target?.value, d.one_job?.target?.value);
   compare(r, "load", o.ask.target?.at_load, d.one_job?.target?.at_load);
   return r;

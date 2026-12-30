@@ -15,6 +15,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { SSH_SIG_FILE, sshSign } from "./ssh-signature.ts";
+import { firstRelease, readRelease, RELEASE_FILE, RELEASE_SIG, releaseMessage } from "../src/core/release.ts";
 
 const root = join(import.meta.dir, "..");
 const dist = join(root, "dist");
@@ -45,6 +46,11 @@ function build(): void {
   run("every binary", "bun", "run", "scripts/build.ts");
   run("no internal word in what ships", "bun", "run", "scripts/scan-build.ts");
   const sums = readFileSync(join(dist, "SHA256SUMS"));
+  const announcement = firstRelease(next);
+  writeFileSync(join(dist, RELEASE_FILE), announcement);
+  writeFileSync(join(dist, RELEASE_SIG), sign(null, releaseMessage(announcement, sums), privateKey));
+  if (!readRelease(readFileSync(join(dist, RELEASE_FILE)), readFileSync(join(dist, RELEASE_SIG)), sums, publicKey, next, "", Date.now()))
+    throw new Error("The release announcement did not verify.");
   writeFileSync(join(dist, "SHA256SUMS.sig"), sign(null, sums, privateKey));
   writeFileSync(join(dist, SSH_SIG_FILE), sshSign(sums, privateKey));
 

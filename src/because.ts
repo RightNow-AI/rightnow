@@ -9,7 +9,7 @@
 import { MODEL_STEP } from "./why-exact.ts";
 import { OLD_GPU } from "./core/codes.ts";
 import { checkWhere, hereLine } from "./own/able.ts";
-import { type No, noSays, readFace, updateLine } from "./one-face.ts";
+import { type No, noSays, readFace, updateFirst, updateLine } from "./one-face.ts";
 import type { Next } from "./core/output.ts";
 import { PRICING_TEXT } from "./core/errors.ts";
 
@@ -93,10 +93,10 @@ export const BECAUSE_LINES = Object.keys(SAYS) as BecauseLine[];
 export function readBecause(v: unknown, lendOne = false, recorded = false, takesCopy = false): Because | null {
   const line = typeof v === "object" && v !== null && !Array.isArray(v) ? (v as { line?: unknown }).line : undefined;
   const face = readFace(v, "because");
-  // The closed word stays the answer's own. The key beside it only gives the sentences.
   if (face) {
-    const word = [line, (v as { face: string }).face.slice("because.".length)].find(name => typeof name === "string" && Object.hasOwn(SAYS, name));
-    return word ? { line: word as BecauseLine, says: noSays(face) } : null;
+    const key = (v as { face: string }).face.slice("because.".length);
+    const named = typeof line === "string" && (ownWords(line) || readFace({ face: `because.${line}` }, "because"));
+    return { line: named ? line as string : key, says: noSays(face) };
   }
   if (line === "several_gpus" && lendOne) return { line, says: `${ONE_GPU} Check with --count 1.` };
   if (line === "pickle" && takesCopy) return { line, says: PICKLE_COPY };
@@ -104,7 +104,7 @@ export function readBecause(v: unknown, lendOne = false, recorded = false, takes
   const message = ownWords(line);
   if (message === undefined) {
     const shared = readFace({ face: `because.${line}` }, "because");
-    return { line: /^[a-z_]{1,40}$/.test(line) ? line : "other", says: shared ? noSays(shared) : CHECK_PAGE_SAYS };
+    return { line: shared ? line : "other", says: shared ? noSays(shared) : CHECK_PAGE_SAYS };
   }
   return { line, says: typeof message === "string" ? message : `${message[0]} ${typeof message[1] === "string" ? message[1] : message[1](recorded)}` };
 }
@@ -121,19 +121,32 @@ export const becauseStep = (because: Because): string => `Tell the person why no
 /** Only a local step selects an action. A check uses the original arguments without an earlier yes. */
 export function noAction(no: No, options: {
   record?: { next: Next; step: string };
-  check?: (own: boolean) => Next;
+  /** A change of place always gets a fresh local preview. */
+  check?: (previewOwn: boolean) => Next;
   change?: Next;
-} = {}): { next?: Next[]; ifYes?: Next; next_step: string } {
+} = {}): { next?: Next[]; ifYes?: Next; resume?: Next; next_step: string } {
+  const update = updateFirst(no);
+  if (update) {
+    const resume = options.check?.(false);
+    return { ifYes: updateLine(), ...(resume && { resume }),
+      next_step: `Tell the person to update the RightNow CLI. With their yes show them the installation instructions from data.if_yes. Once they have updated, ${resume ? "run data.resume" : "repeat this check"}.` };
+  }
+  let resume: Next | undefined, ifYes: Next | undefined;
   const next: Next[] = [], steps: string[] = [];
   const actions = new Set([no, ...(no.also ?? [])].map(f => f.step));
+  if (actions.has("other_place") && options.check) {
+    return { ifYes: options.check(true), next_step: `${noSays(no)} Ask whether they want to check on their own GPUs. Only with their yes run data.if_yes for a fresh preview. Show it and ask before sending the check.` };
+  }
   for (const step of actions) {
     if (step === "record" && options.record) {
-      next.unshift(options.record.next);
+      if (["models", "upgrade"].includes(options.record.next.argv[1]!)) ifYes = options.record.next;
+      else next.unshift(options.record.next);
       steps.push(options.record.step);
-    } else if (step === "update") steps.push("Ask before updating. With their yes use data.if_yes in their terminal.");
-    else if (step === "prices") steps.push(`Show the person ${PRICING_TEXT}`);
+    } else if (step === "prices") steps.push(`Show the person ${PRICING_TEXT}`);
     else if (step === "change_setup" && options.change) next.push(options.change);
-    else if ((step === "other_place" || step === "check_again") && options.check) next.push(options.check(step === "other_place"));
+    else if (options.check && ["check_again", "this_computer", "wait_until"].includes(step)) {
+      resume ??= options.check(false);
+    }
   }
-  return { ...(next.length && { next }), ...(actions.has("update") && { ifYes: updateLine() }), next_step: [noSays(no), ...steps].join(" ") };
+  return { ...(next.length && { next }), ...(resume && { resume }), ...(ifYes && { ifYes }), next_step: [noSays(no), ...steps, resume && "After that, run data.resume."].filter(Boolean).join(" ") };
 }

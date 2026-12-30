@@ -14,11 +14,11 @@ import { asItComes, besideShort, gainSays, gainWords, hadItsBest, judgeWords, ty
 type Row = readonly [string, string | null];
 type Judged = StepManifest["judged"];
 /** A check's answer whose gain may be told, and whether it ended just now or is read again. */
-export interface Here { answer: StepAnswer; now: boolean }
+export interface Here { answer: StepAnswer; now: boolean; earlier?: string }
 
 export const NOT_SURE = "from few requests, so it is not certain";
 const under = (lines: readonly string[]): Row[] => lines.map((l): Row => ["", l]);
-const whenHere = (h: Here): string => h.now ? "on this machine, just now" : "on this machine, by your last check";
+const whenHere = (h: Here): string => h.now ? "on this machine, just now" : h.earlier ? `on this machine, by the check that started at ${h.earlier}` : "on this machine, by your last check";
 const ownServer = (a: StepAnswer): string | undefined => a.beside ? `your server on port ${a.beside.port}` : undefined;
 
 /**
@@ -61,7 +61,7 @@ export function settingsRows(kit: StepKit, h: Here | null): Row[] {
   const j = kit.step.judged, alone = settingsAlone(j, h);
   if (alone === null) return [];
   const top = onTop(kit, h);
-  return [["settings", timesAt(timesOnTop(alone.gain), j.load)], ...under([`the best settings alone, beside ${asItComes(j)}`, `${alone.here ? "on this machine" : "by our judge"}${top === null ? "" : `. ${top}`}`])];
+  return [["settings", timesAt(timesOnTop(alone.gain), j.load, j.beside)], ...under([`the best settings alone, beside ${asItComes(j)}`, `${alone.here ? "on this machine" : "by our judge"}${top === null ? "" : `. ${top}`}`])];
 }
 
 /** The same for a program, in the same order: each a whole sentence that can be said word for word. */
@@ -70,7 +70,7 @@ export function gainsData(kit: StepKit, h: Here | null): { gains?: { which: "sur
   const gains = [
     ...(sure === null ? [] : [{ which: "sure" as const, times: timesOnTop(j.gain_at_least), says: sure }]),
     ...(h && seen ? [{ which: "here" as const, times: timesOnTop(seen.gain), says: `${gainSays(j, seen.gain, seen.sure, ownServer(h.answer), settingsHere(kit, h.answer))}, ${seen.sure ? "" : `${NOT_SURE}, `}${whenHere(h)}.` }] : []),
-    ...(alone ? [{ which: "settings_alone" as const, times: timesOnTop(alone.gain), says: `The best settings alone, without the kit: ${timesAt(timesOnTop(alone.gain), j.load)}, beside ${asItComes(j)}, ${alone.here ? "on this machine" : "by our judge"}.${top === null ? "" : ` ${top}.`}` }] : []),
+    ...(alone ? [{ which: "settings_alone" as const, times: timesOnTop(alone.gain), says: `The best settings alone, without the kit: ${timesAt(timesOnTop(alone.gain), j.load, j.beside)}, beside ${asItComes(j)}, ${alone.here ? "on this machine" : "by our judge"}.${top === null ? "" : ` ${top}.`}` }] : []),
   ];
   return gains.length ? { gains } : {};
 }

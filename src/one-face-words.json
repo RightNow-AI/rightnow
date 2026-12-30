@@ -169,12 +169,12 @@
       "step": "check_model"
     },
     "because.new_today": {
-      "fact": "The day's runs for new customers are taken.",
+      "fact": "Today's runs are taken.",
       "next": "Check again later, it is free.",
       "step": "check_again"
     },
     "because.new_today_until": {
-      "fact": "The day's runs for new customers are taken.",
+      "fact": "Today's runs are taken.",
       "next": "New ones start from {until_utc} on {day_utc}.",
       "step": "wait_until"
     },
@@ -363,6 +363,11 @@
       "next": "Check any model by name, it is free.",
       "step": "check_model"
     },
+    "because.start_without": {
+      "fact": "The kit is then made for the model's usual calls.",
+      "next": "Start without the recording.",
+      "step": "start_without"
+    },
     "because.starts_closed": {
       "fact": "New runs are paused on our side.",
       "next": "Check again later, it is free.",
@@ -453,6 +458,11 @@
       "next": "Check again later. Nothing was charged.",
       "step": "check_again"
     },
+    "because.way_input_type": {
+      "fact": "We can't make inputs of this number type yet.",
+      "next": "Record a call with another type.",
+      "step": "record"
+    },
     "because.way_large_request": {
       "fact": "Your inputs are too large for a run today.",
       "next": "Send smaller inputs, or check again later.",
@@ -461,6 +471,11 @@
     "because.way_many": {
       "fact": "This call hands over more inputs or sizes than one kit can hold.",
       "next": "Record a call with fewer inputs or sizes.",
+      "step": "record"
+    },
+    "because.way_not_shown": {
+      "fact": "We can't show this call.",
+      "next": "Record it again before you start.",
       "step": "record"
     },
     "because.way_range_held": {
@@ -482,6 +497,11 @@
       "fact": "The check then says if it can start.",
       "next": "Update the RightNow CLI, then let your coding agent record one real call.",
       "step": "update"
+    },
+    "because.written_look": {
+      "fact": "We cannot verify the kit's exact words on your computer.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
     },
     "because.written_text": {
       "fact": "This model may write text.",
@@ -1298,7 +1318,7 @@
       "step": "run_again"
     },
     "kit_again.back": {
-      "line": "Your payment went back to your balance."
+      "line": "The payment went back to the balance that paid it."
     },
     "kit_again.line": {
       "line": "The first one did not pass its last check on your machine. Keep the machine on."

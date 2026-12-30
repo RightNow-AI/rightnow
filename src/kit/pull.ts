@@ -14,6 +14,7 @@ import { liveLine, motionOn, STDERR, type LiveLine, type LiveTerminal, type Tick
 import { GB } from "../core/size.ts";
 import { marks } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
+import { besideRenewal } from "../renew.ts";
 import { authed, isKitKey, type Session } from "../auth/session.ts";
 import { ownerOnlyFolder, withOneUser } from "../auth/store.ts";
 import { verifyManifest, KIT_KEYS } from "./keys.ts";
@@ -72,9 +73,9 @@ function sizeText(bytes: number): string {
 
 /**
  * The download's progress callback, `end`: a line still drawn on the terminal is left as it stands, and
- * `stalled`: a try brought almost nothing for a while, so it is dropped and the download is tried again.
+ * `stalled`: less than 1 KiB arrived in 60 seconds. `waiting`: the download host asked for a pause.
  */
-export type DownloadProgress = ((done: number, total: number) => void) & { end(): void; stalled(): void };
+export type DownloadProgress = ((done: number, total: number) => void) & { end(): void; stalled(): void; waiting(until: string): void };
 
 /** The speed is that of the last ten seconds, counted anew each second, so that its number can be read. */
 const SPEED_OVER_MS = 10_000, SPEED_EACH_MS = 1_000, SAMPLE_MS = 250;
@@ -163,6 +164,13 @@ export function downloadEvents(io: Io, term: LiveTerminal = STDERR, o: { env?: R
   };
   return Object.assign(on, {
     end: asItStands,
+    waiting: (until: string) => {
+      event(io, { event: "download_wait", until_utc: until });
+      if (io.json) return;
+      asItStands();
+      speed.reset();
+      io.err(`${marks(env).wait} Waiting until ${until} to resume the kit download where it stopped.`);
+    },
     stalled: () => {
       stalls++;
       event(io, { event: "download_stalled", stalls });
@@ -233,15 +241,15 @@ export interface PullOptions {
   keys?: Readonly<Record<string, string>>;
   /**
    * Called as the bytes come; its `end`, when it has one, is called once the download stops, finished or not, and its
-   * `stalled` when a try that brought almost nothing is dropped and another follows.
+   * `stalled` when a silent try is dropped and another follows.
    */
-  progress?: ((done: number, total: number) => void) & { end?(): void; stalled?(): void };
+  progress?: ((done: number, total: number) => void) & Partial<DownloadProgress>;
   /** A stop from outside (the MCP client cancelling the call): the download ends, and the next pull resumes it. */
   signal?: AbortSignal;
-  /** Tests only: the window a download try must bring floorBytes in (60 s), or it is dropped as stalled and resumed. */
+  /** Tests only: how long a try may take for its next windowBytes (60 s). */
   idleMs?: number;
-  /** Tests only: the least a download try brings in each idleMs window (64 KiB). */
-  floorBytes?: number;
+  /** Tests only: the bytes that give a try another idleMs (1 KiB). */
+  windowBytes?: number;
   /** Tests only: the free bytes on the disk that holds a folder, null when the machine does not say (statfs). */
   freeBytes?: (folder: string) => number | null;
   /**
@@ -255,7 +263,7 @@ export interface PullOptions {
    * Tests only: one write of a downloaded part to the partial file, returning the bytes it took as writeSync does. The
    * pull writes what is left again until the whole part is written.
    */
-  writeChunk?: (fd: number, part: Uint8Array) => number;
+  writeChunk?: (fd: number, part: Uint8Array, offset: number) => number;
   /** Tests only: one write of a kit file's bytes as the archive is unpacked, returning the bytes it took (tar.ts writeAll). */
   unpackWrite?: (fd: number, part: Uint8Array) => number;
   /** Tests only: how the partial file is opened, "w" for a download from the start and "a" for a resume. */
@@ -456,7 +464,9 @@ export async function sha256File(path: string, signal?: AbortSignal): Promise<st
   return h.digest("hex");
 }
 
-const pullStopped = () => new CliError("kit_pull_stopped", "The kit download was stopped before it finished.", "failed", "Run the same command again. It resumes where it stopped.");
+const pullStopped = (kept = -1) => new CliError("kit_pull_stopped", "The kit download was stopped before it finished.", "failed",
+  kept === 0 ? "Nothing was downloaded. Run the same command again." :
+    `${kept > 0 ? `${sizeText(kept)} of the download is kept.` : "Any bytes already downloaded are kept."} Run the same command to resume.`);
 
 /** The archive downloaded whole to `partial`, from the places an answer names, and its sha256. */
 async function download(places: Places, again: () => Promise<Places>, partial: string, total: number, o: PullOptions): Promise<string> {
@@ -577,7 +587,8 @@ function openPartialFile(path: string, flags: "w" | "a", have: number, owner: Ow
       rmSync(path, { force: true });
       return openSync(path, "wx", 0o600);
     }
-    const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | nofollow);
+    // Windows cannot truncate an append-only handle when a repeated prefix differs.
+    const fd = openSync(path, constants.O_RDWR | nofollow);
     const st = fstatSync(fd);
     if (!plainOwn(st, owner) || st.size !== have) {
       closeSync(fd);
@@ -592,11 +603,29 @@ function openPartialFile(path: string, flags: "w" | "a", have: number, owner: Ow
   }
 }
 
-/** The least a download try brings in each window of idleMs (60 s): below it the try is dropped as stalled and resumed. */
-const FLOOR_BYTES = 64 * 1024;
+/** Compare a repeated part of a full response on the same file we append to. */
+function matchingBytes(fd: number, offset: number, incoming: Uint8Array, scratch: Buffer): number {
+  let matched = 0;
+  while (matched < incoming.length) {
+    const n = readSync(fd, scratch, 0, Math.min(scratch.length, incoming.length - matched), offset + matched);
+    if (!n) throw new Error("the kept download is shorter than it was");
+    const part = incoming.subarray(matched, matched + n);
+    if (!scratch.subarray(0, n).equals(part)) {
+      for (let i = 0; i < n; i++) if (scratch[i] !== part[i]) return matched + i;
+    }
+    matched += n;
+  }
+  return matched;
+}
 
 /** The most tries of one download, each resuming where the one before stopped. */
 const TRIES = 5;
+/**
+ * A line that brings WINDOW_BYTES has a new minute, so a slow one goes on and a byte now and then holds nobody for ever.
+ * The time of five silent tries also bounds the pauses requested by storage.
+ */
+const IDLE_MS = 60_000, WINDOW_BYTES = 1024;
+const pauseBudget = () => ({ left: TRIES * IDLE_MS });
 
 /** How long an address may take to answer at all while the kit has another one that may. */
 const CONTACT_MS = 20_000;
@@ -609,6 +638,8 @@ interface Places {
 
 /** One of an answer's two addresses, and what the download learned of it. */
 interface Place {
+  /** One allowance for all addresses and renewals of this download. */
+  pauses?: { left: number };
   /** Set for the pull link's address alone: its token goes with each request there (PullLink.headerFor). */
   link?: PullLink;
   /** One try, not TRIES, while the host has never answered: there is another address to ask. */
@@ -695,12 +726,13 @@ const shorter = (runId: string) => new CliError("kit_archive_invalid", "The kit'
   writeLast("The download was deleted. Run the same kit pull again later.", runId));
 
 /** The sha256 of the first `bytes` bytes of `path`, read through node:fs in parts of 1 MB: the download kept for a resume. */
-async function prefixHash(path: string, bytes: number): Promise<Hash> {
+async function prefixHash(path: string, bytes: number, signal?: AbortSignal): Promise<Hash> {
   const h = createHash("sha256");
   const f = await openAsync(path, "r");
   try {
     const part = Buffer.allocUnsafe(1 << 20);
     for (let left = bytes; left > 0; ) {
+      signal?.throwIfAborted();
       const { bytesRead } = await f.read(part, 0, Math.min(part.length, left), bytes - left);
       if (bytesRead === 0) throw new Error("the kept download is shorter than it was");
       h.update(part.subarray(0, bytesRead));
@@ -714,8 +746,8 @@ async function prefixHash(path: string, bytes: number): Promise<Hash> {
 
 /**
  * The archive downloaded to `partial` until it holds `total` bytes, resuming with Range, and its sha256, fed as each part
- * is written so the archive is never read back whole (a resume reads the bytes kept once). Each try must bring
- * FLOOR_BYTES in each window of idleMs, or it is dropped as stalled and the next one resumes. The bytes are taken as they
+ * is written so the archive is never read back whole (a resume reads the bytes kept once). Only a full idleMs with
+ * less than WINDOW_BYTES drops a try as stalled and the next one resumes. The bytes are taken as they
  * came (Accept-Encoding identity, never inflated by the runtime). A busy answer (a 5xx, a 429) is tried again whatever
  * its body. Any other answer that is not the archive (a web page, a compressed body, a 200 of a size other than the
  * signed one) is never written, and what was kept stays. A stored archive of another size (a 206's total, a 416) is
@@ -730,11 +762,10 @@ export async function downloadTo(url: URL, partial: string, total: number, o: Om
     rmSync(partial, { force: true });
     have = 0;
   }
-  const write = o.writeChunk ?? ((fd: number, part: Uint8Array) => writeSync(fd, part));
+  const write = o.writeChunk ?? ((fd: number, part: Uint8Array, offset: number) => writeSync(fd, part, 0, part.length, offset));
   const open = o.openPartial ?? ((path: string, flags: "w" | "a") => openPartialFile(path, flags, have, owner));
   const host = url.hostname;
-  const idleMs = o.idleMs ?? 60_000;
-  const floor = o.floorBytes ?? FLOOR_BYTES;
+  const idleMs = o.idleMs ?? IDLE_MS, windowBytes = o.windowBytes ?? WINDOW_BYTES;
   // The archive's sha256 so far: `hashed` bytes of the partial file are in it. null until it is known.
   let hash: Hash | null = null;
   let hashed = 0;
@@ -745,34 +776,33 @@ export async function downloadTo(url: URL, partial: string, total: number, o: Om
   let busyPages = 0;
   // false once a resume was answered with the whole archive from its start: the host, or a proxy in front of it, does not resume.
   let resumes = true;
-  // The wait a busy pull link asked for, in place of the download's own.
+  // A busy host can name its own delay. Never shorten it to fit the remaining tries.
   let asked: number | null = null;
+  const pauses = at?.pauses ?? pauseBudget();
   for (let attempt = 0; have < total && attempt < (at?.once && !at.answered ? 1 : TRIES); attempt++) {
-    if (attempt > 0) await sleep(asked ?? Math.min(8000, (o.backoffMs ?? 500) * 2 ** attempt), o.signal);
+    if (asked !== null) {
+      const until = performance.now() + asked;
+      o.progress?.waiting?.(new Date(Date.now() + asked).toISOString());
+      pauses.left -= asked;
+      while (!o.signal?.aborted && performance.now() < until) await sleep(Math.ceil(until - performance.now()), o.signal);
+    } else if (attempt > 0) await sleep(Math.min(8000, (o.backoffMs ?? 500) * 2 ** attempt), o.signal);
     asked = null;
     if (o.signal?.aborted) throw pullStopped();
     // A resume's sha256 goes on from the bytes kept, read once before the try, so its time never counts against the try.
     if (have > 0 && (hash === null || hashed !== have)) {
       try {
-        hash = await prefixHash(partial, have);
+        hash = await prefixHash(partial, have, o.signal);
         hashed = have;
       } catch {
         // read back whole once it is downloaded
         hash = null;
       }
     }
+    if (o.signal?.aborted) throw pullStopped();
     const ctl = new AbortController();
-    // The progress floor: a window of idleMs that brings less than `floor` drops the try, so a host that stalls, or sends
-    // a byte now and then, never holds the pull for ever.
-    let got = 0;
     let stalled = false;
-    const watch = setInterval(() => {
-      if (got < floor) {
-        stalled = true;
-        ctl.abort();
-      }
-      got = 0;
-    }, idleMs);
+    const stall = () => { stalled = true; ctl.abort(); };
+    let watch = setTimeout(stall, idleMs), fresh = 0;
     // A try dropped as stalled, with another to come: said, as an event and to a person.
     const stallSaid = () => {
       if (stalled && have < total && attempt + 1 < TRIES) o.progress?.stalled?.();
@@ -783,10 +813,7 @@ export async function downloadTo(url: URL, partial: string, total: number, o: Om
       const headers: Record<string, string> = { "User-Agent": USER_AGENT, "Accept-Encoding": "identity", Range: `bytes=${have}-`, ...link?.headerFor(url) };
       let res: Response;
       tries++;
-      const contact = at?.contactMs === undefined ? undefined : setTimeout(() => {
-        stalled = true;
-        ctl.abort();
-      }, at.contactMs);
+      const contact = at?.contactMs === undefined ? undefined : setTimeout(stall, at.contactMs);
       try {
         // decompress:false: the bytes as they came, never a small answer the runtime unpacks into gigabytes. The signed link
         // and the pull link's token never reach Bun's request log (verbose false, as every request rightnow sends:
@@ -814,17 +841,21 @@ export async function downloadTo(url: URL, partial: string, total: number, o: Om
         if (at) at.end = "proxy";
         throw refusal;
       }
-      // Where this answer's bytes go: after the bytes kept, or from the start for the whole archive (a 200).
-      let from = have;
+      let skip = 0;
       // A host busy for a moment (a 5xx, a 429) is tried again whatever its body: a front end's own error page is a web
       // page too, and passes. Only an answer that is not busy is read for what it is.
       if (res.status >= 500 || res.status === 429) {
         if (isPage(res)) busyPages++;
         if (at && (link || !isPage(res))) at.answered = true;
         await drop();
-        const s = link ? retryAfterS(res.headers.get("Retry-After")) : null;
-        // A wait that the link would not outlast brings nothing: the other address is asked now.
-        if (link && s !== null && s * 1000 >= link.leftMs()) break;
+        const s = link || res.status === 429 || res.status === 503 ? retryAfterS(res.headers.get("Retry-After")) : null;
+        if (s !== null && (s * 1000 > pauses.left || attempt + 1 === TRIES || (link && s * 1000 >= link.leftMs()))) {
+          // Where the link cannot wait, the separate signed address can still serve the archive.
+          if (link && at) { at.end = "none"; break; }
+          if (at) at.answered = true;
+          throw new CliError("kit_download_incomplete", "The kit download host is busy.", "network",
+            `${keptWords(have)} Wait at least ${s} s, then run the same command to resume.`, { data: { retry_after_s: s } });
+        }
         asked = s === null ? null : s * 1000;
         continue;
       }
@@ -870,9 +901,9 @@ export async function downloadTo(url: URL, partial: string, total: number, o: Om
           if (at) at.end = "none";
           throw notTheKit(host, have);
         }
-        // The whole archive from its start: a resume asked for was not taken.
+        // The host ignored Range. Keep the saved prefix as long as the incoming bytes agree.
         if (have > 0) resumes = false;
-        from = 0;
+        skip = have;
       } else if (res.status === 416) {
         // Nothing from the byte asked (byte 0 included): the archive the host holds ends before its signed size.
         await drop();
@@ -885,14 +916,13 @@ export async function downloadTo(url: URL, partial: string, total: number, o: Om
       }
       let fd: number;
       try {
-        fd = open(partial, from === 0 ? "w" : "a");
-        if (from === 0) ftruncateSync(fd, 0);
+        fd = open(partial, have === 0 ? "w" : "a");
+        if (have === 0) ftruncateSync(fd, 0);
       } catch (e) {
         await drop();
         // This machine refused the partial file: what it still holds is said as kept.
-        throw downloadRefused(e, partial, from === 0 ? Math.max(0, keptOwn(partial, owner)) : have, total);
+        throw downloadRefused(e, partial, have === 0 ? Math.max(0, keptOwn(partial, owner)) : have, total);
       }
-      have = from;
       try {
         // A download from the start has nothing kept to go on from.
         if (have === 0) {
@@ -900,19 +930,43 @@ export async function downloadTo(url: URL, partial: string, total: number, o: Om
           hashed = 0;
         }
         if (!res.body) continue;
-        for await (const part of res.body) {
-          got += part.length;
+        const scratch = skip ? Buffer.allocUnsafe(Math.min(skip, 64 * 1024)) : null;
+        for await (const chunk of res.body) {
+          if (!chunk.length) continue;
+          fresh += chunk.length;
+          if (fresh >= windowBytes) {
+            fresh = 0;
+            clearTimeout(watch);
+            watch = setTimeout(stall, idleMs);
+          }
+          let part = chunk;
+          if (skip && scratch) {
+            const repeated = chunk.subarray(0, skip);
+            const same = matchingBytes(fd, have - skip, repeated, scratch);
+            skip -= same;
+            if (same < repeated.length) {
+              // The old hash includes the damaged tail. Read back the repaired file before accepting it.
+              ftruncateSync(fd, have - skip);
+              have -= skip;
+              skip = 0;
+              hash = null;
+            }
+            part = chunk.subarray(same);
+          }
+          if (!part.length) continue;
           if (have + part.length > total) throw larger(o.id);
           // Every byte of the part, or the machine's own refusal: a write that takes only part of it is written again.
-          writeAll(fd, part, write);
+          writeAll(fd, part, (file, rest) => write(file, rest, have + part.length - rest.length));
           if (hash !== null && hashed === have) {
             hash.update(part);
             hashed += part.length;
           }
           have += part.length;
           o.progress?.(have, total);
+          if (o.signal?.aborted) break;
         }
       } catch (e) {
+        if (o.signal?.aborted) throw pullStopped();
         if (e instanceof CliError) {
           rmSync(partial, { force: true });
           throw e;
@@ -922,18 +976,23 @@ export async function downloadTo(url: URL, partial: string, total: number, o: Om
         // A full disk or a folder this user cannot write stops the pull at once. What was downloaded stays: once there
         // is room, the next pull resumes from it.
         if (diskError(e)) throw downloadRefused(e, partial, have, total);
-        // Stopped from outside: what was downloaded stays, for the next pull to resume.
-        if (o.signal?.aborted) throw pullStopped();
         // the connection dropped, or the try stalled: the next one resumes from `have`
         stallSaid();
       } finally {
         closeSync(fd);
       }
     } finally {
-      clearInterval(watch);
+      clearTimeout(watch);
     }
   }
-  if (have === total) return hash !== null && hashed === total ? hash.digest("hex") : sha256File(partial);
+  if (o.signal?.aborted) throw pullStopped();
+  if (have === total) {
+    if (hash !== null && hashed === total) return hash.digest("hex");
+    try { return await sha256File(partial, o.signal); } catch (e) {
+      if (o.signal?.aborted) throw pullStopped();
+      throw e;
+    }
+  }
   if (at && tries > 0 && unreached === tries) at.end = "unreached";
   // Not one try reached the download host and nothing is here to resume: the host is named, so a firewall or a
   // proxy that lets RightNow through but not the kit's host can be told apart from a dropped download.
@@ -968,11 +1027,12 @@ const GO_ON: readonly string[] = ["kit_url_expired", "kit_download_bad", "kit_do
  */
 async function fromPlaces(first: Places, again: () => Promise<Places>, partial: string, total: number, o: PullOptions): Promise<string> {
   let places = first;
+  const pauses = pauseBudget();
   const contactMs = o.answerMs ?? CONTACT_MS;
   for (let asks = 1; ; asks++) {
     const { url, link } = places;
-    if (link === null) return downloadTo(url, partial, total, o);
-    const door: Place = { link, once: true, contactMs };
+    if (link === null) return downloadTo(url, partial, total, o, { pauses });
+    const door: Place = { link, once: true, contactMs, pauses };
     let said: unknown;
     const viaLink = async (): Promise<string | null> => {
       try {
@@ -988,7 +1048,7 @@ async function fromPlaces(first: Places, again: () => Promise<Places>, partial: 
     if (whole !== null) return whole;
     // A network that answers for the one name and is silent for the other is one that opens RightNow's names alone. A
     // network slow for both waits here as long as ever.
-    const store: Place = { contactMs: door.answered ? contactMs : undefined };
+    const store: Place = { contactMs: door.answered ? contactMs : undefined, pauses };
     try {
       return await downloadTo(url, partial, total, o, store);
     } catch (e) {
@@ -1144,7 +1204,9 @@ export async function pullKit(o: PullOptions): Promise<Pulled> {
   checkExpectedKit(o.expectKit);
   if (!ID.test(o.id)) throw new CliError("usage", "That is not a run id.", "usage");
   try {
-    return await withOneUser(() => pullChecked(o));
+    const pulled = await withOneUser(() => pullChecked(o));
+    besideRenewal(copy => copy.observed(pulled.run_id, "pulled"));
+    return pulled;
   } catch (e) {
     if (o.existingOnly) throw e;
     throw await reportPullRefusal(e, o.session, o.id, o.post, o.signal);
@@ -1229,6 +1291,7 @@ export async function reuseOrPull(
         `Nothing was downloaded. The kit in this folder needs ${m.order.gpu_count}x ${m.order.gpu_name} on Linux. Review --gpu and --dir, or add --refresh to ask RightNow for this run's current kit.`,
         { data: { run: o.id, gpu: o.gpu, kit_gpu: m.order.gpu_name, kit_gpu_count: m.order.gpu_count } });
     }
+    besideRenewal(copy => copy.observed(m.run_id, "pulled"));
     return { kit_dir: kit.dir, kit_id: m.kit_id, run_id: m.run_id, order: m.order, files: kit.files,
       bytes: kit.bytes, already: true, moved_aside: null, local_only: true };
   };
@@ -1466,6 +1529,9 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
     let moved: string | null = null;
     // A kit in place that does not open is mended only where its folders take their access list.
     tooDeep();
+    const tmp = join(dir, `.kit-${m.kit_id}.tmp`);
+    // An unpack folder a pull stopped hard left, which another program may still hold open.
+    await whileHeld(() => rmSync(tmp, { recursive: true, force: true }), heldMs, () => kitInUse("A program on this machine holds a file of an earlier unpack of this kit open, so the kit was not unpacked.", IN_USE_HINT));
     const name = partialName(m.kit_id, m.archive.sha256);
     const held = downloadFolder(dir, m.kit_id, name, o.shared === true, o.owner ?? SELF);
     const partial = join(held, name);
@@ -1496,20 +1562,20 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
     let sha: string;
     try {
       sha = await download(placesOf(answer), again, partial, m.archive.bytes, o);
+      if (o.signal?.aborted) throw pullStopped();
     } catch (e) {
       // Something other than this pull's download at its name is left as it is.
       if (e instanceof CliError && e.code === "kit_folder_unsafe") throw e;
       // An archive not the signed one goes, and so does a download that holds nothing yet, with its own folder.
-      if ((e instanceof CliError && e.code === "kit_archive_invalid") || keptOwn(partial, o.owner ?? SELF) === 0) await drop();
+      const left = keptOwn(partial, o.owner ?? SELF);
+      if ((e instanceof CliError && e.code === "kit_archive_invalid") || left === 0) await drop();
+      if (e instanceof CliError && e.code === "kit_pull_stopped") throw pullStopped(left);
       throw e;
     }
     if (sha !== m.archive.sha256) {
       await drop();
       throw new CliError("kit_archive_invalid", "The kit archive's sha256 differs from the signed list.", "refused", writeLast("It was deleted. Run the same kit pull again.", o.id));
     }
-    const tmp = join(dir, `.kit-${m.kit_id}.tmp`);
-    // An unpack folder a pull stopped hard left, which another program may still hold open.
-    await whileHeld(() => rmSync(tmp, { recursive: true, force: true }), heldMs, () => kitInUse("A program on this machine holds a file of an earlier unpack of this kit open, so the kit was not unpacked.", IN_USE_HINT));
     // The staging folder is the kit folder once renamed: private from its first byte unless --shared, whatever the umask.
     mkdirSync(tmp, { mode: modes.folder });
     if (process.platform !== "win32") chmodSync(tmp, modes.folder);
@@ -1517,12 +1583,18 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
     try {
       // On Windows it takes this user's own access list before the first file lands in it, and keeps it once renamed.
       if (!o.shared) ownFolder(tmp);
+      if (o.signal?.aborted) throw pullStopped(m.archive.bytes);
       u = unpack(partial, tmp, m, modes, o.unpackWrite);
       writeFileSync(join(tmp, MANIFEST_FILE), answer.manifest, { mode: modes.file });
       writeFileSync(join(tmp, SIGNATURE_FILE), JSON.stringify({ key_id: answer.key_id, signature: answer.signature }) + "\n", { mode: modes.file });
       // The kit's own manifest.json read as every kit step reads it (its programs, its fit), before the kit takes its
       // name: a kit this CLI cannot run is refused here, never answered as pulled and then refused by the next pull.
       readOwn(tmp, m);
+      if (o.signal) {
+        // Give cancellation queued during the synchronous unpack a turn before replacing a folder.
+        await Bun.sleep(0);
+        if (o.signal.aborted) throw pullStopped(m.archive.bytes);
+      }
       // The kit that changed stays in place until the new one is whole and checked (every file's size and sha256, as
       // unpacked): only then is it moved aside, and it is put back when the new one cannot take its name.
       if (mend) {
@@ -1532,7 +1604,10 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
         moved = aside;
       }
       try {
-        await whileHeld(() => renameSync(tmp, final), heldMs, () => kitInUse("A program on this machine held a file of the new kit open, so the kit could not be put in place.", IN_USE_HINT));
+        await whileHeld(() => {
+          if (o.signal?.aborted) throw pullStopped(m.archive.bytes);
+          renameSync(tmp, final);
+        }, heldMs, () => kitInUse("A program on this machine held a file of the new kit open, so the kit could not be put in place.", IN_USE_HINT));
       } catch (e) {
         if (moved !== null) {
           const back = moved;
@@ -1549,6 +1624,7 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
     } catch (e) {
       // The first refusal is what the person reads: clearing up never replaces it.
       await removeSoft(tmp, heldMs);
+      if (e instanceof CliError && e.code === "kit_pull_stopped") throw e;
       // This machine's own refusal (a program holding a file open, a full disk, a folder it cannot write) keeps the
       // checked download, so the next pull unpacks it with nothing downloaded again. A kit refused leaves nothing.
       const machine = !(e instanceof CliError) || e.exit === "machine" || e.data?.local_write === true;

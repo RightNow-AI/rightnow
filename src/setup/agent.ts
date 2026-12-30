@@ -753,7 +753,7 @@ export function checkExample(sys: SetupSystem, who: Me, existing: boolean): stri
   if (!id || !who.slug || !SLUG.test(who.slug)) {
     return reminder + "Confirm the workspace ID and slug before checking a model.\nNext: " + commandLine([sys.bin, "whoami", "--json"], shell);
   }
-  const args = [sys.bin, "check", "ORG/NAME", "--gpu", "KIND", "--count", "N", "--workspace-id", id];
+  const args = [sys.bin, "check", "ORG/NAME", "--gpu", "KIND", "--workspace-id", id];
   const human = jsonByItself(sys.env);
   if (human) args.push("--human");
   if (existing) return reminder + [...resumeLines(sys.bin, shell, human), "Check a new model. This sends its ID and settings to RightNow.", "  " + commandLine(args, shell)].join("\n");
@@ -803,11 +803,11 @@ export async function signedIn(io: Io, deps: SetupDeps, still: string, workspace
   return { who, reused, failed, stopped, ...(pending && { pending }) };
 }
 /** What the sign-in may do, on its row. */
-export function accessOf(who: Me | null, reused: boolean): string | null {
-  const fixed = who?.fixed === true, source = fixed ? "RIGHTNOW_TOKEN" : reused ? "Existing" : "Current";
+export function accessOf(who: Me | null, reused: boolean, resume = false): string | null {
+  const fixed = who?.fixed === true;
   return !who ? null : who.kitOnly ? "Key for a server. Downloads only."
     // Ordinary access is all an agent needs: Start is a person's press, so it is no lack of this sign-in.
-    : who.can_request ? `${source}. Can request a run.` : `Signed in${fixed ? " with RIGHTNOW_TOKEN" : ""}. A person starts each run in the browser.`;
+    : `Signed in${fixed ? " with RIGHTNOW_TOKEN" : ""}. You use the Start page.${reused && resume ? "" : " --request is for withdrawal."}`;
 }
 
 /** Never run a program found on PATH to identify it or change the user's environment. */
@@ -939,7 +939,9 @@ async function setupTarget(p: Parsed, io: Io, deps: SetupDeps): Promise<Result> 
   // skill is in place already, so a read or a sign-in that fails is reported beside it, never in its place.
   const placed = skill.state === "added" || skill.state === "updated" || skill.state === "already";
   const still = `${m.going} ${placed && !plan ? "Skill in place. " : ""}Still reading this machine's sign-in from RightNow...`;
-  const { who, reused, failed, stopped, pending } = await signedIn(io, deps, still, workspace, !plan);
+  const { who, reused, failed, stopped, pending }: SignedIn = plan
+    ? { who: null, reused: false, failed: null, stopped: false }
+    : await signedIn(io, deps, still, workspace, true);
 
   const { head, rows: skillRows } = skillLines(skill, plan, m, forceNext);
   // The version a real run moves our own older skill from, in a dry run too. Our own skill at this same version, edited
@@ -950,12 +952,13 @@ async function setupTarget(p: Parsed, io: Io, deps: SetupDeps): Promise<Result> 
   const other = workspace !== null && who !== null && who.slug !== null && who.slug !== workspace;
   const unverified = workspace !== null && who !== null && who.slug === null;
   const fixed = who?.fixed === true;
-  const access = accessOf(who, reused);
+  // Returning to the named workspace requires no new access.
+  const access = accessOf(who, reused, skill.state === "already" && workspace !== null && workspace === who?.slug);
   // A code issued over SSH must stay on that code even if the next shell has a browser.
   // A later successful or failed identity read takes precedence over this pending hint.
   const loginNext = pending ?? nextStep(["login"], null, { workspace: workspace ?? undefined });
   const signLines =
-    failed !== null
+    plan ? ["Sign-in was not checked."] : failed !== null
       ? [`${m.wait} ${failed.read ? "Sign-in not read" : "Not signed in"}: ${failed.e.message.replace(/`/g, "")}`, ...signInGuidance(failed.e, plan)]
       : who === null
         ? [`${m.wait} Not signed in${stopped ? ": the sign-in was stopped" : ""}`]
@@ -973,10 +976,7 @@ async function setupTarget(p: Parsed, io: Io, deps: SetupDeps): Promise<Result> 
     ...(failed !== null || unverified || who?.kitOnly
       ? []
       : other
-        ? plan
-          ? ["Preview only. Your sign-in is unchanged. Confirm the workspace before making changes.",
-            ...(fixed ? ["To switch later, use a terminal without RIGHTNOW_TOKEN."] : [])]
-          : ["Keep your current sign-in. Confirm the workspace before continuing.",
+        ? ["Keep your current sign-in. Confirm the workspace before continuing.",
             ...(fixed ? ["To switch later, use a separate terminal without RIGHTNOW_TOKEN."] : []),
             "Run this only if you choose to replace the saved sign-in.",
             nextLine(nextStep(["login"], null, { new: true, workspace: workspace! }))]
@@ -996,7 +996,7 @@ async function setupTarget(p: Parsed, io: Io, deps: SetupDeps): Promise<Result> 
       target,
       skill,
       // null: the sign-in could not be read, or the sign-in setup started did not finish (sign_in_error says why).
-      signed_in: failed !== null ? null : who !== null,
+      signed_in: plan || failed !== null ? null : who !== null,
       ...(who ? { sign_in_reused: reused, kit_only: who.kitOnly === true } : {}),
       workspace: who?.workspace ?? null,
       other_workspace: other,
@@ -1015,7 +1015,7 @@ async function setupTarget(p: Parsed, io: Io, deps: SetupDeps): Promise<Result> 
 
 export const SETUP_AGENT_COMMAND: Command = {
   words: ["setup", "agent"],
-  summary: "Set up coding agents on this computer. Without --target, review detected agents and files. Only approval in your own terminal installs the Claude Code skill and MCP entries. Codex, Cursor and VS Code each get one entry. From an agent, over a pipe and with --json that shows the plan and exits 3 without writing. --remove lists what remains. Edits stay. Setup stores no key or sign-in in these files. --target codex previews rightnow_version or local planning with --plan-only. It can show the CLI path. It reads no Codex settings, changes nothing and never signs in. --target claude uses CLAUDE_CONFIG_DIR when set. It checks sign-in even with --dry-run. Existing access stays. New sign-ins need owner approval and use ordinary access. Custom, edited and newer skills stay unless --force replaces a RightNow skill. Preview from any shell with --dry-run.",
+  summary: "Set up coding agents on this computer. Without --target, review detected agents and files. Only approval in your own terminal installs the Claude Code skill and MCP entries. Codex, Cursor and VS Code each get one entry. From an agent, over a pipe and with --json that shows the plan and exits 3 without writing. --remove lists what remains. Edits stay. Setup stores no key or sign-in in these files. --target codex previews rightnow_version or local planning with --plan-only. It can show the CLI path. It reads no Codex settings, changes nothing and never signs in. --target claude uses CLAUDE_CONFIG_DIR when set. Previews stay local and skip sign-in. Existing access stays. New sign-ins need owner approval and use ordinary access. Custom, edited and newer skills stay unless --force replaces a RightNow skill. Preview from any shell with --dry-run.",
   params: [
     { name: "target", type: "string", enum: [...SETUP_TARGETS], description: "Default to all detected agents. Use claude for the skill or codex for a local preview. The Codex preview changes nothing and never signs in." },
     { name: "workspace", type: "string", description: "The workspace the sign-in must be in, by its slug, when it signs in." },
@@ -1024,8 +1024,9 @@ export const SETUP_AGENT_COMMAND: Command = {
     { name: "plan-only", type: "boolean", description: "With --target codex, preview TOML for rightnow_version and rightnow_check_preview only. No settings change. The agent host may retain typed settings." },
     { name: "remove", type: "boolean", description: "Take away what it wrote, and nothing else." },
     { name: "force", type: "boolean", description: "Replace or remove even edited or newer RightNow skills. Never touches links or your own files." },
+    { name: "show", type: "boolean", description: "List guide and tool versions and what setup would change. No writes or sign-in." },
   ],
-  booleans: ["dry-run", "plan-only", "remove", "force"],
+  booleans: ["dry-run", "plan-only", "remove", "force", "show"],
   readOnly: false,
   changesMachine: true,
   shellOnly: true,

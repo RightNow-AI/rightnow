@@ -4,7 +4,7 @@ import { childEnv, runChild } from "./core/child.ts";
 import { homeFolder, removeEmpty } from "./core/files.ts";
 import { startedHere } from "./kit/deploy-start.ts";
 import { HOME_FILE, kitFolder, readHome } from "./kit/home.ts";
-import { liveDetached, LOCK, lockHeld, verifyRunning } from "./kit/local.ts";
+import { activeLock, liveDetached, LOCK, lockHeld, verifyRunning } from "./kit/local.ts";
 import { ID, RELPATH, type KitFile } from "./kit/manifest.ts";
 import { foldersAboveSafe, SELF } from "./kit/owner.ts";
 import { MANIFEST_FILE, sha256File } from "./kit/pull.ts";
@@ -106,8 +106,8 @@ const parentIn = (stat: string): number | undefined => { const n = Number(stat.s
 export function programsHere(proc: Proc = PROC, me = process.getuid?.(), limitMs = USES_MS): Programs {
   const places = new Set<string>(), words = new Set<string>(), until = performance.now() + limitMs;
   let unseen = false, mine = true, told = false;
-  // A program that has ended uses nothing, also while the system still counts it.
-  const ended = (at: string): boolean => { try { const s = proc.read(`${at}/stat`); return /^\s*[ZXx]\b/.test(s.slice(s.lastIndexOf(")") + 1)); } catch { return true; } };
+  // A program that has ended uses nothing, also while the system still counts it. Only "no such program" says so: another failure of the read says nothing.
+  const ended = (at: string): boolean => { try { const s = proc.read(`${at}/stat`); return /^\s*[ZXx]\b/.test(s.slice(s.lastIndexOf(")") + 1)); } catch (e) { return ["ENOENT", "ESRCH"].includes((e as NodeJS.ErrnoException).code ?? ""); } };
   const ask = <T>(at: () => T, none: T): T => { try { return at(); } catch (e) { if (mine && !["ENOENT", "ESRCH", ...(told ? ["EACCES", "EPERM"] : [])].includes((e as NodeJS.ErrnoException).code ?? "")) unseen = true; return none; } };
   const starters = startersOf(pid => { try { return parentIn(proc.read(`/proc/${pid}/stat`)); } catch { return undefined; } });
   let pids: string[];
@@ -198,7 +198,7 @@ export async function seenInUse(kits: readonly KitHere[], uses: Uses | null): Pr
 const whyUsed = (seen: boolean | null): KitWhy | null => seen === null ? "not_seen" : seen ? "in_use" : null;
 
 function used(k: Pick<KitHere, "dir" | "home" | "run" | "id" | "open">, env: Env, now: Look): KitWhy | null {
-  const locked = [k.dir, k.home].some(at => { try { return lockHeld(readFileSync(join(at, LOCK), "utf8")); } catch { return false; } });
+  const locked = [k.dir, k.home].some(at => activeLock(join(at, LOCK)));
   return whyUsed(locked || startedHere(k.home, k.run) !== null || startedHere(k.dir, k.run) !== null || liveDetached(k.id, env) !== null || verifyRunning({ manifest: { kit_id: k.id } }, env) || programUses(k, now()));
 }
 
@@ -323,7 +323,7 @@ export function takeHome({ home, run, open }: Pick<KitHere, "home" | "run" | "op
         const at = join(home, n), st = there(at);
         if (!st?.isFile() || !(PULL_NOTE.test(n) || started.includes(n))) continue;
         // Another pull can work here right now, and one that just began has not written its number yet.
-        if (n.endsWith("lock") && (Date.now() - st.mtimeMs < 10_000 || lockHeld(readFileSync(at, "utf8")))) continue;
+        if (n.endsWith("lock") && (Date.now() - st.mtimeMs < 10_000 || lockHeld(readFileSync(at, "utf8"), process.pid, false, at))) continue;
         unlinkSync(at);
       }
       if (home === join(real(homeFolder(env)), "rightnow")) removeEmpty(home);

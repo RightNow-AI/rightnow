@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { CHECKED_TITLE, checkedOf, hasNo, type CheckedRow } from "../checked.ts";
+import { activeProfile, localPreview, TAKES_PROFILE, typedProfile } from "../profiles/context.ts";
 import { personsScreen, typedHere } from "./screen.ts";
 import { jsonByItself, servesKits } from "./agent.ts";
 import { ERRORS, INSTALL_BY_PERSON, retrySafe, SIGN_IN_HINT, SIGN_IN_NEXT } from "./codes.ts";
@@ -12,7 +13,7 @@ import { atOnce } from "./live.ts";
 import { forTerminal, linksOn } from "./link.ts";
 import { colourOn, marks, paintHelp, paintLines, rows } from "./style.ts";
 import { untrustedPaths } from "./untrusted.ts";
-import { checkedRunSettings } from "./run-settings.ts";
+import { checkedRunSettings, selectedFiles } from "./run-settings.ts";
 import { checkedRunModelHash, checkedRunPageHash, checkedWorkspaceId, humanReadLine, readFlags, resolvedRevision, SLUG, type RunScope } from "./read-workspace.ts";
 
 /**
@@ -115,7 +116,8 @@ export const KIT_SAY_HEAD = "Pay for the kit on its run page";
  */
 export const BEFORE_START = "Our agent generates the kernels. If RightNow cannot run this model, the full hold goes back to your balance, not your card. A run that finds no gain has no kit, and it can still be charged.";
 export const FUNDS_ELSEWHERE = "Adding funds elsewhere starts no run.";
-export const DASHBOARD_FUNDS = `If Start asks for a card payment, check the amount there. Once it is paid, the run starts by itself. Do not press Start again. ${FUNDS_ELSEWHERE}`;
+export const PAID_START = "Once it is paid, the run starts by itself. If it cannot start, the money stays on your balance. Do not press Start again.";
+export const DASHBOARD_FUNDS = `If Start asks for a card payment, check the amount there. ${PAID_START} ${FUNDS_ELSEWHERE}`;
 /** From when a run on the person's own GPUs is charged. */
 export const OWN_CHARGED = "On your own GPUs, once our first compiled version is made available to your machine, a run is charged for everything it used, unless the fault was ours.";
 const BEFORE_START_THEIRS = `Our agent generates the kernels. Until our first compiled version is made available to your machine, the full hold goes back to your balance, not your card, if the run ends without a gain. ${OWN_CHARGED} A run that finds no gain has no kit, and it can still be charged.`;
@@ -270,14 +272,18 @@ export interface Result {
 export type AgentEvent = { event: string } & Record<string, unknown>;
 
 /** The Start page for a GPU that is on no list of RightNow's, as rightnow prepare keeps it from the check. `card`: the GPU in words. `connect`: the line that lends this computer. */
-export interface PlainPage { at_most_cents: number; count: number; link: string; card: string; connect: string; gpus?: string; revision?: string; kit?: KitPayment; fixed: boolean | null; until: number | null; otherMemory?: true }
+export interface PlainPage { at_most_cents: number; count: number; kind?: string; link: string; card: string; connect: string; gpus?: string; revision?: string; kit?: KitPayment; fixed: boolean | null; until?: number; otherMemory?: true }
 
 export interface Io {
   out: (s: string) => void;
+  /** Only the final document can claim a pending update, never a progress event. */
+  cliUpdate?: () => import("../renew.ts").UpdateNews | null;
   /** A redirected watch must deliver the previous lines before polling again. */
   watchDrain?: () => Promise<boolean>;
   /** Redirected human log follower only. A false result ends the reader before another fetch. */
   logPage?: (page: string) => Promise<boolean>;
+  /** Confirm a log event on the terminal or JSON progress stream before saving its place. */
+  logRecord?: (line: string) => Promise<boolean>;
   err: (s: string) => void;
   /** Writes a sign-in page or code to stderr, whatever stands behind it, and comes back once it is written: it has to be seen before the first wait. */
   approval?: (line: string) => Promise<void>;
@@ -300,10 +306,14 @@ export interface Io {
   pageOpened?: true;
   /** A person's own short command goes on from its check by itself, so the question of that check is shown to nobody. */
   noQuestion?: true;
+  /** The person's public check, before GPU detection and defaults, as a line for their terminal alone. */
+  publicOrder?: string;
   /** The command around this one asks its person about a converted copy, so this one hands that question back and asks nobody. */
   copyAsked?: true;
   /** Internal to prepare. No caller can supply these through arguments. */
-  agentOrder?: { terms?: string; /** Where the kit starts for the last time: what the check said of this very GPU, and what the list said of its type then. */ last?: LastSaid; publicOnly?: true; machineCode?: string; pageUntil?: number; attempt?: (hash: string) => string;
+  agentOrder?: { terms?: string; /** Where the kit starts for the last time: what the check said of this very GPU, and what the list said of its type then. */ last?: LastSaid; publicOnly?: true; machineCode?: string; pageUntil?: number; priceUntil?: number; attempt?: (hash: string) => string;
+    /** The outer preparation is at a person's own terminal. Their connect will stay there. */
+    foreground?: true;
     /** RightNow's list holds no such GPU as this computer's, and nothing was asked about it under its name. */
     onNoList?: "type" | "memory";
     /** Set for the check that describes that GPU itself: whether the person said yes to exactly these words. Without it nothing goes out. */
@@ -320,6 +330,8 @@ export interface Io {
   waitedMs?: () => number;
   /** What is left of an agent's own limit while one command watches for the press of Start and then follows the run (watch-press.ts), in seconds. */
   watchS?: number;
+  /** One outage can span the workspace check, the Start lookup and the first read of its run. */
+  startConnection?: { read<T>(work: () => Promise<T>): Promise<T>; lost(error?: unknown): void; back(): void };
   /**
    * Which entry point runs the command, set by that entry point in code and never read from the environment: "shell" is
    * src/main.ts (a command the person's own shell ran, through their own permission prompt), "mcp" is the MCP server.
@@ -349,15 +361,23 @@ export function terminalWidth(columns?: number): number {
 export const shownOn = (s: string, terminal: boolean, env: Record<string, string | undefined> = process.env): string =>
   terminal && personsScreen() ? forTerminal(s, linksOn(true, env)) : s;
 
+/** A command can report text directly or pass a structured event. Keep each write on one line. */
+function jsonProgress(line: string): string {
+  if (line.startsWith("{") && !/[\r\n]/.test(line)) {
+    try { if (typeof JSON.parse(line).event === "string") return line; } catch { /* plain text */ }
+  }
+  return JSON.stringify({ event: "progress", say: line });
+}
+
 export function processIo(json: boolean): Io {
   // Help and completion need no device lookup. Check once if a run needs a kit destination.
   let canServe: boolean | undefined;
   return {
     out: (s) => process.stdout.write(shownOn(s.endsWith("\n") ? s : s + "\n", process.stdout.isTTY === true && !json)),
     // A line that moves stands on the bottom row at any time (slow.ts). What stays is printed above it, never into it.
-    err: (s) => atOnce(() => writeProgress(shownOn(s.endsWith("\n") ? s : s + "\n", process.stderr.isTTY === true && !json))),
+    err: (s) => atOnce(() => writeProgress(json ? jsonProgress(s) + "\n" : shownOn(s.endsWith("\n") ? s : s + "\n", process.stderr.isTTY === true))),
     approval: async line => {
-      await new Promise<void>(done => atOnce(() => writeProgress(shownOn(line + "\n", process.stderr.isTTY === true && !json), done)));
+      await new Promise<void>(done => atOnce(() => writeProgress(json ? jsonProgress(line) + "\n" : shownOn(line + "\n", process.stderr.isTTY === true), done)));
     },
     json,
     entry: "shell",
@@ -377,12 +397,12 @@ export const lastTold = (io: Io): number | undefined => told.get(io);
 const opening = new WeakMap<Io, () => void>();
 export const openWith = (io: Io, say: (() => void) | undefined): void => { if (say) opening.set(io, say); else opening.delete(io); };
 /** A progress event: to io.onEvent when set, else one JSON line on stderr under --json, else nothing. */
-export function event(io: Io, e: AgentEvent): void {
+export function event(io: Io, e: AgentEvent, write?: (line: string) => void): void {
   const open = opening.get(io);
   if (open) { opening.delete(io); open(); }
   told.set(io, performance.now());
   if (io.onEvent) io.onEvent(e);
-  else if (io.json) io.err(JSON.stringify(e));
+  else if (io.json) (write ?? io.err)(JSON.stringify(e, forShell));
 }
 
 /** A word left for someone to fill in (<run id>, <model folder>, the <port> of a server that runs here): a step that holds one cannot run as it is. */
@@ -510,9 +530,8 @@ const asks = (data: unknown): boolean => {
  */
 function consentApart(data: unknown, next: Next[] | undefined, ifYes: Next | null | undefined): { data: unknown; next: Next[] | undefined } {
   if (ifYes === null) return { data, next };
-  const same = (n: Next) => ifYes !== undefined && (n === ifYes || (n.run_on === ifYes.run_on && n.argv.join("\0") === ifYes.argv.join("\0")));
   const open = asks(data), yes = ifYes ?? (open ? next?.find(carriesYes) : undefined);
-  const kept = open && yes ? undefined : next?.filter((n) => !same(n));
+  const kept = yes ? undefined : next;
   const plain = typeof data === "object" && data !== null && !Array.isArray(data);
   return { data: yes && runnable(yes) && (plain || data === undefined) ? { ...(data as object | undefined), if_yes: asTask(yes) } : data, next: kept };
 }
@@ -541,7 +560,7 @@ function personFirst(human: Human | undefined, next: Next[] | undefined, data: u
   const state = (data as { state?: unknown } | null)?.state;
   // These two steps are continuations of the very same request. Keep the runnable step for both CLI and MCP.
   // They come before SEEN_FIRST is asked: a sign-in waits by itself there, and prepare still has to say that its page or code is shown.
-  if (step?.tool === "rightnow_prepare" && ((state === "authorize" && human.action === "approve_terminal") || (state === "ready" && human.action === "start_run"))) {
+  if (step?.argv[1] === "prepare" && ((state === "authorize" && human.action === "approve_terminal") || (state === "ready" && human.action === "start_run"))) {
     const first = resume ? String((data as { next_step?: unknown }).next_step)
       : state === "authorize" ? "Show data.say word for word now, with human.link and any human.code. Only the person presses Authorize. Run next to keep waiting. No reply is needed."
       : "Show data.say word for word once. Only the person presses Start and pays. Run next to watch now. No reply is needed.";
@@ -603,7 +622,9 @@ function exitMeans(r: Result): { exit_means?: string } {
   const d = r.data as { outcome?: unknown; start_state?: unknown; changed?: unknown; settled?: unknown; question?: unknown } | null;
   // A wait for one move that saw none ends as a wait for the end does: the same words, whatever its exit is.
   if ((r.exit ?? "ok") === "ok") return r.command === "run" && (d?.outcome === "gpu_started" || d?.outcome === "first_faster" || d?.outcome === "news") ? { exit_means: NEWS_TOLD } : r.command === "run" && d?.changed === false && d.settled === false && d.outcome === undefined && !d.question ? { exit_means: STILL_WAITING } : {};
-  const outcome = r.command === "run" ? d?.outcome ?? (r.exit === "stopped" ? "stopped" : null) : d?.start_state === "pending" ? "timeout" : null;
+  // prepare --watch returns the run's outcome under its own command name.
+  const outcome = r.command === "run" ? d?.outcome ?? (r.exit === "stopped" ? "stopped" : null)
+    : d?.start_state === "pending" ? "timeout" : r.command === "prepare" ? d?.outcome : null;
   return { exit_means: r.exitMeans ?? (typeof outcome === "string" && Object.hasOwn(OUTCOME_MEANS, outcome) ? OUTCOME_MEANS[outcome] : undefined)
     ?? EXIT_MEANS[r.exit!] ?? "One part of it did not work, and data says which. The rest did." };
 }
@@ -612,8 +633,6 @@ function exitMeans(r: Result): { exit_means?: string } {
 export function resultBody(r: Result, tools = false): Record<string, unknown> {
   const untrusted = untrustedPaths({ data: r.data });
   const { data, next } = consentApart(r.data, r.next, r.ifYes);
-  // This question holds the same words as data.ask of a check.
-  if (r.command === "prepare" && r.ifYes && typeof (r.data as { say?: unknown }).say === "string") untrusted.push("data.say");
   const once = !tools && r.command === "optimize" && r.human?.action === "start_run";
   const made = (byName: boolean): Record<string, unknown> => {
     const { first, steps } = personFirst(r.human, next, r.data, once, byName);
@@ -663,8 +682,13 @@ export function errorBody(command: string, e: CliError, options?: { retry?: fals
     ...(untrusted.length ? { untrusted } : {}), ...steps };
 }
 
+function document(io: Io, body: Record<string, unknown>): void {
+  const news = io.cliUpdate?.();
+  io.out(JSON.stringify(news ? { ...body, cli_update: news } : body, forShell));
+}
+
 export function emit(io: Io, r: Result): number {
-  if (io.json) io.out(JSON.stringify(resultBody(r)));
+  if (io.json) document(io, resultBody(r));
   else {
     const tty = io.tty?.out === true;
     const singleRun = tty && r.command === "run";
@@ -672,7 +696,11 @@ export function emit(io: Io, r: Result): number {
     const owner = singleRun && r.human?.action === "pay";
     const width = tty && (owner || r.shownOrderPage) ? terminalWidth(io.tty?.outColumns) : 80;
     const narrow = owner || ((width < 80 || singleRun) && r.shownOrderPage) ? { width, page: r.shownOrderPage, singleRun } : undefined;
-    const text = [r.text ?? JSON.stringify(r.data, null, 2), ...(r.human ? humanLines(r.human, tty, r.next, narrow, io) : []), ...(r.tail ?? [])].join("\n");
+    // The prepared review already contains the whole Start message and its link.
+    const action = r.command === "prepare" && r.human?.action === "start_run" && r.next?.[0]?.tool === "rightnow_prepare"
+      ? ["Then follow this run:", humanWaitLine(r.human.wait_command, io)]
+      : r.human ? humanLines(r.human, tty, r.next, narrow, io) : [];
+    const text = [r.text ?? JSON.stringify(r.data, null, 2), ...action, ...(r.tail ?? [])].join("\n");
     const help = r.command === "help" || (r.command === "mcp" && text.startsWith("Usage:"));
     io.out(help ? paintHelp(text, colourOn(tty)) : paintLines(personsScreen() && tty ? r.command === "connect" ? folded(text, io.tty?.outColumns) : narrowed(text, io.tty?.outColumns) : text, colourOn(tty), marks(), r.painted));
   }
@@ -987,7 +1015,7 @@ const stopCharge = (e: CliError, command: string): string => pressed(e, command)
 
 export function emitError(io: Io, command: string, e: CliError): number {
   if (io.json) {
-    io.out(JSON.stringify(errorBody(command, e)));
+    document(io, errorBody(command, e));
   } else {
     const width = terminalWidth(io.tty?.err ? io.tty.errColumns : undefined) - 2;
     // Stop and Withdraw hand over the page. On a terminal, give one reason and one
@@ -1186,7 +1214,7 @@ export function mcpEntry(execPath: string = process.execPath, platform: string =
  * What still takes the short address beside the ID: a saved report is held to both, and its receipts keep both. A sign-in
  * takes the short address alone (login has no ID to compare), so it never comes here with one.
  */
-const TAKES_BOTH = ["kit verify"];
+const TAKES_BOTH = ["kit verify", "prepare"];
 
 /** A next step for the command `words`: its argv (ending in --json) and the same MCP tool call. */
 export function nextStep(words: readonly string[], pos: { name: string; value: string } | null, flags: Record<string, string | number | true | undefined> = {}): Next {
@@ -1201,33 +1229,68 @@ export function nextStep(words: readonly string[], pos: { name: string; value: s
     const read = words.length === 1 && (words[0] === "run" || words[0] === "logs");
     const download = flags["no-send"] === true && ((words.length === 2 && words[0] === "kit" && words[1] === "pull") ||
       (words.length === 1 && words[0] === "deploy" && !flags["resume-kit"] && !flags.stop));
-    // Only run reads accept the page and settings. A download keeps the workspace alone.
-    if (read || download) flags = { ...flags, ...readFlags(pos.value, words[0] === "run") };
+    // A download keeps only the workspace and any check of the private file list.
+    if (read || download) flags = { ...flags, ...readFlags(pos.value, words[0] === "run", download) };
   }
+  const profile = activeProfile();
+  if (profile && !flags.workspace && !flags["workspace-id"]) {
+    if (words[0] === "login") flags = { ...flags, workspace: profile.workspace };
+    else if (["run", "runs", "logs", "stop", "check", "prepare"].includes(words[0]!) ||
+      (flags["no-send"] && (words.join(" ") === "kit pull" || (words[0] === "deploy" && !flags["resume-kit"] && !flags.stop)))) {
+      flags = { ...flags, "workspace-id": profile.workspaceId };
+    }
+  }
+  const stays = profile && (flags["workspace-id"] === undefined || flags["workspace-id"] === profile.workspaceId) &&
+    (flags.workspace === undefined || flags.workspace === profile.workspace) && !(words[0] === "deploy" && (flags["resume-kit"] || flags.stop)) && !localPreview(words[0]!, key => flags[key] !== undefined);
   // One company has one ID. It never changes, and every command compares it with the sign-in's own before it reads or sends.
-  // The short address says the same a second time and can be renamed, so no line carries it beside the ID.
+  // Keep the short address too when it binds a preparation, a saved run or a report.
   // A preview has not compared an explicit slug yet. Keep it alongside the saved ID until the check does.
-  const preview = words[0] === "check" && flags["body-sha256"] !== undefined;
-  if (flags["workspace-id"] !== undefined && !preview && !TAKES_BOTH.includes(words.join(" "))) flags = { ...flags, workspace: undefined };
+  const preview = words[0] === "check" && (flags["dry-run"] === true || flags["body-sha256"] !== undefined);
+  if (flags["workspace-id"] !== undefined && !preview && !flags["save-resume"] && !TAKES_BOTH.includes(words.join(" "))) flags = { ...flags, workspace: undefined };
   for (const [name, v] of Object.entries(flags)) {
     if (v === undefined) continue;
     if (v === true) argv.push(`--${name}`);
     else {
       // Only argv needs text. Keep opaque values such as -h, --help or -- attached to their option.
       const text = String(v);
-      if (text.startsWith("-")) argv.push(`--${name}=${text}`);
+      if (text.startsWith("-") || (name === "after" && text === "@last")) argv.push(`--${name}=${text}`);
       else argv.push(`--${name}`, text);
     }
     args[name] = v;
   }
   argv.push("--json");
-  return { argv, tool: `rightnow_${words.join("_").replaceAll("-", "_")}`, arguments: args };
+  const step = { argv, tool: `rightnow_${words.join("_").replaceAll("-", "_")}`, arguments: args };
+  // Whoever typed --profile gets it back in each line that stays with that sign-in: another one of this computer can be in the same
+  // workspace. What prepare keeps for later calls, tools among them, stays without it, and gets it at the very end (invoke.ts).
+  const name = stays && TAKES_PROFILE.has(words.join(" ")) && !typedProfile("prepare") ? typedProfile() : undefined;
+  return name ? { ...shellProfileStep(step, name), tool: step.tool } : step;
+}
+
+/** A tool cannot choose a sign-in, so a line that names a profile is written without one. Inside, its step is still known by its tool. */
+const forShell = (_key: string, v: unknown): unknown => {
+  const step = v as (Partial<Next> & Partial<AfterPress>) | null;
+  if (typeof step !== "object" || step === null || typeof step.tool !== "string") return v;
+  if (Array.isArray(step.argv)) return step.argv.includes("--profile") ? { ...step, tool: null } : v;
+  if (typeof step.command !== "string" || !step.command.includes(" --profile ")) return v;
+  const { tool: _tool, arguments: _args, ...line } = step;
+  return line;
+};
+
+// A tool cannot select this folder. Leave the name out of its arguments.
+export function shellProfileStep(step: Next, name: string): Next {
+  if (step.run_on || step.argv.at(-1) !== "--json") return step;
+  return { ...step, argv: [...step.argv.slice(0, -1), "--profile", name, "--json"], tool: null };
 }
 
 /** The machine that every form of deploy asks for. */
 export const GPU_MACHINE = "the Linux machine with the GPUs";
 /** A step for another machine than this one. An agent reads that in the step itself, as a person reads it beside the line. */
-export const awayStep = (n: Next, machine = GPU_MACHINE): Next => ({ ...n, argv: ["rightnow", ...n.argv.slice(1)], run_on: machine });
+export function awayStep(n: Next, machine = GPU_MACHINE): Next {
+  const argv = ["rightnow", ...n.argv.slice(1)];
+  const profile = argv.indexOf("--profile");
+  if (profile !== -1) argv.splice(profile, 2);
+  return { ...n, argv, run_on: machine };
+}
 export { onPersonsScreen, personsScreen } from "./screen.ts";
 
 /**
@@ -1239,12 +1302,14 @@ const CARRIED = ["--workspace-id", "--run-page-sha256", "--run-settings", "--run
 const READS = ["run", "runs", "logs", "check"];
 function personArgv(argv: readonly string[]): readonly string[] {
   const typed = typedHere();
-  if (!typed || !(READS.includes(argv[1] ?? "") || (argv[1] === "kit" && argv[2] === "pull"))) return argv;
+  if (!typed || typed.has("resume") || argv.includes("--save-resume") || !(READS.includes(argv[1] ?? "") || (argv[1] === "kit" && argv[2] === "pull"))) return argv;
   const out: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const name = argv[i]!.split("=")[0]!;
+    if (name === "--wait" && argv[1] === "run" && argv.includes("--until") && !typed.has("wait")) continue;
     // Whoever named a company keeps it in the line, by the name that they gave or by its ID.
-    if (!CARRIED.includes(name) || typed.has(name.slice(2)) || (name === "--workspace-id" && typed.has("workspace"))) out.push(argv[i]!);
+    const files = name === "--run-settings" && selectedFiles(argv[i]!.split("=")[1] ?? argv[i + 1]);
+    if (files || !CARRIED.includes(name) || typed.has(name.slice(2)) || (name === "--workspace-id" && (typed.has("workspace") || activeProfile()))) out.push(argv[i]!);
     else if (!argv[i]!.includes("=")) i++;
   }
   return out;
@@ -1252,6 +1317,8 @@ function personArgv(argv: readonly string[]): readonly string[] {
 
 /** A next step as a person types it: its argv (without --json unless kept), written for this machine's shell (commandLine). */
 export const nextLine = (n: Next, keepJson = false, shell: LineShell = lineShell()): string => lineOf({ ...n, argv: [...personArgv(n.argv)] }, keepJson, shell);
+/** Preserve every selector for a command that may be copied into another workspace. */
+export const scopedLine = (n: Next): string => lineOf(n, false, lineShell());
 function lineOf(n: Next, keepJson: boolean, shell: LineShell): string {
   // A step for another machine, and a program that is not this one, keep the name that they have.
   const all = n.argv[0] === selfBin() ? [shownBin(), ...n.argv.slice(1)] : n.argv;
@@ -1325,7 +1392,7 @@ export function folded(text: string, columns: number | undefined): string {
 }
 
 /** A step for another machine than this one, as a person types it there: never by the path of the program here, and always as a POSIX shell reads it. */
-export const awayLine = (n: Next, keepJson = false): string => lineOf({ ...n, argv: ["rightnow", ...n.argv.slice(1)] }, keepJson, "posix");
+export const awayLine = (n: Next, keepJson = false): string => lineOf(awayStep(n), keepJson, "posix");
 
 /** The same restricted command appears in setup help and the correction for a misplaced flag. */
 export const CLAUDE_PLAN_PREVIEW = "rightnow mcp --config --plan-only --human";

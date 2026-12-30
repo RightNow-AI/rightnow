@@ -102,13 +102,13 @@ describe("sign-in", () => {
       await store.write({ api: local.url, access_token: token, refresh_token: "test-model-refresh-only",
         expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_test01", name: "Sample" } }, sample, null);
       const model = "example/private-fixture";
-      const args = ["check", model, "--gpu", "sample", "--count", "2", "--json"];
+      const args = ["check", model, "--gpu", "sample", "--count", "2", "--ours", "--json"];
       const initial = await cli(sample, ...args);
       expect(initial.code).toBe(3);
       const first = JSON.parse(initial.out);
       expect(first.error).toMatchObject({ code: "workspace_confirmation_required", retry_safe: false, exit: 3,
         data: { workspace: { id: "ws_test01", slug: "studio" }, model_sent: false } });
-      expectPreview(first.next, { model, gpu: "sample", count: 2, "workspace-id": "ws_test01" });
+      expectPreview(first.next, { model, gpu: "sample", count: 2, ours: true, "workspace-id": "ws_test01" });
       expect(JSON.stringify({ ...first, next: undefined }) + initial.err).not.toContain(model);
       expect(local.seen.map(c => c.path)).toEqual(["/me"]);
       // Separate invocation after the person confirms the workspace.
@@ -118,7 +118,7 @@ describe("sign-in", () => {
       expect(local.seen.map(c => c.path)).toEqual(["/me", "/me", "/catalog", "/check"]);
       expect(local.checks).toHaveLength(1);
       expect(local.checks[0]).toMatchObject({ hf_repo: model, gpu_kind: "sample", gpu_count: 2 });
-      expect(stepsOf(JSON.parse(second.out))[0].arguments).toMatchObject({ model, "workspace-id": agreed.id });
+      expect(stepsOf(JSON.parse(second.out))[0].arguments).toMatchObject({ model, ours: true, "workspace-id": agreed.id });
       expect(local.orders).toHaveLength(0);
     } finally {
       local.stop();
@@ -469,7 +469,7 @@ describe("the security rules", () => {
     // Only a clearing lock or a valid opening time with no known lock gives a reason to wait.
     const lockPath = "/optimizations/run_x12345/kit";
     const disputed = toError(402, { error: { code: "payment_not_cleared", data: { kit_lock: "disputed" } } }, lockPath);
-    expect(disputed.message).toBe("This kit is locked because of a payment dispute.");
+    expect(disputed.message).toBe("This kit is on hold.");
     expect(disputed.hint).toBe("Nothing was downloaded. Do not pay again. Waiting alone will not open it. Check kit access on https://www.rightnowai.co/dashboard/optimizations/run_x12345.");
     expect(disputed.data).toEqual({ kit_lock: "disputed" });
     const opening = toError(402, { error: { code: "payment_not_cleared", data: { opens_utc: openingTime } } }, lockPath);

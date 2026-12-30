@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { COMMANDS } from "../src/commands.ts";
@@ -200,7 +200,11 @@ describe("--out is checked before any work", () => {
     }
     for (const [log, at] of names) for (const more of [[], ["--force"]]) {
       const e = await refusal("trace", "import", log, "--out", at, ...more);
-      expect([e.code, e.exit, e.data, e.message, e.hint]).toEqual(["exists", "refused", { reason: "same_file" },
+      // A link as output is refused before its target is read, even with --force.
+      if (at === out) {
+        expect([e.code, e.exit, e.data]).toEqual(["out_unusable", "usage", { reason: "bad_name" }]);
+        expect(lstatSync(out).isSymbolicLink()).toBe(true);
+      } else expect([e.code, e.exit, e.data, e.message, e.hint]).toEqual(["exists", "refused", { reason: "same_file" },
         "--out names the log file itself, so nothing was written.", "Give --out the name of a new file."]);
       expect(readFileSync(own, "utf8")).toBe(LOG);
     }

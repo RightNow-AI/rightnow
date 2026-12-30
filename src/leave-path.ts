@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { childEnv } from "./core/child.ts";
 import { homeFolder } from "./core/files.ts";
 import { doEntry, look } from "./setup/entries.ts";
@@ -8,7 +8,8 @@ import { doEntry, look } from "./setup/entries.ts";
 type Env = Record<string, string | undefined>;
 
 /**
- * The line that our own installers wrote so that the name rightnow is found, for `rightnow uninstall` (leave.ts).
+ * The PATH lines that match our installers, for `rightnow uninstall` (leave.ts). In a shared folder the same line
+ * can have been there before the install, even when no other program is there today.
  *
  * - scripts/install.sh writes one line at the end of a file of bash or zsh, after the person's yes. Only that very line is taken
  *   away, as it stands there whole, and only while nothing else lies in the program's folder: another program there needs it too.
@@ -22,7 +23,7 @@ export interface LineHere {
   /** Counted from 1, as an editor shows it. */
   line: number;
   text: string;
-  /** exact: ours, and it can go. held: ours by its form, in a file or at a place that this program does not change. near: not from us. tab: it asks rightnow for the words of Tab. */
+  /** exact: matches the installer. held: the same form, in a file or at a place that this program does not change. near: not from us. tab: it asks rightnow for the words of Tab. */
   is: "exact" | "held" | "near" | "tab";
 }
 
@@ -34,6 +35,17 @@ function linesOf(path: string): string[] | null {
 }
 const bytes = (text: string): string => Buffer.from(text, "utf8").toString("latin1");
 const words = (text: string): string => Buffer.from(text, "latin1").toString("utf8");
+
+/** Count a whole folder name below home, or below the root elsewhere. A link must not make a shared folder ours. */
+export function rightnowFolder(dir: string, env: Env): boolean {
+  const home = homeFolder(env);
+  const named = (base: string, at: string): boolean => {
+    const r = relative(base, at);
+    const path = r === ".." || r.startsWith(".." + sep) || isAbsolute(r) ? relative(parse(at).root, at) : r;
+    return path.split(sep).some(part => /^\.?rightnow$/i.test(part));
+  };
+  return named(home, dir) && named(real(home), real(dir));
+}
 
 /** The folder by the names that a line of the installer can hold: as it is, and as the home folder leads to it. */
 function namesOf(dir: string, env: Env): { dirs: string[]; under: string | null } {

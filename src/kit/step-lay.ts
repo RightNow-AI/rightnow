@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, createReadStream, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, fstatSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { CliError } from "../core/errors.ts";
 
@@ -47,9 +47,24 @@ export function layOut(pieces: readonly Piece[], folder: string, place: string, 
 
 /** What is looked at in a person's folder before it is said that a file is not there. */
 const FILES_MAX = 20_000, DEEP_MAX = 8;
-const digest = async (path: string, signal?: AbortSignal): Promise<string> => {
+const identity = (s: BigIntStats) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+/** Compare the open file with its path again after the last file has been read. */
+export function confirmFiles(files: ReadonlyMap<string, string>): void {
+  for (const [path, was] of files) {
+    let now: BigIntStats | undefined;
+    try { now = statSync(path, { bigint: true }); } catch { /* A missing or unreadable file no longer matches. */ }
+    if (!now?.isFile() || identity(now) !== was) throw new CliError("model_revision_differs", "A file of the model changed while it was being checked.", "usage", "Keep the folder unchanged and run the check again.");
+  }
+}
+export const digest = async (path: string, files: Map<string, string>, signal?: AbortSignal): Promise<string> => {
   const h = createHash("sha256");
-  for await (const piece of createReadStream(path, { highWaterMark: 4 << 20, ...(signal && { signal }) })) h.update(piece as Buffer);
+  const input = createReadStream(path, { highWaterMark: 4 << 20, ...(signal && { signal }) });
+  input.once("open", fd => {
+    try { files.set(path, identity(fstatSync(fd, { bigint: true }))); }
+    catch { input.destroy(new Error("Could not identify the model file")); }
+  });
+  for await (const piece of input) h.update(piece as Buffer);
+  if (!files.has(path)) throw new Error("Could not identify the model file");
   return h.digest("hex");
 };
 /** Every file of a wanted size in a folder. A folder in the folder is looked into, a link to a folder is not. */
@@ -68,14 +83,15 @@ function* ofSize(wanted: readonly Piece[], folder: string): Generator<{ path: st
   yield* look(folder, 0);
 }
 /** What lies in a folder by its digest, under every name it has there. Only a file of a wanted size is read, and the size alone decides nothing. */
-async function byDigest(wanted: readonly Piece[], folder: string, signal?: AbortSignal): Promise<Map<string, string[]>> {
+async function byDigest(wanted: readonly Piece[], folder: string, signal?: AbortSignal, files = new Map<string, string>()): Promise<Map<string, string[]>> {
   const at = new Map<string, string[]>();
   for (const f of ofSize(wanted, folder)) {
     if (signal?.aborted) break;
-    const sha = await digest(f.path, signal).catch(() => null);
+    const sha = await digest(f.path, files, signal).catch(() => null);
     if (sha !== null) at.set(sha, [...at.get(sha) ?? [], f.path]);
   }
   if (signal?.aborted) throw new CliError("call_cancelled", "Stopped before every file was read.", "stopped", "Nothing was started.", { retry: false });
+  confirmFiles(files);
   return at;
 }
 /** Where each of these files lies in a folder, by what is in it and not by its name. */
@@ -87,12 +103,12 @@ export async function findByDigest(wanted: readonly Piece[], folder: string, sig
  * The same files by the names that they have in this folder. One that lies there twice counts twice: which of its names a
  * program asks for, nobody but that program knows. `sizes` reads none of them and goes by the size alone.
  */
-export async function namesHere(wanted: readonly Piece[], folder: string, signal?: AbortSignal, sizes = false): Promise<{ found: Piece[]; missing: number }> {
+export async function namesHere(wanted: readonly Piece[], folder: string, signal?: AbortSignal, sizes = false, files?: Map<string, string>): Promise<{ found: Piece[]; missing: number }> {
   const name = (path: string) => relative(folder, path).split(sep).join("/");
   if (sizes) {
     const there = [...ofSize(wanted, folder)], has = new Set(there.map(f => f.bytes));
     return { found: there.map(f => ({ path: name(f.path), bytes: f.bytes, sha256: "" })), missing: wanted.filter(w => !has.has(w.bytes)).length };
   }
-  const at = await byDigest(wanted, folder, signal);
+  const at = await byDigest(wanted, folder, signal, files);
   return { found: wanted.flatMap(w => (at.get(w.sha256) ?? []).map(path => ({ ...w, path: name(path) }))), missing: wanted.filter(w => !at.has(w.sha256)).length };
 }

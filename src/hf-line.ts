@@ -45,8 +45,12 @@ const ofStore = (folder: string): boolean => /[\\/]Microsoft[\\/]WindowsApps[\\/
 export function pythonOf(env: Env): string | null {
   const folders = (env.PATH ?? "").split(delimiter);
   for (const some of [folders.filter(f => !ofStore(f)), folders.filter(ofStore)]) {
-    const path = { PATH: some.join(delimiter) }, found = path.PATH === "" ? null : Bun.which("python3", path) ?? Bun.which("python", path);
-    if (found !== null) return found;
+    // A Windows environment usually has only python.exe. A later python3.exe must not take its place.
+    for (const PATH of process.platform === "win32" ? some : [some.join(delimiter)]) {
+      if (!PATH) continue;
+      const found = Bun.which("python3", { PATH }) ?? Bun.which("python", { PATH });
+      if (found !== null) return found;
+    }
   }
   return null;
 }

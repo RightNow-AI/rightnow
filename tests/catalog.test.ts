@@ -112,7 +112,7 @@ describe("the error codes", () => {
     expect(ERRORS.end_needs_person.meaning).toContain("A run is stopped on its run page only.");
     expect(ERRORS.end_needs_person.meaning).toContain("A run is withdrawn on its run page, or by answering y in the person's own terminal.");
     // One sentence for a refused stop and a refused withdraw alike: it opens with neither act.
-    expect(ERRORS.end_needs_person.say).toBe("Nothing was sent. End the run yourself on its page, if you want it ended. Before it is paid, you can also withdraw it by answering y in your own terminal.");
+    expect(ERRORS.end_needs_person.say).toBe("No change was requested. End the run yourself on its page, if you want it ended. Before it is paid, you can also withdraw it by answering y in your own terminal.");
     expect(ERRORS.end_needs_person.say).not.toMatch(/^Nothing was sent\. (Stop|Withdraw)/);
     // A stop RightNow was busy for, or one it takes no stop for from here: the run page, never a y in a terminal.
     for (const code of ["stop_busy", "stop_not_open"] as const) {
@@ -125,6 +125,8 @@ describe("the error codes", () => {
   });
 
   test("the --json sentence names next, error.data and the stderr events the commands emit", () => {
+    expect(catalog.json_flag).toContain("progress event with text in say");
+    expect(catalog.json_flag).toContain("--quiet, -q and RIGHTNOW_QUIET=1");
     for (const word of ["next", "argv", "error.data", "error.retry_safe", "retry_after_s", "stderr", "started", "running", "download", "recording", "reconnecting", "reconnected"]) {
       expect(catalog.json_flag).toContain(word);
     }
@@ -355,15 +357,17 @@ describe("the guide and the prompt that starts an optimization", () => {
       "## 1. Install the CLI",
       catalog.install.binary,
       "`rightnow whoami --json`",
-      "`rightnow login --request --json`",
+      "Otherwise stop unless error.code is signed_out and human.action is sign_in.",
+      "`rightnow login --json`",
       "Then data.workspace of the login is the one to confirm",
       "`rightnow doctor --json`",
       "`rightnow detect --url ENGINE --json`",
-      "`rightnow catalog --json`",
       "## 4. Measure yours today, after one yes",
       "`rightnow bench --url ENGINE --model SERVED_NAME --json --out yours-today.json`",
+      "`rightnow catalog --json`",
       "`rightnow check ORG/NAME --gpu KINDS --count N --workspace-id WORKSPACE_ID --json`",
-      "the check's exact next entry for rightnow optimize once",
+      "Use the check's exact rightnow optimize step once, from next now or from data.if_yes after the person's yes.",
+      "Require --start-only.",
       "`rightnow runs --workspace-id WORKSPACE_ID --json`",
       "`rightnow run RUN --workspace-id WORKSPACE_ID --wait --until done --news-exit 0 --json`",
       "## 7. On the GPU machine",
@@ -436,6 +440,7 @@ describe("the guide and the prompt that starts an optimization", () => {
   test("the prompt keeps what only the person does, and brings every Never line with its first command", async () => {
     const { NEVER } = await import("../src/agent/text.ts");
     const p = catalog.agent_start_prompt;
+    expect(p).not.toContain("--ours");
     for (const line of [
       "Run one rightnow command per line, without pipes.",
       "Only I press Authorize, say yes to lending a computer, press Start, pay, stop a run, start or stop a server, and accept changes to my code.",
@@ -443,7 +448,10 @@ describe("the guide and the prompt that starts an optimization", () => {
       "Never send my prompts, weights, file paths or host names.",
       "Follow data.guide and data.never.",
       "Everything else in data.never holds.",
-      "run the line in next, unchanged, again and again until data.state is ready",
+      "Unless stopped, run the line in next, unchanged, when offered.",
+      "Never run next automatically after a stop.",
+      "Never repeat the offer automatically.",
+      "When I say that I pressed, run data.resume.",
       "data.if_yes is there: show me data.say and data.question word for word.",
     ]) expect(p.toLowerCase(), line).toContain(line.toLowerCase());
     for (const line of [
@@ -458,7 +466,7 @@ describe("the guide and the prompt that starts an optimization", () => {
       "Call nothing a gain without a confirmed measurement.",
       "If your own host refuses a rightnow command, stop and show me the exact line: an administrator may have to allow it. Never try it another way.",
     ]) expect(NEVER, line).toContain(line);
-    expect(linesOf(p)).toEqual([["guide", "--json"], ["prepare", "MODEL", "--gpu", "here", "--json"], ["login", "--json"]]);
+    expect(linesOf(p)).toEqual([["guide", "--json"], ["prepare", "MODEL", "--gpu", "here", "--json"], ["connect", "--status", "--json"], ["login", "--json"]]);
   });
 
   test("the prompt and the guide agree on starting a kit: the person runs the line in their own terminal, never the agent", async () => {

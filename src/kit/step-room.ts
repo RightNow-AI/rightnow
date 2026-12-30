@@ -18,7 +18,7 @@ type Kit = Pick<StepKit, "dir" | "step" | "manifest">;
  * least. A start is held to the least: the driver keeps some of a card for itself, and a server that finds too little ends
  * whatever else is on it. Null where it was not read, or the cards differ.
  */
-const cardBytes = (m: Pick<Report, "gpu">, rounded: 0.5 | -0.5 = -0.5): number | null => (m.gpu && Number.isFinite(m.gpu.memory_gb) && m.gpu.memory_gb > 0 ? (m.gpu.memory_gb + rounded) * GIB : null);
+const cardBytes = (m: Pick<Report, "gpu">, rounded: 0.5 | -0.5 = -0.5): number | null => (m.gpu?.memory_gb && Number.isFinite(m.gpu.memory_gb) && m.gpu.memory_gb > 0 ? (m.gpu.memory_gb + rounded) * GIB : null);
 /**
  * What stays free where the chip has no memory of its own. A kit's figure is what its server holds on the chip. There the
  * server's own program, its libraries and what it reads the model with come out of the same memory, with the system and

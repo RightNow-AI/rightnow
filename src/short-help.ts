@@ -1,7 +1,8 @@
+import { OURS_HELP } from "./place.ts";
+
 /**
- * The short form of a command's help: what it does, one line to copy, the options most people need, and the one line that
- * shows everything (`rightnow help COMMAND --all`). A help that fits in HELP_WORDS words as it stands is never shortened,
- * so only what is longer has a row here (tests/short-help.test.ts holds the bound and that nothing is lost).
+ * Short descriptions for the first five options on a command's page. Commands without a row use the order
+ * and descriptions in PERSON_HELP. The complete page stays under `rightnow help COMMAND --all`.
  *
  * What a command sends, costs, ends or asks a yes for stays in the short form. It is said shorter, never left out.
  */
@@ -36,16 +37,19 @@ const UNLISTED = "maker, name, type, memory, free memory and free disk";
 const YOURS_TODAY = "An approved file, never used for a price.";
 const ASKED = ["shared-card", "half-precision"];
 const WORKSPACE_ID = "From rightnow whoami.";
-const HERE = "GPU type, or here.";
+const HERE = "One GPU type, or here.";
 const WORKSPACE = "Only in this workspace, by its slug.";
 const RUN = "RUN_ID can be the first eight characters, or last.";
 
 export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
   doctor: {
+    page: { for: "", "kit-dir": "", network: "", report: "Prepare a local report.", out: "Write the report here." },
     agent: "Check local hardware and software for a kit. Nothing leaves this machine unless --network probes service addresses, without machine details. In data.checks, result is pass, warn or fail. A failure blocks the kit here. With --for, start with data.for.fix_first. Install nothing before asking.",
     options: { for: "Check readiness for a model, as ORG/NAME.", network: "List blocked service addresses. Use it alone.", "kit-dir": "With --for, check free space there. Ask first." },
   },
   bench: {
+    says: "Measure the speed of your engine. Ask before sending requests. Results stay here and never set a price.",
+    page: { url: "Engine address.", request: "A request file instead of --model.", loads: "", agreed: "", "api-key-env": "" },
     options: {
       agreed: "Only after a yes, with the same call.",
       loads: "Requests at once (default 1,8,32).",
@@ -73,45 +77,47 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
     },
   },
   prepare: {
-    says: `Prepare Start without ordering or paying. Run the same line again until it says ready.\nWhere it asks, the line it names waits for a person's yes. Only the workspace owner authorizes, agrees, presses Start and pays.\nThe check sends your model ID and settings, for an unlisted GPU also its ${UNLISTED}.\nFor a recorded call use rightnow check.`,
-    agent: `Prepare Start without ordering or paying. Run the same line again until data.state is ready. A line in data.if_yes waits for the person's yes. Only the workspace owner authorizes, agrees, presses Start and pays. The check sends the model ID and settings, for an unlisted GPU also its ${UNLISTED}. For a recorded call use rightnow check.`,
+    says: `Prepare Start without ordering or paying. Each approval command waits for a person's yes.\nOnly the workspace owner authorizes, agrees, presses Start and pays.\nThe check sends your model ID and settings, for an unlisted GPU also its ${UNLISTED}.\nUse your GPUs by default. Use --revision for a full commit. Pair --target-ms with --at-load for concurrent requests.\nFor a recorded call use rightnow check.`,
+    agent: `Prepare Start without ordering or paying. Follow next. Use data.resume after their step. A line in data.if_yes waits for the person's yes. Only the workspace owner authorizes, agrees, presses Start and pays. The check sends the model ID and settings, for an unlisted GPU also its ${UNLISTED}. For a recorded call use rightnow check.`,
     asked: ASKED,
     options: {
-      gpu: HERE, count: "GPUs per type.", own: "Company GPUs. Only if asked for.", personal: "Their own GPU. Only if they say so.",
+      gpu: HERE, count: "Defaults to one for a named type.", own: "Your GPUs for production (default).", ours: OURS_HELP, personal: "For personal use.",
       agreed: "Only after a yes to the whole question.", watch: "Wait for Start and follow the run.",
     },
+    page: { gpu: "", count: "Defaults to one, or the local count with here.", ours: OURS_HELP,
+      personal: "Only for personal use.", agreed: "" },
   },
   login: {
     says: "Sign in with a browser or a device code. Only the workspace owner presses Authorize. Signing in never pays.\nRightNow receives the CLI version, OS and CPU architecture. A new sign-in sends a label: your coding agent or editor if recognized, your system, and a CI marker. The CLI never adds this machine's name.",
     agent: "Sign in here. Only the workspace owner presses Authorize. For a device code, enter it on the page, press Continue, then Authorize. RightNow receives the CLI version, OS and CPU architecture. A new sign-in sends a label: the coding agent or editor if recognized, the system, and a CI marker. The CLI never adds this machine's name. Signing in never pays.",
     options: {
       device: "Show a code instead of the browser (SSH).", wait: "Wait 0 to 900 seconds for Authorize.",
-      label: "Send this label as typed.", request: "Ask first. One direct order, then that access ends.",
+      label: "Send this label as typed.", request: "For a terminal withdrawal. Order on the Start page.",
       workspace: WORKSPACE,
     },
   },
   optimize: {
-    says: `Prepare a run.\nStart with rightnow check. It shows At most and creates no order. It sends your model ID and settings, for an unlisted GPU also its ${UNLISTED}.\nUse its next line once, with every flag. Adding --wait yourself can submit a request.\nOnly the workspace owner presses Start and pays.\nA coding agent starts with rightnow prepare.`,
+    says: `Prepare a run.\nStart with rightnow check. It shows At most and creates no order. It sends your model ID and settings, for an unlisted GPU also its ${UNLISTED}.\nUse its next line once, with every flag. Adding --wait yourself can submit a request.\nOnly the workspace owner presses Start and pays.`,
     agent: `Start with rightnow prepare. Ask first. rightnow check shows At most, creates no order. It sends model ID and settings, for an unlisted GPU its ${UNLISTED}. Use its next line once, unchanged. Adding --wait yourself can submit a request. Only the workspace owner presses Start and pays.`,
     asked: ASKED,
-    options: { gpu: "Type, or here.", own: "Company price, only if requested.", personal: "Personal price, if they say so.", "yours-today": YOURS_TODAY, "body-sha256": "The preview that got a yes." },
-    page: { gpu: HERE, count: "GPUs per type.", own: "", personal: "", "yours-today": "", "no-lend": "", "workspace-id": WORKSPACE_ID },
+    options: { gpu: "Type, or here.", own: "Your GPUs for production (default).", ours: OURS_HELP, personal: "For personal use.", "yours-today": YOURS_TODAY, "body-sha256": "Approved preview." },
+    page: { own: "", ours: OURS_HELP, personal: "", "yours-today": "", "no-lend": "Show Start without lending this computer." },
   },
   check: {
     says: `Check fit and At most, the most a run can cost. Creates no order.\nRightNow receives your model ID and settings, for an unlisted GPU also its ${UNLISTED}.\n--dry-run previews typed settings here. Nothing is sent.\nPublic checks need no sign-in. For a private check or a run, use rightnow login.`,
-    agent: `Check fit and At most, the run limit. Creates no order. RightNow receives the model ID and settings, for an unlisted GPU also its ${UNLISTED}. Private: sign in.`,
+    agent: `Check fit and At most. No order. Sends model ID and settings, for an unlisted GPU its ${UNLISTED}.`,
     asked: ASKED,
     options: {
-      "dry-run": "Sends nothing without a record. Ask data.ask before sending.",
-      gpu: "Type, or here.", own: "Company price, only if requested.", personal: "Personal price, if they say so.", "yours-today": YOURS_TODAY,
+      "dry-run": "Sends nothing without a record, folder or brief. Ask data.ask before sending.",
+      gpu: "Type, or here.", own: "Your GPUs for production (default).", ours: OURS_HELP, personal: "For personal use.", "yours-today": YOURS_TODAY,
       "workspace-id": WORKSPACE_ID, "body-sha256": "Send only the check that got a yes.", "record-sha256": "Record preview that got a yes.", "record-kept": "How long the record is kept, as approved.",
     },
-    page: { "dry-run": "Preview. Ask before sending.", gpu: HERE, count: "GPUs per type.", own: "Company GPUs and price. Only if they say so.", personal: "Their own GPU, also a rented one. Personal price. Only if they say so.", "yours-today": "", "workspace-id": WORKSPACE_ID },
+    page: { "dry-run": "Preview. Ask before sending.", own: "", ours: OURS_HELP, personal: "", "yours-today": "" },
   },
   "check --dry-run": {
     asked: ASKED,
     options: {
-      "dry-run": "Sends nothing without a record. Ask data.ask before sending.", gpu: "One to four types. Use here alone to read local GPUs.", count: "GPUs per type.",
+      "dry-run": "Sends nothing without a record, folder or brief. Ask data.ask before sending.", gpu: "One to four types. Use here alone to read local GPUs.", count: "One GPU by default for a single type.", own: "Your GPUs for production (default).", ours: OURS_HELP, personal: "For personal use.",
     },
   },
   withdraw: {
@@ -127,16 +133,16 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
       state: "Filter this page by state.", limit: "Runs on this page, 1 to 100 (default 50).", after: "With permission. The cursor of the previous page.",
       workspace: WORKSPACE, "workspace-id": "Ask first. The ID from rightnow whoami --json.",
     },
-    page: { after: "The cursor of the previous page, with permission." },
+    page: { state: "", limit: "", after: "The cursor of the previous page, with permission.", workspace: "", "workspace-id": WORKSPACE_ID },
   },
   run: {
     says: `Show a run's state, result, kit and page.\n${RUN}\nTo resume, use the same run ID, workspace slug and workspace ID.`,
     options: {
       watch: "Follow it. Ctrl-C stops updates, not the run.", wait: "Wait for a change.",
-      until: "With --wait: until it ends or needs you.", timeout: "The longest wait.",
+      until: "Wait until it ends or needs you.", timeout: "The longest wait.",
       open: "Open the run's page here.", "workspace-id": "The ID under workspace in rightnow whoami --json.",
     },
-    page: { watch: "Follow the run and its kit. Ctrl-C stops updates, not the run.", open: "", wait: "", until: "", timeout: "", workspace: "", "workspace-id": WORKSPACE_ID },
+    page: { watch: "Ctrl-C stops watching. Your run continues.", open: "", wait: "", until: "", timeout: "" },
   },
   logs: {
     says: `Show stages, steps and time left. Reads only.\n${RUN}\nFilters can hide failures.`,
@@ -174,6 +180,7 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
     },
   },
   "kit serve": {
+    page: { model: "", run: "", "allow-unread-gpus": "", agreed: "", second: "For a kit that names a second model." },
     says: "Serve the kit in the foreground. The example previews the command.\nTo start, use your own Linux terminal outside the agent and replace --json with --run. Ctrl-C stops it.\nKeep the exact kit and model folders. The kit is checked on each start.\nAfter an engine upgrade, --run can serve stock where this kit ran before.",
     agent: "Recheck the kit and run the engine with it in the foreground. JSON and MCP only preview the command. An optimized kit needs a pass on the same unchanged model folder, else startup stops with exit 3. After an engine upgrade, --run can serve stock. Some kit servers let a person approve startup without verification: show data.ask and give them data.line for their own terminal.",
     options: {
@@ -187,7 +194,8 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
     options: { model: "Model folder (default RIGHTNOW_MODEL_DIR).", run: "Run here even with no terminal." },
   },
   "kit verify": {
-    says: "Compare answers and speed with and without the kit. The example reads saved results.\nMeasure on idle GPUs with rightnow kit verify --model MODEL_DIR KIT_DIR.\nOn a busy one it asks first and only compares answers.\nReports stay here unless you use --post.",
+    says: "Compare answers and speed with and without the kit. On a busy GPU it asks first and only compares answers.\nReports stay here unless you use --post. With --last --post, send only the reviewed report.\nUse --yes only in your terminal. Agents use --agreed only after a yes, once within 24 hours.\nUse --retry-report only with approval, for unconfirmed delivery. Set --workspace only for an approved report.",
+    page: { model: "", last: "", requests: "", beside: "", post: "" },
     agent: "Compare answers and speed without and with the kit. Show parity first. Use an idle GPU. On a busy one it asks first and only compares answers. Reports stay here unless you use --post.",
     options: {
       model: "Model folder. Never sent.", last: "Read results without measuring.", post: "Send measurements or a failure code to the run.",
@@ -209,7 +217,8 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
     },
   },
   update: {
-    says: "Update the kit for a run. Use --check first. Neither folder changes.\nVerify on idle GPUs. Switching requires a pass on the same model folder, even with --back.\nMeasurements and error codes stay here unless you use --post.\nFor the CLI itself see rightnow version --human. For the stock engine see rightnow kit rollback --help.",
+    says: "Update the kit for a run. Use --check first. Neither folder changes.\nVerify on idle GPUs. Switching requires a pass on the same model folder, even with --back.\nMeasurements and error codes stay here unless you use --post.\nOnce verified and the switch is approved, use --finish-update. Use --retry-check only with fresh approval for GPU use.",
+    page: { check: "", model: "", back: "", "expect-kit": "", shared: "" },
     agent: "Download the newest kit beside the current one, check it and switch after verification. Use --check first: it changes no kit. Use idle GPUs. Even --no-verify requires a pass on the same model folder. Measurements and error codes stay here unless you add --post. While data.state is verifying, read data.new_kit.dir with kit verify --last --json.",
     options: {
       check: "Look for a newer kit.", model: "Model folder.",
@@ -220,9 +229,10 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
     },
   },
   "setup agent": {
-    says: "Set up coding agents on this computer, and sign in.\nReview files in your terminal. Enter writes nothing. Your changes stay. No key and no sign-in goes into them.\nClaude Code setup checks your sign-in with RightNow, even in a dry run. A new sign-in uses ordinary access.\nCodex previews can show your CLI path. No sign-in.\nMultiple installs? Use this CLI's full path in place of rightnow.",
-    agent: "Set up coding agents on this computer. Only approval in the person's own terminal installs the Claude Code skill and MCP entries. From an agent, a pipe or with --json it shows the plan and exits 3 without writing. No key or sign-in is stored in these files. Edits stay. --target codex previews, can show the CLI path and never signs in. --target claude checks sign-in even with --dry-run. New sign-ins need owner approval.",
+    says: "Set up coding agents on this computer, and sign in.\nReview files in your terminal. Enter writes nothing. Your changes stay. No key and no sign-in goes into them.\nClaude Code setup checks your sign-in with RightNow. Previews skip this check. A new sign-in uses ordinary access.\nCodex previews can show your CLI path. No sign-in.\nMultiple installs? Use this CLI's full path in place of rightnow.",
+    agent: "Set up coding agents on this computer. Only approval in the person's own terminal installs the Claude Code skill and MCP entries. From an agent, a pipe or with --json it shows the plan and exits 3 without writing. No key or sign-in is stored in these files. Edits stay. --target codex previews, can show the CLI path and never signs in. Previews stay local and skip sign-in. New sign-ins need owner approval.",
     options: {
+      show: "Show guide and tool versions and planned changes. Reads only.",
       target: "claude for its skill, codex to preview MCP settings.", "dry-run": "Preview changes without writing.",
       remove: "Undo setup. Your changes stay.", force: "Replace or remove edited RightNow skills.",
     },

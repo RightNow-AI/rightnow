@@ -1066,7 +1066,14 @@ describe("another program named rightnow", () => {
 	}
 
 	itSigns("--login signs in with the very program that was just placed, by its path, also behind another program of that name", () => {
-		const signs = `#!/bin/sh\n# ${OURS}\nif [ "\${1:-}" = login ]; then printf 'SIGNS IN %s\\n' "$0"; exit 7; fi\nprintf 'rightnow ${floor}\\n'\n`;
+		const signs = `#!/bin/sh
+# ${OURS}
+if [ "\${1:-}" = login ]; then
+  [ -z "\${BUN_OPTIONS+x}\${BUN_BE_BUN+x}\${RIGHTNOW_INSTALL_COPY+x}" ] || exit 8
+  printf 'SIGNS IN %s\\n' "$0"; exit 7
+fi
+printf 'rightnow ${floor}\\n'
+`;
 		const go = (flags: string[], env: Record<string, string>, bytes = signs) => {
 			const f = fixture(), home = path.join(f.root, "home"), usual = path.join(home, ".local", "bin"), own = path.join(home, ".local", "share", "rightnow-cli", "bin");
 			writeMirror(f, "rightnow-linux-x64", bytes);
@@ -1076,7 +1083,7 @@ describe("another program named rightnow", () => {
 			return { status: r.status, said: output(r), ours: shellPath(path.join(own, "rightnow")), left: readdirSync(path.join(f.root, "temp")) };
 		};
 		for (const [flags, env] of [[["--login"], {}], [[], { RIGHTNOW_LOGIN: "1" }]] as const) {
-			const r = go([...flags], env);
+			const r = go([...flags], { ...env, BUN_BE_BUN: "1", BUN_OPTIONS: "--preload ./absent.ts", RIGHTNOW_INSTALL_COPY: "stale" });
 			// The sign-in's own end is the installer's, and nothing of the install stays behind.
 			expect([r.status, r.left], r.said).toEqual([7, []]);
 			expect(r.said).toContain(`SIGNS IN ${r.ours}\n`);
@@ -1092,6 +1099,53 @@ describe("another program named rightnow", () => {
 		const fell = go(["--login"], {}, signs.replace(`rightnow ${floor}`, "rightnow 0.0.1"));
 		expect(fell.status).not.toBe(0);
 		expect(fell.said).not.toMatch(/SIGNS IN|Signing in|THE OTHER ONE/);
+	}, 60_000);
+	const connectInstall = (version = floor) => {
+		const f = fixture(), usual = path.join(f.root, "home/.local/bin"), other = path.join(usual, "rightnow");
+		mkdirSync(usual, { recursive: true });
+		writeFileSync(other, "#!/bin/sh\necho THE OTHER ONE\n", { mode: 0o755 });
+		writeMirror(f, "rightnow-linux-x64", `#!/bin/sh
+# ${OURS}
+if [ "\${1:-}" = connect ]; then
+  [ -z "\${BUN_OPTIONS+x}\${BUN_BE_BUN+x}\${RIGHTNOW_INSTALL_COPY+x}" ] || exit 8
+  printf 'CONNECT %s\\n' "$0"; exit 7
+fi
+printf 'rightnow ${version}\\n'
+`);
+		return { f, script: signSums(f), env: pathEnv(f, usual), other, ours: shellPath(path.join(f.root, "home/.local/share/rightnow-cli/bin/rightnow")) };
+	};
+	for (const ci of [true, false]) itSigns(`--connect with ${ci ? "CI" : "no terminal and no agent"} ends with directions and never starts connect`, () => {
+		const { f, script, env } = connectInstall();
+		const r = runInstall(script, f, ["--version", floor, "--connect"], { ...env, ...(ci && { CI: "true" }) }, "", "");
+		expect(r.status, output(r)).toBe(0);
+		expect(output(r)).toContain("Downloading rightnow-linux-x64, 0 s so far.");
+		expect(output(r)).toContain("Nothing was offered.");
+		expect(output(r)).toContain("~/.local/share/rightnow-cli/bin/rightnow connect");
+		expect(output(r)).not.toMatch(/CONNECT |THE OTHER ONE|Next, type|Signing in|about a minute/);
+		expect(readdirSync(path.join(f.root, "temp"))).toEqual([]);
+	});
+	it.skipIf(process.platform === "win32" || !hasEd25519)("--connect runs the checked file from its own folder at a terminal, even behind another rightnow", async () => {
+		for (const mode of ["person", "CI", "wrong version"]) {
+			const { f, script, env, other, ours } = connectInstall(mode === "wrong version" ? "0.0.1" : floor);
+			let screen = "";
+			const child = Bun.spawn([shell, script, "--target", "linux-x64", "--base-url", "file://" + encodeURI(f.mirror), "--version", floor, "--connect"], {
+				cwd: f.root, env: { ...cleanedEnv(f.root), ...env, TERM: "xterm", NO_COLOR: "1", BUN_BE_BUN: "1",
+					BUN_OPTIONS: "--preload ./absent.ts", RIGHTNOW_INSTALL_COPY: "stale", ...(mode === "CI" && { CI: "true" }) },
+				terminal: { cols: 200, rows: 40, data: (_, d) => { screen += new TextDecoder().decode(d); } },
+			});
+			const status = await child.exited;
+			child.terminal?.close();
+			expect(screen).not.toMatch(/THE OTHER ONE|Next, type/);
+			expect(readFileSync(other, "utf8")).toBe("#!/bin/sh\necho THE OTHER ONE\n");
+			if (mode === "person") {
+				expect(status, screen).toBe(7);
+				expect(screen).toContain(`CONNECT ${ours}`);
+			} else {
+				expect(screen).not.toContain("CONNECT ");
+				if (mode === "CI") expect(status, screen).toBe(0);
+				else expect(status, screen).not.toBe(0);
+			}
+		}
 	}, 60_000);
 	itSigns("a failed removal during an interrupted install still leaves the older program in place", () => {
 		const f = fixture();

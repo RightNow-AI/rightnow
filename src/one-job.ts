@@ -308,7 +308,7 @@ export function gpuCountNotRun(value: unknown, request?: unknown, named?: unknow
     say + " Stop. Do not submit."), { person: say });
   if (!Array.isArray(value) || value.length < 1 || value.length > MAX_GPUS) return unconfirmed();
   const { candidates, kind, ...one } = o(request), first = Array.isArray(candidates) ? o(candidates[0]) : one, requested = first.gpu_count;
-  const instead = insteadFor(readInstead(named), { ...first, personal: kind === "personal" });
+  const instead = insteadFor(readInstead(named), { ...first, personal: kind === "personal" || one.runs_on === "theirs" });
   const counts: number[] = [];
   for (const entry of value) {
     const n = count(entry);

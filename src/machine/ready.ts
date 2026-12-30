@@ -1,4 +1,4 @@
-import { statfsSync, statSync } from "node:fs";
+import { accessSync, constants, statfsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { usage } from "../core/errors.ts";
@@ -9,7 +9,7 @@ import { GB } from "../core/size.ts";
 import { marks, rows } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
-import { freeBytes, hfConfig, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
+import { freeBytes, hfLocal, hfRoots, type HfLocal, type HfRootFrom, type StatFs } from "./hf.ts";
 import { hostFree } from "../own/road.ts";
 import { IN_WINDOWS, macToday, systemHere, WINDOWS_DRIVE, WSL_ROAD, WSL_UNREAD, WSL_USE } from "../own/able.ts";
 import { DISK_GUIDE, DISK_RULE_GB, gpuNamed, hidesSays, onMacChip, type Check, type Report } from "./doctor.ts";
@@ -28,7 +28,7 @@ export const VERDICTS = ["ready", "fix_first"] as const;
 export type ReadyVerdict = (typeof VERDICTS)[number];
 
 /** What to fix first, in the order it is fixed: each one only once the ones before it hold. */
-export const FIXES = ["not_linux", "no_gpu", "weights_missing", "weights_incomplete", "no_python", "no_engine", "no_runtime", "disk_low", "no_free_gpu"] as const;
+export const FIXES = ["not_linux", "no_gpu", "weights_missing", "weights_incomplete", "no_python", "no_runtime", "kit_not_writable", "disk_low", "no_free_gpu"] as const;
 export type Fix = (typeof FIXES)[number];
 
 export interface ReadyFor {
@@ -60,27 +60,20 @@ export interface ReadyFor {
   engine: { name: string; version: string } | null;
   /** Only where engine is null: the engine whose command is on PATH and did not say its version in time. */
   engine_unread?: string;
-  /**
-   * What calls such a model: "engine", a serving engine, where its config.json says that it writes text. Every other one can
-   * be served by an engine or called by the person's own Python, and a kit for that needs no engine: "not_known".
-   */
+  /** The files alone do not say whether the person uses an engine or their own Python. */
   called_by: "engine" | "not_known";
   /** Only where that is not known: the library in the python3 on PATH that the model's config.json was written with, or null. */
   library?: { name: string; version: string } | null;
-  /** Only where that python3 was not started and its files do not say whether it has that library: the library's name. */
+  /** When the library's presence could not be confirmed, including a timed out reading. */
   library_unread?: string;
   /** Only where both are possible and this machine has the library alone: both ways, in plain words. */
   ways?: string;
 }
 
-/** The end of a class name in config.json by which every library says that a model writes text. No name of a model or a family counts. */
-const WRITES_TEXT = /(?:ForCausalLM|LMHeadModel)$/;
-export function calledBy(config: Record<string, unknown> | null): ReadyFor["called_by"] {
-  const names = config?.architectures;
-  return Array.isArray(names) && names.length > 0 && names.every(n => typeof n === "string" && WRITES_TEXT.test(n)) ? "engine" : "not_known";
-}
-
 export interface ReadyDeps {
+  /** The bounded local look has already read these. Do not open those disks again. */
+  observed?: { weights: HfLocal; indexed: boolean; partial: boolean; disk: { cache: number | null; home: number | null; kit: number | null; kitWritable?: boolean | null } };
+  revision?: string;
   env?: Env;
   /** Tests only: the free space of a folder's disk. */
   statfs?: StatFs;
@@ -90,16 +83,16 @@ export interface ReadyDeps {
   library?: { name: string; version: string } | null;
   /** The name of that library, where nobody knows whether that Python has it. */
   library_unread?: string;
-  /** How this computer starts Hugging Face's command. */
-  hf?: HfStart;
+  /** How this computer starts Hugging Face's command. Null means the reading did not finish. */
+  hf?: HfStart | null;
 }
 
 /** Only inspect a folder the person named. Do not walk its contents or return its name. */
-export function kitDestination(path: string): string {
+export function kitDestination(path: string, directory = () => statSync(path).isDirectory()): string {
   const absolute = process.platform === "win32" ? /^[A-Za-z]:[\\/]/.test(path) : isAbsolute(path);
   if (absolute && !/^[\\/]{2}/.test(path) && !/[\x00-\x1f\x7f]/.test(path)) {
     try {
-      if (statSync(path).isDirectory()) return path;
+      if (directory()) return path;
     } catch { /* Do not include the local path in errors. */ }
   }
   throw usage("--kit-dir needs the absolute path of an existing local folder.");
@@ -114,22 +107,22 @@ function freeGb(bytes: number | null): number | null {
 }
 
 const SEE_GPU = "Follow the GPU check above.";
-function sayFor(fix: Fix, id: string, hf: HfStart): string {
+function sayFor(fix: Fix, id: string, hf: HfStart, revision?: string): string {
   switch (fix) {
     case "not_linux":
       return "Run this on the Linux machine with the GPUs. A kit runs only there.";
     case "no_gpu":
       return "No NVIDIA or AMD GPU was read here. Check that nvidia-smi, amd-smi or rocm-smi runs on this machine.";
     case "weights_missing":
-      return `The weights of ${id} are not in the Hugging Face cache on this machine. Download them here first, for example with: ${hfLine(id, null, hf.start)}`;
+      return `The weights of ${id} are not in the Hugging Face cache on this machine. Download them here first with ${hfLine(id, revision, hf.start)}`;
     case "weights_incomplete":
       return `The weights of ${id} in the Hugging Face cache are not complete. Run the same download again to finish them.`;
     case "no_python":
       return "Kit warm and verify need Python 3. Check that python3 --version runs in the kit environment.";
-    case "no_engine":
-      return "No vllm or sglang runs from PATH here. Install the engine and version the run's order names.";
     case "no_runtime":
       return `Nothing that calls ${id} was found here. If vllm or sglang serves it for you, install the engine and version the run's order names. If your own Python calls it, activate the environment that does: a kit for that needs no serving engine.`;
+    case "kit_not_writable":
+      return "Choose a kit folder you can write to.";
     case "disk_low":
       return "A checked disk reports no free space. Check the drives for your kit and model.";
     case "no_free_gpu":
@@ -138,10 +131,9 @@ function sayFor(fix: Fix, id: string, hf: HfStart): string {
 }
 
 /** Is this machine ready for the model `id` (checked by the caller as a Hugging Face id), from `r` (doctor's report)? */
-export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
+function localDisks(r: Report, d: ReadyDeps, w: HfLocal) {
   const env = d.env ?? process.env;
   const statfs = d.statfs ?? ((p: string) => statfsSync(p));
-  const w = hfLocal(id, env);
   const cacheFolder = hfRoots(env).find((x) => x.from === w.from)?.path ?? hfRoots(env)[0]!.path;
   const inside = WSL_ROAD.open && !!systemHere(r.os, env).inWindows;
   const host = inside ? hostFree(env) : undefined;
@@ -151,41 +143,63 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
   };
   const cache = room(cacheFolder);
   const home = room(d.home ?? homedir());
-  const kit = d.kitDir === undefined ? undefined : room(d.kitDir, true);
+  let kitWritable = true;
+  if (d.kitDir !== undefined) {
+    try { accessSync(d.kitDir, constants.W_OK | constants.X_OK); } catch { kitWritable = false; }
+  }
+  return { cache, home, kit: d.kitDir === undefined ? null : room(d.kitDir, true), kitWritable };
+}
+
+export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
+  const w = d.observed?.weights ?? hfLocal(id, d.env ?? process.env, undefined, d.revision);
+  const { cache, home, kit: destination, kitWritable } = d.observed?.disk ?? localDisks(r, d, w);
+  const kit = d.kitDir === undefined ? undefined : destination;
   const disks = kit === undefined ? [cache, home] : [cache, home, kit];
   const low = disks.some(bytes => bytes !== null && bytes < DISK_RULE_GB * GB);
-  const diskOk = low ? false : disks.includes(null) ? null : true;
+  // A network folder is not tried here, so its right to write stays unknown. Only a folder that refuses is in the way.
+  const blocked = kitWritable === false;
+  const diskOk = low || blocked ? false : (kit !== undefined && kitWritable !== true) || disks.includes(null) ? null : true;
   const fixes: Fix[] = [];
   // doctor's own check says whether a kit can be for this system, and Linux is one without it.
   if (r.os !== "linux" && !r.checks.some(c => c.id === "os" && c.state === "true")) fixes.push("not_linux");
   if (!r.gpu) fixes.push("no_gpu");
-  if (!w.found || (!w.config && w.safetensors === 0)) fixes.push("weights_missing");
-  else if (!w.config || w.safetensors === 0 || w.missing_shards > 0 || w.dangling > 0 || w.incomplete) fixes.push("weights_incomplete");
+  const files = w.safetensors > 0 || d.observed?.indexed;
+  if (d.observed?.partial) fixes.push("weights_incomplete");
+  else if (!w.found || (!w.config && !files)) fixes.push("weights_missing");
+  else if (!w.config || !files || w.missing_shards > 0 || w.dangling > 0 || w.incomplete) fixes.push("weights_incomplete");
   // One that is there and was not started is no missing Python either.
   if (r.os === "linux" && !r.checks.some(c => c.id === "python3" && (c.state === "true" || (c.state === "unknown" && typeof c.value === "string")))) fixes.push("no_python");
-  const called_by = calledBy(hfConfig(id, env)), library = called_by === "engine" ? undefined : d.library ?? null, unread = library === null && !r.engine ? d.library_unread : undefined;
+  const library = d.library ?? null, unread = library === null && !r.engine ? d.library_unread : undefined;
   // A command that is there and did not say its version, in time or at all, is no missing engine.
   const slow = r.checks.find(c => c.id === "engine" && c.state === "unknown" && typeof c.value === "string")?.value as string | undefined;
   // Nor is a library that nobody could read a missing one.
-  if (!r.engine && !slow && !library && !unread) fixes.push(called_by === "engine" ? "no_engine" : "no_runtime");
+  if (!r.engine && !slow && !library && !unread) fixes.push("no_runtime");
   // A guide cannot establish an archive's size. Pull checks the remaining download and unpack bytes.
+  if (blocked) fixes.push("kit_not_writable");
   if (disks.includes(0)) fixes.push("disk_low");
-  if (r.gpu && Array.isArray(r.free_gpus) && r.free_gpus.length === 0) fixes.push("no_free_gpu");
-  const fix = fixes[0] ?? null, hf = d.hf ?? HF_ELSEWHERE, gets = fix === "weights_missing" || fix === "weights_incomplete";
+  const other = r.other_gpus;
+  const free = !Array.isArray(r.free_gpus) || other?.gpus === null ? null : r.free_gpus.length + (other?.gpus?.filter(g => !g.busy).length ?? 0);
+  if (r.gpu && free === 0) fixes.push("no_free_gpu");
+  const fix = fixes[0] ?? null, hf = d.hf ?? HF_ELSEWHERE, gets = fix === "weights_missing" || (fix === "weights_incomplete" && !d.observed?.partial);
   return {
     model: id,
     verdict: fix ? "fix_first" : "ready",
     fix_first: fix,
-    say: fix === "no_gpu" && (inside || r.gpu_without_driver || r.gpu_driver || (r.gpu_tool && r.gpu_tool.state !== "no_answer")) ? SEE_GPU : fix ? sayFor(fix, id, hf) : null,
-    ...(gets && { download_line: hfLine(id, null, hf.start), ...(hf.help !== null && { download_help: hf.help }) }),
+    say: gets && d.hf === null ? "The model files are missing or incomplete. The download command is not known."
+      : fix === "weights_incomplete" && d.observed?.partial ? "Some model files could not be checked. Check the local snapshot and its index."
+      : fix === "no_gpu" && (d.observed || r.gpu_without_driver || r.gpu_driver || (r.gpu_tool && r.gpu_tool.state !== "no_answer") || (WSL_ROAD.open && systemHere(r.os, d.env).inWindows)) ? SEE_GPU : fix ? sayFor(fix, id, hf, d.revision) : null,
+    ...(gets && (d.hf === null ? { download_help: "The download command is not known." }
+      : { download_line: hfLine(id, d.revision, hf.start), ...(hf.help !== null && { download_help: hf.help }) })),
     weights: { found: w.found, cache: w.from, revision: w.revision, config: w.config, safetensors: w.safetensors, missing_shards: w.missing_shards, dangling: w.dangling, incomplete: w.incomplete, gb: gb(w.bytes) ?? 0 },
     disk: { rule_gb: DISK_RULE_GB, cache_free_gb: freeGb(cache), home_free_gb: freeGb(home), ok: diskOk,
       ...(kit !== undefined && { kit_free_gb: freeGb(kit), kit_free_bytes: kit }) },
-    gpus: { name: r.gpu?.name ?? null, count: r.gpu?.count ?? 0, free: Array.isArray(r.free_gpus) ? r.free_gpus.length : null },
+    gpus: { name: other ? "mixed" : r.gpu?.name ?? null, count: (r.gpu?.count ?? 0) + (other?.gpu.count ?? 0), free },
     engine: r.engine ? { name: r.engine.name, version: r.engine.version } : null,
-    called_by, ...(slow !== undefined && { engine_unread: slow }), ...(library !== undefined && { library }), ...(unread !== undefined && { library_unread: unread }),
+    called_by: "not_known", ...(slow !== undefined && { engine_unread: slow }), library, ...(unread !== undefined && { library_unread: unread }),
     ...(library && !r.engine && { ways: `The python3 here has ${library.name}, so your own code can call the model, and a kit for that needs no serving engine. If vllm or sglang serves it for you, install the engine and version the run's order names first.` }),
-    ...(unread !== undefined && { ways: `rightnow doctor did not start the python3 here, and its files do not say whether it has ${unread}. To see it: python3 -m pip show ${unread}. With it your own code can call the model, and a kit for that needs no serving engine.` }),
+    ...(unread !== undefined && { ways: (d.observed ? `Whether python3 has ${unread} is not known.`
+      : `rightnow doctor did not start the python3 here, and its files do not say whether it has ${unread}.`) +
+      ` To see it: python3 -m pip show ${unread}. With it your own code can call the model, and a kit for that needs no serving engine.` }),
   };
 }
 
@@ -207,7 +221,7 @@ const gbText = (v: number): string => {
  * Each thing to fix as the --for line names it (the end of "Not ready for <id>: ..."), and the one step that fixes it
  * as its Next line. data.for.say keeps the whole sentence: these are a person's short form of it.
  */
-function fixWords(fix: Fix, id: string, line = hfLine(id)): { why: string; next: string } {
+export function fixWords(fix: Fix, id: string, line = hfLine(id)): { why: string; next: string } {
   switch (fix) {
     case "not_linux":
       return { why: "a kit runs on Linux only", next: `run rightnow doctor --for ${id} on the Linux machine with the GPUs` };
@@ -219,10 +233,10 @@ function fixWords(fix: Fix, id: string, line = hfLine(id)): { why: string; next:
       return { why: "its weights here are not complete", next: line };
     case "no_python":
       return { why: "Python 3 could not be confirmed", next: "check that python3 --version runs in the kit environment" };
-    case "no_engine":
-      return { why: "no vllm or sglang runs from PATH", next: "install the engine and version the run's order names" };
     case "no_runtime":
       return { why: "nothing that calls it was found", next: "install the engine that serves it for you, or activate the Python that calls it" };
+    case "kit_not_writable":
+      return { why: "you cannot write to the kit folder", next: "choose a writable kit folder" };
     case "disk_low":
       return { why: "a checked disk reports no free space", next: "check free space on the drives for your kit and model" };
     case "no_free_gpu":
@@ -279,12 +293,14 @@ const DRIVER_NOTE: Record<NonNullable<Report["gpu_driver"]>["state"], string> = 
 
 /** What a person reads of this machine's GPUs behind their name, or that none was read. `rightnow doctor` and `rightnow` alone (home.ts) say the same. */
 /** `row`: for one row of the first screen, where a long name of a card stands before it. */
-export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver" | "gpu_without_driver" | "gpu_driver" | "gpu_tool">, row = false): string {
+export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver" | "gpu_without_driver" | "gpu_driver" | "gpu_tool" | "other_gpus">, row = false): string {
   if (!r.gpu && r.gpu_driver) return DRIVER_NOTE[r.gpu_driver.state];
   if (!r.gpu && r.gpu_tool && r.gpu_tool.state !== "no_answer") return `${r.gpu_tool.name} is here and was not asked`;
   if (r.gpu_without_driver) return `${r.gpu_without_driver.count}x ${r.gpu_without_driver.maker.toUpperCase()} on PCI`;
   if (!r.gpu && r.gpu_by_driver) return "a driver, but no tool of its maker answers";
   if (!r.gpu) return r.os === "darwin" ? "no Apple chip read" : "no NVIDIA or AMD GPU read";
+  if (r.other_gpus) return [{ gpu: r.gpu, gpus: r.gpus }, r.other_gpus].map(({ gpu, gpus }) =>
+    `${gpu.vendor} ${gpus ? gpus.filter(g => g.busy).length + " in use" : "use not read"}`).join(", ");
   // A short list names the GPUs in use. More than two read as a count, so 8 busy GPUs stay one short row.
   const all = r.gpus ?? [];
   const busy = all.filter((g) => g.busy).map((g) => g.index);
@@ -297,14 +313,14 @@ export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver" 
         : busy.length > 2
           ? `${busy.length} of ${all.length} in use`
           : row && all.length === 1 ? "in use" : `GPU ${busy.join(", ")} in use`;
-  const memory = r.gpu.mixed ? "of different kinds" : r.gpu.shared ? `${r.gpu.memory_gb} GB shared with the computer` : `${r.gpu.memory_gb} GB${r.gpu.count > 1 ? " each" : ""}`;
+  const memory = r.gpu.mixed ? "of different kinds" : !r.gpu.memory_gb ? "memory not known" : r.gpu.shared ? `${r.gpu.memory_gb} GB shared with the computer` : `${r.gpu.memory_gb} GB${r.gpu.count > 1 ? " each" : ""}`;
   // macOS has no word for what uses its chip, so nothing is missing where none is said.
-  if (onMacChip(r)) return [r.gpu.memory_gb ? memory : "memory not read", ...(row ? [] : r.gpu.virtual ? ["a virtual chip"] : r.gpu.chip_word ? [`type ${r.gpu.chip_word}`] : [])].join(", ");
+  if (onMacChip(r)) return [memory, ...(row ? [] : r.gpu.virtual ? ["a virtual chip"] : r.gpu.chip_word ? [`type ${r.gpu.chip_word}`] : [])].join(", ");
   return [memory, ...(r.gpu.sm && !row ? [r.gpu.sm] : []), use].join(", ");
 }
 
 /** The note beside a doctor check: what a person needs from it, in a few words. The whole reason stays in data.checks[].why. */
-function checkNote(c: Check, r: Report): string {
+export function checkNote(c: Check, r: Report): string {
   switch (c.id) {
     case "os":
       return c.state !== "true" ? "a kit runs on Linux, ordering works here" : c.why === `${IN_WINDOWS}.` ? "inside Windows (WSL)" : "";
@@ -320,7 +336,7 @@ function checkNote(c: Check, r: Report): string {
     case "disk":
       return `${c.why.includes(WINDOWS_DRIVE) ? "Windows drive" : "home disk"} ${c.state === "unknown" ? "not read" : "only"}`;
     case "user":
-      return c.value === "root" ? "the kit runs as root too" : "";
+      return c.value === "root" ? "checks use an ordinary user" : "";
     case "agent_skill":
       if (c.state === "false" && c.value === VERSION) return SKILL_DIFF;
       if (typeof c.value === "string" && skillNewer(c.value)) return `CLI ${VERSION}. Check --version with the newer CLI's full path.`;
@@ -349,6 +365,7 @@ const OS_NAMES: ReadonlyMap<string, string> = new Map([
  */
 function checkValue(c: Check, r: Report, room: number): string {
   // The name of the first one would stand for all of them. Each has its own line below.
+  if (c.id === "gpu" && r.other_gpus && r.gpu) return `${r.gpu.count + r.other_gpus.gpu.count} GPUs`;
   if (c.id === "gpu" && r.gpu?.mixed) return `${r.gpu.count} GPUs`;
   if (c.id === "gpu" && r.gpu) {
     const count = `${r.gpu.count}x `;
@@ -378,7 +395,7 @@ function gpuLine(g: NonNullable<Report["gpu_list"]>[number], room: number): stri
  * Linux inside Windows cannot tell a missing GPU from an old driver, so that row is a step to take and no fault.
  * The data keeps every grade, which an agent reads before a kit's step.
  */
-function shownAs(c: Check, r: Report): Check["result"] | "plain" {
+export function shownAs(c: Check, r: Report): Check["result"] | "plain" {
   if (c.id === "gpu" && c.why.includes(WSL_UNREAD)) return "warn";
   const broken = !!(r.gpu_driver || r.gpu_without_driver || r.gpu_by_driver);
   return (c.id === "os" && c.state !== "true") || (c.id === "gpu" && c.state === "false" && !broken) || (c.id === "engine" && c.state === "unknown" && c.value === null) ? "plain" : c.result;

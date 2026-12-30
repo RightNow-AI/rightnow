@@ -14,12 +14,12 @@ type Env = Record<string, string | undefined>;
 export type HfRootFrom = "HF_HUB_CACHE" | "HF_HOME" | "XDG_CACHE_HOME" | "default";
 
 /** The hub's cache folders, in the order the hub itself reads them, each with where it came from. */
-export function hfRoots(env: Env): { path: string; from: HfRootFrom }[] {
+export function hfRoots(env: Env, home = homedir()): { path: string; from: HfRootFrom }[] {
   const roots: { path: string; from: HfRootFrom }[] = [];
   if (env.HF_HUB_CACHE) roots.push({ path: resolve(env.HF_HUB_CACHE), from: "HF_HUB_CACHE" });
   if (env.HF_HOME) roots.push({ path: join(resolve(env.HF_HOME), "hub"), from: "HF_HOME" });
   if (env.XDG_CACHE_HOME && isAbsolute(env.XDG_CACHE_HOME)) roots.push({ path: join(env.XDG_CACHE_HOME, "huggingface", "hub"), from: "XDG_CACHE_HOME" });
-  roots.push({ path: join(homedir(), ".cache", "huggingface", "hub"), from: "default" });
+  roots.push({ path: join(home, ".cache", "huggingface", "hub"), from: "default" });
   return roots;
 }
 
@@ -62,6 +62,16 @@ export function modelOfLink(v: string, allowSingle = false): { model: string; re
   return { model, ...(named !== undefined && named !== "main" && (/^[0-9a-f]{40}$/.test(named) ? { revision: named } : { left_out: true as const })) };
 }
 
+/** Doctor must never replace a named commit with the default snapshot. */
+export function doctorModel(name: string): { model: string; revision?: string } | null {
+  const commit = /^((?:https:\/\/)?(?:huggingface|hf)\.co\/[^/?#]+\/[^/?#]+)\/commit\/([0-9a-f]{40})\/?(?:[?#]\S*)?$/.exec(name);
+  const link = modelOfLink(commit ? commit[1] + "/tree/" + commit[2] : name);
+  if (link) return link.left_out ? null : link;
+  const [model, revision, extra] = name.split("@");
+  if (!model || !isModelId(model) || extra !== undefined || (revision !== undefined && !/^[0-9a-f]{40}$/.test(revision))) return null;
+  return { model, revision };
+}
+
 /** The most entries read in one snapshot, and how deep: a model folder holds tens of files, never thousands. */
 const MAX_ENTRIES = 10_000;
 const MAX_DEPTH = 3;
@@ -74,7 +84,7 @@ export interface HfLocal {
   found: boolean;
   /** Which cache folder holds it, by the variable's name. */
   from: HfRootFrom | null;
-  /** The snapshot read: the commit refs/main names, else the newest snapshot folder. */
+  /** The snapshot read: a requested commit, otherwise refs/main or the newest snapshot folder. */
   revision: string | null;
   config: boolean;
   safetensors: number;
@@ -91,24 +101,38 @@ export interface HfLocal {
 const NOT_FOUND: HfLocal = { found: false, from: null, revision: null, config: false, safetensors: 0, missing_shards: 0, dangling: 0, incomplete: false, bytes: 0 };
 
 /** The model's folder in `root`: models--<org>--<name>, else the same name in another case (the hub's ids ignore case). */
-export function modelFolder(root: string, id: string): string | null {
+export function modelFolder(root: string, id: string, unread?: () => void): string | null {
   const want = `models--${id.replace("/", "--")}`;
   if (existsSync(join(root, want))) return join(root, want);
   try {
     const hit = readdirSync(root).find((n) => n.toLowerCase() === want.toLowerCase());
     return hit ? join(root, hit) : null;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") unread?.();
     return null;
   }
 }
 
-/** The snapshot to read: the commit refs/main names (40 hex), else the newest snapshot folder by its time. */
-function snapshotOf(folder: string): { path: string; revision: string } | null {
+/** An explicit commit stands alone. Otherwise use refs/main or the newest snapshot folder by its time. */
+function snapshotOf(folder: string, unread?: () => void, revision?: string): { path: string; revision: string } | null {
+  if (revision !== undefined) {
+    if (!/^[0-9a-f]{40}$/.test(revision)) return null;
+    const path = join(folder, "snapshots", revision);
+    try {
+      if (lstatSync(path).isDirectory()) return { path, revision };
+      unread?.();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") unread?.();
+    }
+    return null;
+  }
   try {
-    const main = readFileSync(join(folder, "refs", "main"), "utf8").trim();
+    const ref = join(folder, "refs", "main"), info = unread && lstatSync(ref);
+    const main = !info || (info.isFile() && info.size <= 1024) ? readFileSync(ref, "utf8").trim() : "";
+    if (!main) unread?.();
     if (/^[0-9a-f]{40}$/.test(main) && existsSync(join(folder, "snapshots", main))) return { path: join(folder, "snapshots", main), revision: main };
-  } catch {
-    // no refs/main
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") unread?.();
   }
   try {
     const snaps = readdirSync(join(folder, "snapshots"))
@@ -116,7 +140,8 @@ function snapshotOf(folder: string): { path: string; revision: string } | null {
       .map((n) => ({ n, t: statSync(join(folder, "snapshots", n)).mtimeMs }))
       .sort((a, b) => b.t - a.t);
     return snaps[0] ? { path: join(folder, "snapshots", snaps[0].n), revision: snaps[0].n } : null;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") unread?.();
     return null;
   }
 }
@@ -156,18 +181,26 @@ export function hfConfig(id: string, env: Env): Record<string, unknown> | null {
  * The model's weights in the local cache: whether it is there, which snapshot, config.json, how many safetensors files,
  * shards its index names that are missing, links whose file is gone, an unfinished download, and the bytes on disk.
  */
-export function hfLocal(id: string, env: Env): HfLocal {
-  for (const root of hfRoots(env)) {
-    const folder = modelFolder(root.path, id);
+export function hfLocal(id: string, env: Env, inspect?: {
+  roots: ReturnType<typeof hfRoots>;
+  snapshot(at: string): void;
+  file(name: string, real: string, bytes: number, identity: string): void;
+  partial(): void;
+}, revision?: string): HfLocal {
+  for (const root of inspect?.roots ?? hfRoots(env)) {
+    const folder = modelFolder(root.path, id, inspect?.partial);
     if (!folder) continue;
-    const snap = snapshotOf(folder);
+    const snap = snapshotOf(folder, inspect?.partial, revision);
+    if (revision !== undefined && !snap) continue;
     let incomplete = false;
-    try {
+    // Unfinished blobs in the shared store may belong to another revision.
+    if (revision === undefined) try {
       incomplete = readdirSync(join(folder, "blobs")).some((n) => n.endsWith(".incomplete"));
-    } catch {
-      // no blobs folder
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") inspect?.partial();
     }
     if (!snap) return { ...NOT_FOUND, found: true, from: root.from, incomplete };
+    inspect?.snapshot(snap.path);
     const seen = new Set<string>();
     const names = new Set<string>();
     let entries = 0;
@@ -179,10 +212,11 @@ export function hfLocal(id: string, env: Env): HfLocal {
       try {
         list = readdirSync(dir);
       } catch {
+        inspect?.partial();
         return;
       }
       for (const n of list) {
-        if (++entries > MAX_ENTRIES) return;
+        if (++entries > MAX_ENTRIES) { inspect?.partial(); return; }
         const p = join(dir, n);
         const name = rel ? `${rel}/${n}` : n;
         let st;
@@ -191,13 +225,20 @@ export function hfLocal(id: string, env: Env): HfLocal {
         } catch {
           try {
             if (lstatSync(p).isSymbolicLink()) dangling++;
+            else inspect?.partial();
           } catch {
             // gone while it was read
+            inspect?.partial();
           }
           continue;
         }
         if (st.isDirectory()) {
+          if (inspect) {
+            try { if (lstatSync(p).isSymbolicLink()) { inspect.partial(); continue; } }
+            catch { inspect.partial(); continue; }
+          }
           if (depth < MAX_DEPTH) walk(p, depth + 1, name);
+          else inspect?.partial();
           continue;
         }
         if (!st.isFile()) continue;
@@ -207,15 +248,17 @@ export function hfLocal(id: string, env: Env): HfLocal {
         try {
           real = realpathSync(p);
         } catch {
-          // counted by its own path
+          if (inspect) { inspect.partial(); continue; }
         }
-        if (seen.has(real)) continue;
-        seen.add(real);
+        const identity = inspect && st.ino ? st.dev + ":" + st.ino : real;
+        inspect?.file(name, real, st.size, identity);
+        if (seen.has(identity)) continue;
+        seen.add(identity);
         bytes += st.size;
       }
     };
     walk(snap.path, 1, "");
-    const missing = indexShards(snap.path).filter((s) => !names.has(s)).length;
+    const missing = inspect ? 0 : indexShards(snap.path).filter((s) => !names.has(s)).length;
     return { found: true, from: root.from, revision: snap.revision, config: names.has("config.json"), safetensors, missing_shards: missing, dangling, incomplete, bytes };
   }
   return NOT_FOUND;

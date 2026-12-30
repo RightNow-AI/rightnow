@@ -5,12 +5,9 @@
  * other ways and never through here.
  */
 export const AGAIN_MS = 10_000;
-/**
- * The one line that stays after the first press, before anything ends. The other way, for whoever only needs the GPU for a while,
- * stands behind it (own/road.ts ownPause). What a second press does holds for AGAIN_MS alone, so the line that moves says it for so
- * long (core/live.ts CTRL_C.again), and only where nothing moves does it stand in the line that stays.
- */
-export const PAID_PRESS = { moves: "This run is paid, so one press ends nothing.", still: "This run is paid. Press Ctrl-C again within 10 seconds to end it for good." } as const;
+/** The permanent line must stand on its own. A moving line may be clipped or unreadable. */
+const warning = "This run is paid. Press Ctrl-C again within 10 seconds to end it for good.";
+export const PAID_PRESS = { moves: warning, still: warning } as const;
 export const OFFER_PRESS = "Press Ctrl-C again within 10 seconds to take this computer back. If Start went through, that ends the paid run.";
 /** The same where RightNow takes back an unused computer and no other (its catalog's `withdraws_unused`). */
 export const OFFER_PRESS_UNUSED = "Press Ctrl-C again within 10 seconds to take this computer back. If Start went through, the paid run is not ended.";

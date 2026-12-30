@@ -318,7 +318,8 @@ describe("agent entry points keep browser review on the existing sign-in", () =>
       expect(text, name).toContain("data.can_request");
       expect(first, name).toMatch(/^(rightnow login --json|rightnow_login and include workspace)/);
       expect(text, name).toContain("even when data.can_request is false");
-      expect(text, name).toContain("Only a direct submission requires data.can_request true");
+      expect(text, name).toContain("A person orders on the Start page.");
+      expect(text, name).not.toMatch(/direct submission|request:true/i);
     }
     // The guide, the prompt a person pastes and the MCP instructions all lead to an order.
     expect(ordering).toBe(3);
@@ -748,13 +749,15 @@ describe("what serves on the person's GPUs is theirs: a free_gpus block and a sw
 describe("where the run is measured and where the kit runs (U04, U27)", () => {
   test("with no engine serving here, the guide asks the production GPUs and proposes none, and promises nothing of personal", () => {
     const step3 = GUIDE.slice(GUIDE.indexOf("## 3."), GUIDE.indexOf("## 4."));
-    expect(step3).toContain("When detect finds no engine serving here, ask the person which GPU type and count their production serving runs on");
+    expect(step3).toContain("If detect finds no engine here, ask for the GPU type and count they use, unless already known.");
     expect(step3).toContain("Never propose a type yourself.");
     // A person at home is asked about like anybody else: never sent away, and never promised anything.
-    expect(step3).toContain("is asked about like any other GPU");
+    expect(step3).toContain("One they rent counts as theirs.");
+    expect(step3).toContain("Add `--personal` only for personal use.");
     expect(step3).toContain("Tell them that answer: a run starts there only where the check says so, nobody promises a gain, and you name no date.");
     expect(step3).not.toContain("ask RightNow for nothing");
-    expect(START_WAY).toContain("This machine is only a clue.");
+    expect(START_WAY).toContain("Ask which computer has the GPU.");
+    expect(START_WAY).toContain("Never rent one for them.");
   });
 
   test("the GPU machine is this one when doctor's os and gpu checks pass here, else ask for the Linux machine with the kit's GPUs", () => {
@@ -770,10 +773,10 @@ describe("where the run is measured and where the kit runs (U04, U27)", () => {
 
   test("the run is asked only on the GPU types that start, in the pasted prompt, the guide and the MCP instructions", () => {
     for (const text of [GUIDE.slice(GUIDE.indexOf("## 5."), GUIDE.indexOf("## 6."))]) {
-      expect(text).toContain("the check's exact next entry for rightnow optimize once");
+      expect(text).toContain("the check's exact rightnow optimize step once, from next now or from data.if_yes after the person's yes");
       expect(text).toContain("If the selection changes, ask before checking again");
     }
-    expect(INSTRUCTIONS).toContain("call rightnow_optimize with the exact approved next.arguments");
+    expect(INSTRUCTIONS).toContain("call rightnow_optimize with next.arguments or, after their yes, data.if_yes.arguments");
     expect(INSTRUCTIONS).toContain("When GPU choices change, stop and check the revised selection only with permission");
   });
 });

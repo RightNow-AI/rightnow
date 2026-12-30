@@ -3,14 +3,14 @@ import { createHash } from "node:crypto";
 import { arch, networkInterfaces, platform } from "node:os";
 import { checkedError, readChecks } from "../checked.ts";
 import { ERRORS, notBuilt, ORDER_SETTINGS_HINT, SIGN_IN_HINT, START_CLOSED, type ErrorCode } from "../core/codes.ts";
-import { blockedHere, CliError, OPTIMIZATIONS_PAGE, runPage, writeLast } from "../core/errors.ts";
+import { blockedHere, CliError, OPTIMIZATIONS_PAGE, runPage, UnreadReply, writeLast } from "../core/errors.ts";
 import { pay, runUntilDone, signIn, suppliedOrderPage } from "../core/human.ts";
 import { nextLine, nextStep } from "../core/output.ts";
 import { explained, isPause, isUpdating, noData, noSays, readNo, refusalFace, updateLine } from "../one-face.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, pypiChannel } from "../core/packages.ts";
 import { TARGETS } from "../core/platform-targets.ts";
-import { RETRY_MOST_S, RETRY_SLEEP_S, spread, whenHere } from "../core/clock.ts";
-import { throughProxy } from "../core/network-env.ts";
+import { monoOf, realClock, RETRY_MOST_S, spread, whenHere, type WaitClock } from "../core/clock.ts";
+import { networkProblem, throughProxy } from "../core/network-env.ts";
 import { personsScreen } from "../core/screen.ts";
 import { answeredPause, timed } from "../core/slow.ts";
 import type { Early } from "./early.ts";
@@ -68,6 +68,7 @@ export function checkedApiBase(raw: string): string {
 }
 
 export const USER_AGENT = `rightnow-cli/${VERSION} (${platform()}; ${arch()})`;
+export const DEFAULT_TIMEOUT_MS = 30_000;
 
 export interface Call {
   method: "GET" | "POST" | "DELETE";
@@ -417,11 +418,11 @@ const REFUSALS = {
 export const KIT_LOCKS = ["clearing", "disputed", "unpaid", "rail_over_threshold", "never_clears", "refund_owed"] as const;
 
 const KIT_LOCK_MESSAGES = {
-  disputed: "This kit is locked because of a payment dispute.",
+  disputed: "This kit is on hold.",
   unpaid: "The payment does not cover this kit.",
   rail_over_threshold: "This payment method cannot open this kit at its price.",
   never_clears: "The funds used for this kit cannot clear for a download.",
-  refund_owed: "The kit is closed: a payment that paid for it was refunded.",
+  refund_owed: "This kit is on hold.",
 } as const satisfies Record<Exclude<(typeof KIT_LOCKS)[number], "clearing">, string>;
 
 /**
@@ -429,8 +430,7 @@ const KIT_LOCK_MESSAGES = {
  * and no retry changes it. The owner reads why in the console, with no step that waits on anyone at RightNow.
  */
 export function accountHeld(): CliError {
-  return new CliError("account_held", "This account is on hold, so nothing can run or download.", "refused",
-    "Nothing was done. Stop and tell the person: the account owner sees why in the console. Signing in again or retrying will not help.");
+  return new CliError("account_held", ERRORS.account_held.meaning, "refused", ERRORS.account_held.next);
 }
 
 /**
@@ -1013,17 +1013,17 @@ function refusal(status: number, body: unknown, path: string, method: string, re
       "Nothing was sent. Ask the person. Only with their yes run next, and the workspace owner authorizes it once. Then run the same command again.", { next: [nextStep(["login"], null, { request: true })] }),
     { person: `Nothing was sent. Sign in once more for it, then type the same line again:\n  ${nextLine(nextStep(["login"], null, { request: true }))}` });
   }
-  // Asking for a run needs a sign-in the owner authorized for it: never `login --new`, which asks for the plain scope again.
+  // A new review uses ordinary access. The owner orders on the Start page.
   if (status >= 400 && status < 500 && raw === "insufficient_scope") {
     if (path === "/catalog") return catalogDenied("insufficient_scope");
     // A prior run of this sign-in may belong to another request. Show it for review, never follow it.
     const ownRaw = path === "/optimizations" && method === "POST" ? (e as { data?: { order_id?: unknown } } | undefined)?.data?.order_id : undefined;
     const own = typeof ownRaw === "string" && ID.test(ownRaw) ? ownRaw : null;
     if (own !== null) return unlinkedRun("insufficient_scope", own);
-    const permission = "Only with approval, use `rightnow login --request --json` and have the owner authorize it. Confirm the workspace with `rightnow whoami --json`. ";
+    const permission = "Only with approval, use `rightnow login --new --json` and have the owner authorize it. Confirm the workspace with `rightnow whoami --json`. ";
     return new CliError("insufficient_scope", "This sign-in may not ask RightNow for an optimization.", "auth",
-      permission + "Review a fresh `rightnow check` before preparing a new run. Never replay the old submission.",
-      { next: [nextStep(["login"], null, { request: true })], ...(method === "POST" && (path === "/check" || path === "/optimizations") && { data: forOwner(request) }) });
+      permission + "Review a fresh `rightnow check` before preparing a new run. A person orders on the Start page. Never replay the old submission.",
+      { next: [nextStep(["login"], null, { new: true })], ...(method === "POST" && (path === "/check" || path === "/optimizations") && { data: forOwner(request) }) });
   }
   if (status === 409 && raw === "gpu_count_not_run" && typeof e === "object" && method === "POST" && path === "/check") {
     const data = (e as { data?: { counts?: unknown; instead?: unknown } }).data;
@@ -1241,17 +1241,46 @@ export function spreadMs(s: number, asked: boolean): number {
   return Math.round(s * 1000 * (asked ? 1 + 0.2 * d : 0.5 + d));
 }
 
-/** The seconds that RightNow named with a failure (Retry-After), RETRY_SLEEP_S at most. Null: it named none. */
+/** A watch keeps the whole pause, even across rounds. */
 export const askedS = (e: unknown): number | null => {
   const s = e instanceof CliError ? e.data?.retry_after_s : undefined;
-  return typeof s === "number" && s > 0 ? Math.min(s, RETRY_SLEEP_S) : null;
+  return typeof s === "number" && Number.isFinite(s) && s > 0 ? s : null;
 };
+
+const secondsLeft = (ms: number) => Math.max(1, Math.ceil(ms / 1000));
+
+/** Only the unslept server pause goes back to the caller. Keep the original for later watch rounds. */
+export function remainingPause(e: CliError, elapsedMs: number): CliError {
+  const asked = askedS(e);
+  if (asked === null) return e;
+  const left = secondsLeft(asked * 1000 - Math.max(0, elapsedMs));
+  if (left === asked) return e;
+  return new CliError(e.code, e.message, e.exit, e.hint === waitHint(asked) ? waitHint(left) : e.hint,
+    { data: { ...e.data, retry_after_s: left }, next: e.next, human: e.human, retry: e.retry });
+}
+
+export function waitUntil(e: unknown, now = Date.now()): string | undefined {
+  const seconds = askedS(e);
+  if (seconds === null) return;
+  const at = new Date((Math.ceil(now / 1000) + seconds) * 1000);
+  if (!Number.isFinite(at.getTime())) return `Wait at least ${seconds} seconds.`;
+  return `RightNow asked us to wait until ${at.toISOString().slice(0, 19).replace("T", " ")} UTC.`;
+}
+
+// A watch can also read optional detail in parallel. A delay on that read applies to its next GET too.
+const watching = new AsyncLocalStorage<{ tick: () => number; until: number; status: 429 | 503 }>();
+export function watchReads<T>(on: boolean, work: () => Promise<T>, clock: WaitClock = realClock): Promise<T> {
+  if (!on || watching.getStore()) return work();
+  return watching.run({ tick: monoOf(clock), until: 0, status: 503 }, work);
+}
 
 /**
  * Whether RightNow itself answered that it has no time now: it named a wait, counted too many requests, or failed inside.
+ * A heartbeat with HTTP retries off can get an intermediary's 503, even with
+ * Retry-After. Keep its wait, but never attribute an uncertain reply to RightNow.
  * `server` stands for an answer that nobody could read too, such as the sign-in page of a network: that is no word of RightNow's.
  */
-export const busyItself = (e: unknown): boolean => e instanceof CliError && (askedS(e) !== null || e.code === "rate_limited" ||
+export const busyItself = (e: unknown): boolean => e instanceof CliError && REACH.get(e)?.reach !== "maybe" && (askedS(e) !== null || e.code === "rate_limited" ||
   (e.code === "server" && /^RightNow (is busy|answered (408|5\d\d)\.)/.test(e.message)));
 
 /**
@@ -1290,8 +1319,7 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * The wait Retry-After asks for, in whole seconds and at most `most` (a day, and the whole of it is said: a watch looks
- * again sooner by itself): a number of seconds, or an HTTP date (RFC 9110 allows both). Anything else, a wait of 0 and a date already past name no wait.
+ * Retry-After in whole seconds, from a number or an HTTP date. Ordinary requests report up to a day.
  */
 export function retryAfterS(raw: string | null, most = RETRY_MOST_S): number | null {
   if (raw === null) return null;
@@ -1489,6 +1517,7 @@ const busy = () => new CliError("server", "RightNow is busy.", "network", "Nothi
 
 /** A wait as a person reads it, wherever one is named. */
 export const waitWords = (s: number): string => s > 7200 ? `about ${Math.ceil(s / 3600)} hours` : s > 120 ? `about ${Math.ceil(s / 60)} minutes` : `${s} s`;
+const waitHint = (s: number) => `Nothing was done. Wait ${waitWords(s)}, then run the same command again.`;
 
 /**
  * A 429 or 503 the call does not wait out by itself: nothing was done, and the wait RightNow asked for (`s`, already
@@ -1496,7 +1525,7 @@ export const waitWords = (s: number): string => s > 7200 ? `about ${Math.ceil(s 
  */
 function askedToWait(status: 429 | 503, s: number, data?: Record<string, unknown>): CliError {
   const words = status === 429 ? "Too many requests. RightNow asked this machine to wait." : "RightNow is busy and asked this machine to wait.";
-  return new CliError(status === 429 ? "rate_limited" : "server", words, "network", `Nothing was done. Wait ${waitWords(s)}, then run the same command again.`, { data: { ...data, retry_after_s: s } });
+  return new CliError(status === 429 ? "rate_limited" : "server", words, "network", waitHint(s), { data: { ...data, retry_after_s: s } });
 }
 
 /** A body read as JSON, or null when it is not JSON or did not arrive. */
@@ -1530,6 +1559,8 @@ export const sessionDates = new AsyncLocalStorage<{ session_expires_utc?: string
 
 /** The shortest try a look is given near the end of its wait, even one already reached: it never goes out with no time. */
 const MIN_TRY_MS = 5_000;
+/** The whole ordinary read, including pauses. Leave room inside 45 s for the 4 s status check and the reply. */
+const READ_MS = 38_000;
 
 /**
  * Run `work` as one MCP call that must answer by `end` (Date.now() ms): every request it makes meets that deadline.
@@ -1567,7 +1598,7 @@ async function takes<T>(base: string, c: Call, early: Promise<Answer<unknown> | 
   return await answer as Answer<T> | null ?? await timed(() => send<T>(base, c));
 }
 
-async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = Date.now()): Promise<Answer<T>> {
+async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = monoOf(realClock)()): Promise<Answer<T>> {
   const sleep = retrySleep.getStore() ?? pause;
   // Inside an MCP call (byDeadline): a read gets the time left, and a try again comes only while one still fits. A
   // request whose caller hands it a stop (a wait's read) keeps its tries: that caller ends it in time and names the step
@@ -1576,8 +1607,13 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
   const bound = c.token !== undefined && c.signInStep !== true ? callDeadline.getStore() : undefined, end = bound?.end;
   const asker = c.signal ?? (c.method === "GET" ? bound?.stop : undefined), signal = asker && c.takenBack ? AbortSignal.any([asker, c.takenBack]) : asker ?? c.takenBack;
   if (signal?.aborted) throw unreachable();
-  if (end !== undefined && c.method === "GET") c = { ...c, timeoutMs: Math.min(c.timeoutMs ?? 30_000, Math.max(MIN_TRY_MS, end - Date.now())) };
-  const room = (pauseMs: number): boolean => end === undefined || c.signal !== undefined || end - Date.now() - pauseMs >= MIN_TRY_MS;
+  const waited = () => monoOf(realClock)() - started;
+  const ordinary = c.method === "GET" && c.timeoutMs === undefined && !c.large && !c.signInStep;
+  const remaining = () => ordinary ? READ_MS - waited() : Infinity;
+  if (remaining() <= 0) throw unreachable("timeout", waited());
+  const callMs = end !== undefined && c.method === "GET" ? Math.max(MIN_TRY_MS, end - Date.now()) : Infinity;
+  const room = (pauseMs: number): boolean => remaining() - pauseMs >= MIN_TRY_MS &&
+    (end === undefined || c.signal !== undefined || end - Date.now() - pauseMs >= MIN_TRY_MS);
   const mark = (e: CliError, reach: Reach): CliError => (REACH.set(e, { reach, path: c.path }), e);
   const change = runWrite(c.method, c.path);
   const headers: Record<string, string> = { "User-Agent": USER_AGENT, Accept: "application/json" };
@@ -1592,14 +1628,13 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
   }
   // An order keeps its whole time: cut short, nobody could say whether it was placed.
   const left = c.idempotencyKey === undefined ? c.retryWindow?.left?.() : undefined;
-  const timeoutMs = Math.min(c.timeoutMs ?? 30_000, left === undefined ? Infinity : Math.max(MIN_TRY_MS, Math.ceil(left)));
+  const timeoutMs = Math.min(c.timeoutMs ?? DEFAULT_TIMEOUT_MS, callMs, Math.max(1, Math.ceil(remaining())), left === undefined ? Infinity : Math.max(MIN_TRY_MS, Math.ceil(left)));
   // A large answer's time limit ends once its headers are in (bodyWhileComing), so it is a timer of its own; it never
   // keeps the process up by itself.
   const limit = c.large ? new AbortController() : null;
   const deadline = limit ? setTimeout(() => limit.abort(), timeoutMs) : undefined;
   (deadline as { unref?: () => void } | undefined)?.unref?.();
   const timeout = limit?.signal ?? AbortSignal.timeout(timeoutMs);
-  const waited = () => Date.now() - started;
   // A try again of a GET, after its own spread pause.
   const again = async (): Promise<Answer<T>> => {
     c.goesAgain?.();
@@ -1622,12 +1657,21 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
       const why = begun ? "answer_lost" : cause;
       throw mark(change ? uncertainChange(c.path, null, why) : lostAnswer(c, why, waited()), "maybe");
     }
-    throw last ?? unreachable(cause, waited());
+    const failure = last ?? unreachable(cause, waited());
+    const problem = !begun && cause !== "offline" && networkProblem(new URL(base));
+    if (problem) Object.assign(failure, { title: undefined, person: problem,
+      hint: `Stop and tell the person. ${problem} Never change these settings yourself.` });
+    throw failure;
   };
   let res: Response;
   // Outside the try, so its refusal is the call's own answer and never read as a broken connection. Nothing awaits
   // between it and the send.
   c.beforeSend?.();
+  const watch = c.method === "GET" ? watching.getStore() : undefined;
+  if (watch) {
+    const left = watch.until - watch.tick();
+    if (left > 0) throw askedToWait(watch.status, secondsLeft(left));
+  }
   try {
     // verbose false on every request rightnow sends: BUN_CONFIG_VERBOSE_FETCH in the person's shell would otherwise print
     // it whole on stderr (with curl, the bearer token and a body's refresh token or device code), where an agent's
@@ -1638,7 +1682,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     return notReached(neverSent(cause, e, c.method) && noNetwork(base) ? "offline" : cause, false);
   }
   // The wait asked for: a whole number of seconds the CLI parsed and bounded itself, never the server's text.
-  const asked = retryAfterS(res.headers.get("Retry-After"));
+  const asked = retryAfterS(res.headers.get("Retry-After"), watch ? Number.MAX_SAFE_INTEGER : RETRY_MOST_S);
   const s = asked ?? 2 ** attempt;
   // Respect the complete server pause. A suspended laptop can wake well after
   // that pause, so check the caller's window again before reusing the key.
@@ -1648,6 +1692,17 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
   // An order and a change of a run keep the short wait: each of their tries can be the one that was taken.
   const long = res.status === 503 && patient.getStore() === true && !change && !(c.method === "POST" && c.path === "/optimizations");
   const canWait = c.retry !== false && attempt < (long ? BUSY_TRIES : 3) && slept + s <= (long ? BUSY_WAIT_S : MAX_WAIT_S) && !signal?.aborted && room(1500 * s) && fits(1500 * s);
+  if (watch && asked !== null && (res.status === 429 || res.status >= 500)) {
+    const until = watch.tick() + asked * 1000;
+    if (until > watch.until) {
+      watch.until = until;
+      watch.status = res.status === 429 ? 429 : 503;
+    }
+    if (!canWait || !RETRYABLE.has(res.status)) {
+      await res.body?.cancel().catch(() => {});
+      throw mark(askedToWait(watch.status, secondsLeft(watch.until - watch.tick())), "answered");
+    }
+  }
   if (res.status === 503 && (change || (c.method === "POST" && c.path === "/optimizations"))) {
     // The site's own 503 can arrive after a write was accepted. A later refusal or
     // cancellation cannot say what happened to that first attempt. Keep its identity.
@@ -1701,7 +1756,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
       }
       // A 429 or 503 that named no wait hands on none: the backoff's own seconds were never RightNow's to ask.
       if (asked === null) throw mark(res.status === 503 ? busy() : toError(429, null), "answered");
-      throw mark(askedToWait(res.status, asked), "answered");
+      throw mark(askedToWait(res.status, watch ? secondsLeft(watch.until - watch.tick()) : asked), "answered");
     }
   }
   // The body comes after the headers, under the same timeout and stop: a connection that drops, or a time that runs
@@ -1735,7 +1790,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     // JSON at all ends below at once, as before.
     if (c.method === "GET" && json && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) {
       if (c.retry !== false && attempt < 2 && !signal?.aborted && room(1500 * 2 ** attempt)) return again();
-      throw new CliError("server", "RightNow's answer was not complete.", "network", againInAMinute());
+      throw new UnreadReply("object", "RightNow's answer was not complete.", againInAMinute());
     }
     // A 2xx alone is not a verification receipt. Leave future verdict words to the
     // report reader, but never store a missing verdict as a confirmed upload.
@@ -1744,7 +1799,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
       if (typeof verdict !== "string" || !verdict.trim()) throw mark(uncertainChange(c.path, asked), "maybe");
     }
     // A change answered with a success that is not JSON may have been done: its caller says so.
-    if (!json) throw mark(new CliError("server", "RightNow's answer was not JSON.", "network", /^\s*</.test(text) ? PAGE_IN_FRONT : againInAMinute()), c.method === "GET" ? "answered" : "maybe");
+    if (!json) throw mark(new UnreadReply("json", "RightNow's answer was not JSON.", /^\s*</.test(text) ? PAGE_IN_FRONT : againInAMinute()), c.method === "GET" ? "answered" : "maybe");
     checkRunIdentity(c, parsed);
     const dates = sessionDates.getStore();
     if (dates && (c.path === "/me" || c.path === "/token")) {

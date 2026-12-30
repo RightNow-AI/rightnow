@@ -6,7 +6,7 @@ import { marks, rows as styleRows } from "../core/style.ts";
 import type { StepKit } from "./local.ts";
 import { gradeWords } from "./step.ts";
 import { replayCall, REPLAYED } from "./step-papers.ts";
-import { ANSWERS, ANSWERS_SCHEMA, recordedCall, checkLog, forgetAnswers, ownSha, readAnswer, silentSays, startCheck, UNKNOWN, unread, WORDS, type AnswersLook, type CheckOptions } from "./step-check.ts";
+import { ANSWERS, ANSWERS_SCHEMA, recordedCall, checkLog, forgetAnswers, keepMismatch, ownSha, readAnswer, silentSays, startCheck, UNKNOWN, unread, WORDS, type AnswersLook, type CheckOptions } from "./step-check.ts";
 import { roomWords, type RoomBeside } from "./step-room.ts";
 import { checkLimitS, checkTime, timeWords } from "./step-time.ts";
 
@@ -45,18 +45,18 @@ export async function runAnswers(kit: StepKit, model: string, o: CheckOptions): 
   const { got, log } = await startCheck(kit, model, o, {
     name: ANSWERS, words: ["--quick"], about: checkTime(kit.step, true), limitS: checkLimitS(kit.step, true),
     before: work => forgetAnswers(kit, work, o.env),
-    read(text, work): AnswersLook {
-      // Whatever comes of the reading, the file with the figures does not stay.
-      rmSync(join(work, ANSWERS), { force: true });
+    read(text, work, requireZero): AnswersLook {
       const a = readAnswer(text, ownSha(kit), kit.step.answers.grade, { answersOnly: true, replay: replayCall(kit.step) !== null });
       if (!a.quick) throw unread("quick");
       const held = HELD.includes(a.word) && a.file.manifest_sha256 === ownSha(kit) && (a.asked ?? 0) > 0 && (kit.step.answers.grade !== "identical" || a.outside === 0);
+      if (held) requireZero();
       // Older checks may still time --quick. Keep no figures and never say those checks skipped timing.
       const timed = a.gain_middle !== null || a.settings_gain !== null || (held && a.word !== "answers_held");
       const kept: AnswersLook = { word: held ? "answers_held" : HELD.includes(a.word) ? "unknown" : a.word, seconds: a.seconds, asked: a.asked, outside: a.outside,
         ...(a.replayed && { replayed: true }), ...(timed && { timings_discarded: true }) };
       if (held || kept.word === "different_answers") rmSync(checkLog(work), { force: true });
-      writeFileSync(join(work, ANSWERS), JSON.stringify({ schema: ANSWERS_SCHEMA, manifest_sha256: ownSha(kit), ...kept }), { mode: 0o600 });
+      if (kept.word === "different_answers") keepMismatch(kit, o.env);
+      writeFileSync(join(work, ANSWERS), JSON.stringify({ schema: ANSWERS_SCHEMA, manifest_sha256: ownSha(kit), ...kept, ...(held && { clean_exit: true }) }), { mode: 0o600 });
       return kept;
     },
   });

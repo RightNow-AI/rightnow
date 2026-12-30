@@ -238,6 +238,13 @@ function unreadable(error: unknown): boolean {
   }
 }
 
+/** A successful reply that failed one of the CLI's readers. No reply text is kept. */
+export class UnreadReply extends CliError {
+  constructor(readonly reader: "object" | "json" | "catalog" | "workspace" | "order" | "page" | "rows", message: string, hint: string, opts?: ErrorOpts) {
+    super("server", message, "network", hint, opts);
+  }
+}
+
 /** A frame of a stack that lies in the released program itself, by the folder that Bun gives a compiled one. */
 const OWN_FRAME = /^\s+at .*(?:\/\$bunfs|\b[A-Z]:[\\/]~BUN)[\\/].*:(\d{1,7}):(\d{1,9})\)?$/;
 
@@ -284,4 +291,10 @@ export function describeUnexpected(error: unknown): CliError {
   }
   return new CliError("internal", `Something unexpected failed (${faultOf(error)}).`, "failed",
     writeLast("Run the command again. If it fails again, update rightnow with its installer and run it once more."));
+}
+
+export class MissingStep extends CliError {
+  constructor() {
+    super("internal", "A step of this command is missing.", "failed", "Update rightnow, then run the same line again.");
+  }
 }

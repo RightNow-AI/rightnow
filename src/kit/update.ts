@@ -17,7 +17,7 @@ import { reachedWords, type GainReached } from "../verify/verdict.ts";
 import { installSteps } from "./engine.ts";
 import { HOME_FILE, homeKit, locate, readHome, writeHome, type ModelRef } from "./home.ts";
 import { KIT_KEYS } from "./keys.ts";
-import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, failedProgram, gpuGuard, hasVerifyOut, kitDevices, kitOpensOnce, kitPrint, modelFolder, modelInput, openAnyKit, openKit, openStep, partialVerifyCache, peekKit, readDetached, readVerifyDispatch, readVerifyModel, readVerifyReply, requireLinux, runStep, selectedWorker, verifyClaimed, verifyOrigin, verifyOutTime, verifyRunning, verifyUnfinished, withHomeLock, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
+import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, failedProgram, gpuEnv, gpuGuard, hasVerifyOut, kitDevices, kitOpensOnce, kitPrint, modelFolder, modelInput, openAnyKit, openKit, openStep, partialVerifyCache, peekKit, readDetached, readVerifyDispatch, readVerifyModel, readVerifyReply, requireLinux, runStep, selectedWorker, verifyClaimed, verifyOrigin, verifyOutTime, verifyRunning, verifyUnfinished, withHomeLock, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
 import { ID } from "./manifest.ts";
 import { ownModel } from "./step-model.ts";
 import { includedShut, NO_OLD_COPY, NOT_ASKED, separateKitSale, TAKEN_BACK } from "./delivery.ts";
@@ -681,7 +681,7 @@ type UpdateView = Updated & { reportChoice?: boolean; environmentNotice?: string
 async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc: ReturnType<typeof locate>, selection: SelectionCheck, target?: string): Promise<UpdateView> {
   const local = o.noSend ? " --no-send" : "";
   const keys = d.keys ?? KIT_KEYS;
-  const env = d.env ?? process.env;
+  let env = d.env ?? process.env;
   checkUpdateActive(io);
   const cur = await openKit(loc.current, keys);
   const root = dirname(cur.dir);
@@ -803,9 +803,10 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
   // asked or a file is written, as the other kit steps refuse.
   // Look up the runtime of the opened kit, including after a long download or verification.
   const inspect = async (kit: LocalKit) => {
-    const report = kitDevices(await kitMachine(kit, d), env);
+    const host = await kitMachine(kit, d);
     checkUpdateActive(io);
-    return report;
+    if (!o.check && !o.back) env = gpuEnv(host, d.env ?? process.env);
+    return kitDevices(host, env);
   };
   const entry = o.check ? null : await inspect(cur);
   // Never offer a changed operation on recovery. An explicit --back model refers to the previous kit.

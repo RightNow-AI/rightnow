@@ -14,15 +14,22 @@ export interface Offer {
   kinds: readonly string[];
   /** The types and counts a run can start with today. null: the catalog names types with a total, and not which of them start. */
   gpus: readonly { kind: string; name: string; counts: readonly number[] }[] | null;
+  /** The list is scoped to the destination of the check. */
+  hosted?: true;
   outputs?: Catalog["outputs"];
   /** What a run can aim for, by its own words. Absent where RightNow says nothing of it. */
   goals?: readonly string[];
 }
-export function offerOf({ gpus, outputs, focus }: Catalog): Offer {
-  // A catalog with places lists every type that has a total. Only open_counts says what starts today. An empty list says nothing.
-  const said = gpus.some(g => g.open_counts) || (gpus.length > 0 && !gpus.some(g => g.places));
-  return { kinds: gpus.map(g => g.kind), outputs, ...(focus && { goals: focus.map(g => g.goal) }),
-    gpus: said ? gpus.map(({ kind, name, places, counts, open_counts }) => ({ kind, name, counts: open_counts ?? (places ? [] : counts) })).filter(g => g.counts.length) : null };
+export function offerOf(list: Catalog, countsFor?: (catalog: Catalog, kind: string) => readonly number[] | undefined, runsOn: "theirs" | "ours" = "theirs"): Offer {
+  const { gpus, outputs, focus, startsNow } = list;
+  // Each place has its own available types and counts. A quote is not availability.
+  const open = startsNow?.starts_today_gpus?.[runsOn], hosted = runsOn === "ours";
+  return { kinds: gpus.map(g => g.kind), outputs, ...(hosted && { hosted: true }), ...(focus && { goals: focus.map(g => g.goal) }),
+    gpus: open ? gpus.flatMap(({ kind, name, open_counts, places }) => {
+      if (!open.includes(kind) || (places?.length && !places.includes(runsOn))) return [];
+      const counts = hosted ? open_counts : countsFor?.(list, kind);
+      return counts?.length ? [{ kind, name, counts }] : [];
+    }) : null };
 }
 /**
  * That list for the very model of a check. RightNow has some rules for some kinds of model alone (`kinds`), and the check's
@@ -88,8 +95,8 @@ export function ownCountWords(counts: readonly number[] | undefined, of: { here?
 /** The GPU types by name, a few at most. The only one there is comes with its counts. */
 const kinds = (gpus: NonNullable<Offer["gpus"]>): string => (gpus.length === 1 ? setup(gpus[0]!.name, gpus[0]!.counts) : gpus.length > NAMED ? `${gpus.slice(0, NAMED).map(g => g.name).join(", ")} and ${gpus.length - NAMED} more in rightnow catalog` : or(gpus.map(g => g.name)));
 const setup = (name: string, counts: readonly number[]): string => `${name} with ${countWords(counts)} ${counts.length === 1 && counts[0] === 1 ? "GPU" : "GPUs"}`;
-/** What a run can start with today on GPUs that RightNow rents, in one sentence. Nothing where the catalog did not say, and nothing where it names none: a run on the person's own GPUs may start all the same. */
-export const orderToday = (offer: Offer | null): string => (offer?.gpus?.length ? `Today you can order ${kinds(offer.gpus)}.` : "");
+/** What a run can start with today for this destination, in one sentence. Nothing where the catalog did not say, and nothing where it names none: a run on the person's own GPUs may start all the same. */
+export const orderToday = (offer: Offer | null): string => (offer?.gpus?.length ? `On ${offer.hosted ? "RightNow's" : "your own"} GPUs today: ${kinds(offer.gpus)}.` : "");
 /** What RightNow itself names for this very ask in place of one that no run takes: it passed all that a Start asks. Absent: nothing else can be ordered for it. */
 export interface Instead { gpu_kind: string; count: number; /** Absent for a model that no serving engine serves: its run is measured beside the model's own library. */ engine?: string }
 export function readInstead(v: unknown): Instead | null {
@@ -106,7 +113,7 @@ export const insteadWords = (i: Instead, name: (kind: string) => string, { noEng
 /** The same of a setup that is open by the answer itself, with no engine named. */
 export const openWords = (gpu: string, count: number, theirs: boolean, name: (kind: string) => string): string => `Today you can order ${count}x ${name(gpu)}${theirs ? "" : OURS} for this very model${theirs ? THEIRS : ""}.`;
 /** What an agent does with it: its own check is next, and the person is asked first. */
-export const INSTEAD_STEP = "RightNow names that one for this model. Ask whether the person wants it, and only then run next.";
+export const INSTEAD_STEP = "RightNow names that setup for this model. Ask before sending a new check.";
 /** The next check for it. An engine that somebody asked for and no run takes is not asked for again. */
 export const insteadAgain = (i: Instead): Record<string, string | number | undefined> => ({ gpu: i.gpu_kind, count: i.count, engine: undefined, "engine-version": undefined });
 
@@ -180,17 +187,17 @@ export const askedLoad = (target: { at_load: number } | null, goals: readonly Go
 /**
  * The rules of a check for this very ask, with `why` where the load, or a check without identical answers, has a say in it.
  * `heard`: the load is the target's or a goal's, which the check answered for. A usual load goes to the Start page alone, and
- * there it moves the rule only for a model that answers with text, or to the rule that RightNow recommends. `own`: the rule
+ * so it gives advice without choosing a different rule. `own`: the rule
  * that the person named. It is never changed for them: `why` then says what it means at their load, with the rule that takes it.
  */
-export function answersAt(said: AnswersOffer, offer: Offer | null, { load = 1, heard, text, calls }: AskedLoad, own?: AnswerRule): AnswersOffer {
+export function answersAt(said: AnswersOffer, offer: Offer | null, { load = 1, heard, calls }: AskedLoad, own?: AnswerRule): AnswersOffer {
   if (own && own !== "identical") return said;
   if (!said.offered.includes("identical")) {
     // A load that the check heard shuts them out too, and the list alone tells which of the two it was.
     const why = heard && load > 1 ? tooMany(offer, "identical", load, calls) ?? (loadIdentical(offer) === undefined ? null : NOT_CHECKED) : NOT_CHECKED;
     return why ? { ...said, why } : said;
   }
-  // What is recommended goes with everything that is prepared here. One that does not take this load is no advice for it.
+  // A rule that cannot take this load is no advice for it.
   if (said.recommended && said.recommended !== said.stands && tooMany(offer, said.recommended, load, calls)) {
     const { recommended, next_step, ...rest } = said;
     said = { ...rest, ...askRule(said.offered, said.stands) };
@@ -198,23 +205,19 @@ export function answersAt(said: AnswersOffer, offer: Offer | null, { load = 1, h
   const rule = own ?? said.stands, few = tooMany(offer, rule, load, calls);
   const why = load < 2 ? null : heard ? few : rule === "identical" && (few || !rowOf(offer, rule)) ? oneByOne(calls) : null;
   if (!why) return said;
-  // RightNow's own recommendation first, then the strictest one that its list names for this load.
-  const left = said.offered.filter(r => !tooMany(offer, r, load)), recommended = left.find(r => r === said.recommended);
-  const stands = recommended ?? left.find(r => rowOf(offer, r)) ?? left[0];
-  if (!stands) return said;
-  if (heard || !own && stands !== "identical" && (text || recommended)) {
-    const offered = heard ? left : said.offered;
-    return { ...askRule(offered, stands, recommended, true), stands, ...(recommended && { recommended }), offered, why };
-  }
-  const { next_step, ...rest } = said, other = [stands, ...left].find(r => r !== "identical");
-  return { ...rest, ...(!own && next_step && { next_step }), stands: rule, why: other ? `${why} To measure ${loadWords(load, calls)}: --answers ${other}.` : why };
+  const choices = said.offered.filter(r => r !== rule && !tooMany(offer, r, load, calls));
+  const other = choices.find(r => r === said.recommended) ?? choices.find(r => rowOf(offer, r)) ?? choices[0];
+  const { next_step, ...rest } = said;
+  return { ...(own ? rest : said), why: other ? `${why} To measure ${loadWords(load, calls)} use --answers ${other}.` : why };
 }
 /** Why no run starts here with the rule that the person named, with the one that stands in its place, or null. A usual load is no such reason, a target's or a goal's is. */
 export function answersStop(said: AnswersOffer, offer: Offer | null, asked: AskedLoad, own: AnswerRule): { fact: string; stands: AnswerRule } | null {
   const { load, heard, calls } = asked, rule = answersFor(said, own), today = answersAt(said, offer, asked), stands = answersFor(today) ?? today.stands, { why } = today;
   if (rule === null) return { fact: why ?? `Answers: ${answersName(own)} is not offered for this setup.`, stands };
   const few = heard && load !== undefined ? tooMany(offer, rule, load, calls) : null;
-  return few && stands !== rule ? { fact: few, stands } : null;
+  const alternatives = few ? said.offered.filter(r => r !== rule && !tooMany(offer, r, load!, calls)) : [];
+  const other = alternatives.find(r => r === stands) ?? alternatives.find(r => rowOf(offer, r)) ?? alternatives[0];
+  return few && other ? { fact: few, stands: other } : null;
 }
 
 /**

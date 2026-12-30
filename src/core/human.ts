@@ -3,7 +3,7 @@ import { browserHere } from "../auth/page-opens.ts";
 import { ERRORS, SIGN_IN_ANEW, SIGN_IN_CODE, SIGN_IN_LINE, SIGN_IN_LINK } from "./codes.ts";
 import { type KitLastStart, lastStartWords } from "./last-start.ts";
 import { KIT_IN_PRICE, NO_KIT_BUILD, type KitPayment } from "./money.ts";
-import { LENT_AT, LENT_ELSE, LENT_GET } from "./packages.ts";
+import { LENT_AT, LENT_CONNECT, LENT_ELSE, LENT_GET } from "./packages.ts";
 import { checkedWorkspaceId } from "./read-workspace.ts";
 import { blockedHere, CliError, isBlockedHere, runPage, signedOut, writeLast } from "./errors.ts";
 import { namesSeveral } from "../models/road.ts";
@@ -131,6 +131,9 @@ export const FETCHES_MODEL = "The yes there also downloads the model's missing f
 const GETS_MODEL = "Once that computer shows its code, run this line in another terminal there to get the model.";
 const MODELS_THERE = "Before you press Start, the models have to be on the computer with these GPUs.";
 export const lendFirst = (connect: string): string => `On the computer with these GPUs, run ${connect} and leave it open.`;
+declare const OWN_ROAD_LEFT_OUT: true | undefined;
+const installToLend = (connect: string): string => typeof OWN_ROAD_LEFT_OUT === "undefined" && connect === "rightnow connect" ? `run ${LENT_CONNECT}.`
+  : `run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}. ${LENT_ELSE}`;
 export const GETS_MODELS = "Once that computer shows its code, run each line in another terminal there to get the models.";
 const commands = (lines: string): string => "\n\n   ```sh\n   " + lines.replaceAll("\n", "\n   ") + "\n   ```\n";
 /**
@@ -141,6 +144,7 @@ const commands = (lines: string): string => "\n\n   ```sh\n   " + lines.replaceA
 export const typedInCode = (say: string): string => say
   .replace(/ run (rightnow [^`\n]*?) and leave it open\./, " run `$1` and leave it open.")
   .replace(`run ${LENT_GET} there first, then `, `run \`${LENT_GET}\` there first, then `)
+  .replace(`run ${LENT_CONNECT}.`, `run \`${LENT_CONNECT}\`.`)
   .replace(new RegExp(`, then (${LENT_AT} [^\`\\n]*?)\\. ${LENT_ELSE}`), `, then \`$1\`. ${LENT_ELSE}`)
   .replace(new RegExp(`${GETS_MODEL} (.+)$`, "m"), (_, line: string) => GETS_MODEL + commands(line))
   .replace(new RegExp(`${GETS_MODELS}\\n([\\s\\S]+?)(?=\\n\\d+\\. |$)`), (_, lines: string) => GETS_MODELS + commands(lines));
@@ -158,7 +162,7 @@ const BILL = (fixed: boolean | null): string => `You pay for our agent's work${f
 export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** The agent has tools alone and cannot speak by itself: the person has to come back. */ back = false, /** Whether this run has a fixed part. Null: nobody said. */ fixed: boolean | null = null, machineCode?: string, /** The finished kit starts for the last time on their own GPU: said right before the link. */ last?: KitLastStart, agentLends = false): string => [
   ...(machineCode ? [`Choose "Your GPUs" and match this computer’s code ${machineCode}.`] : connect === null ? [] :
     agentLends ? [`Your agent asks you before it lends this computer. Choose "Your GPUs" and match this computer's code on Start. If you mean another computer, tell your agent. It gives you the line for that one. ${fewer}`.trim()] :
-    [`${lendFirst(connect)} It shows a code, and the Start page asks for that computer. If one is lent already, only choose it there. ${fewer && `${fewer} `}If rightnow is not on it, run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}. ${LENT_ELSE}`]),
+    [`${lendFirst(connect)} It shows a code, and the Start page asks for that computer. If one is lent already, only choose it there. ${fewer && `${fewer} `}If rightnow is not on it, ${installToLend(connect)}`]),
   // What happens on that computer is one point. A line to type ends its own.
   ...(get === null ? [] : [connect?.includes(" --fetch-model ") ? `${FETCHES_MODEL} ${TEST_DATA} ${SAVE_FIRST}` : get.includes("\n") ? `${MODELS_THERE} ${TEST_DATA} ${GETS_MODELS}\n${get}` : `${MODEL_THERE} ${TEST_DATA} ${GETS_MODEL} ${get}`]),
   ...(!connect && !get || connect?.includes(" --fetch-model ") ? [] : [SAVE_FIRST]),
@@ -184,7 +188,7 @@ export const aboutStart = (registered: boolean, get: string | null = null, fetch
     : fetches ? [`Tell them before they press Start: ${FETCHES_MODEL}`, "If you work on that computer, you run the line that lends it there yourself, only after their yes to its whole question. Say that beside the page."]
     : get.includes("\n") ? ["Tell them the models have to be on the computer with these GPUs before they press Start. The message has a line for each one.", "If you work on that computer, run the line that lends it and the lines that get the models. Get their yes before each one. Say that beside the page."]
     : [`Tell them the model has to be on the computer with these GPUs before they press Start. ${GETS_MODEL} ${get}`, "If you work on that computer, you run both lines there, the one that lends it and this one, each only after their yes. Say that beside the page."]),
-  ...(local ? [`If rightnow prepare asked for this lend, show its card and whole question word for word. Only after their yes run data.if_yes, then data.resume to get the code. Otherwise get the question here with ${local.line} --json and follow its answer. If they mean another computer, give them that line to run there. If rightnow is not on it, ${LENT_GET} comes first. ${local.fewer}`.trim()] : []),
+  ...(local ? [`If rightnow prepare asked for this lend, show its card and whole question word for word. Only after their yes run data.if_yes, then data.resume to get the code. Otherwise get the question here with ${local.line} --json and follow its answer. If they mean another computer, give them that line to run there. If rightnow is not on it, ${installToLend(local.line)} ${local.fewer}`.trim()] : []),
   // A model in a folder has no line that gets it there. The one that lends the computer names the folder.
   ...(theirs && get === null ? ["If you work on that computer, you run the line that lends it there yourself, only after their yes to its whole question. Say that beside the page."] : []),
   // Its own reckoning made "13 or more" of "at most 12 hours", and a careful person lends once more for nothing.
@@ -250,7 +254,7 @@ export function signInStep(step: Next): Human {
  * The commands that need a sign-in made with `rightnow login --request` (their summaries say so). stop needs none: it
  * reads and sends nothing, since a run is stopped on its run page only.
  */
-export const REQUEST_COMMANDS: readonly string[] = ["optimize", "withdraw"];
+export const REQUEST_COMMANDS: readonly string[] = ["withdraw"];
 
 /** A workspace's slug, the only shape `--workspace` takes (remote.ts checks the same): any other value is never handed on. */
 const SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -343,9 +347,7 @@ function readRefused(e: CliError, command: string, here: SignInHere): CliError {
 }
 
 /**
- * A sign-in error of a command that orders (REQUEST_COMMANDS): its next sign-in is one that may order, so the owner
- * approves once and the same call then goes through. The hint (its start and its wait), the human block and next all
- * name `login --request`, with the call's --workspace when it had one in a slug's shape (login would refuse any other).
+ * Keep the workspace in the hint, the human block and next. Only terminal withdrawal asks for extra access.
  * A locked keychain or expired access does not authorize a new sign-in.
  */
 export function forOrder(e: CliError, ...at: ForOrder): CliError {
@@ -364,6 +366,8 @@ type ForOrder = [words: readonly string[], workspace?: string, flags?: ReadonlyM
 function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, here = {}]: ForOrder): CliError {
   // The watch of a Start page has said its error in full, with the run or the same read beside it (watch-press.ts).
   if ("watched" in e) return e;
+  // A personal saved read already names the recovery for its original profile.
+  if (words[0] === "run" && flags?.has("resume") && e.title && "person" in e && e.person === "") return e;
   // Repeating an order command can change its body or sign-in and lose the original key's protection.
   // An answer that came back whole and names no run is lost as well (remote.ts readOrder).
   const scope = { workspace, "workspace-id": flags?.get("workspace-id") };
@@ -404,11 +408,11 @@ function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, 
   const pin = workspace !== undefined && SLUG.test(workspace) ? workspace : undefined;
   // A refused new submission may already suggest login. Keep its workspace, without adding
   // a sign-in step for a fixed token or treating a previous order as this request.
-  const requestLogin = "rightnow login --request --json";
+  const requestLogin = "rightnow login --new --json";
   if (pin && words[0] === "optimize" && e.code === "insufficient_scope" && !e.data?.order_id && e.hint?.includes(requestLogin)) {
-    const login = nextStep(["login"], null, { request: true, workspace: pin });
+    const login = nextStep(["login"], null, { new: true, workspace: pin });
     const step = e.next?.length === 1 ? e.next[0] : undefined;
-    const here = step?.tool === "rightnow_login" && step.arguments.request === true;
+    const here = step?.tool === "rightnow_login" && step.arguments.new === true;
     const next = here ? [login] : e.next;
     const named = new CliError(e.code, e.message, e.exit, e.hint.replaceAll(requestLogin, nextLine(login, true)), { next, data: e.data, human: e.human });
     if (!terminal) return named;
@@ -421,7 +425,7 @@ function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, 
       nextLine(login),
       `Confirm workspace ${pin}${id ? " and ID " + id : ""}.`,
       nextLine(nextStep(["whoami"], null), true),
-      "Review a fresh rightnow check before preparing a new run. Never replay the old submission.",
+      "Review a fresh rightnow check before preparing a new run. A person orders on the Start page. Never replay the old submission.",
     ].join("\n") });
   }
   // A failed read does not justify asking the owner for permission to order.
@@ -440,7 +444,7 @@ function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, 
   const namedRead = !observe && lookup && pin !== undefined;
   if (lookup && (e.code !== "signed_out" || e.human?.action !== "sign_in")) return e;
   const original = e.code === "signed_out" && (observe || lookup) ? checkedWorkspaceId(flags?.get("workspace-id")) : undefined;
-  const read = observe || namedRead || original !== undefined;
+  const read = observe || namedRead || original !== undefined || words[0] === "optimize";
   if (!read && !REQUEST_COMMANDS.includes(words.join(" "))) {
     // A lookup only reads, so the sign-in that its hint names is its next step.
     return lookup && !e.next ? Object.assign(e, { next: [nextStep(["login"], null)] }) : e;
@@ -472,7 +476,7 @@ function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, 
   const again = new CliError(e.code, e.message, e.exit, hint, {
     data: e.data,
     human: signIn(!read, pin),
-    next: namedRead ? undefined : [nextStep(["login"], null, { request: observe ? undefined : true, workspace: pin })],
+    next: namedRead ? undefined : [nextStep(["login"], null, { request: read ? undefined : true, workspace: pin })],
   });
   return signedOut(again, e, login);
 }

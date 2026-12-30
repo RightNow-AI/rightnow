@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { delimiter, isAbsolute, join, sep, win32 } from "node:path";
 import { npmPackage, upgradeExample, upgradeGuide } from "./api/client.ts";
 import type { Command } from "./commands.ts";
-import { only } from "./core/args.ts";
+import { bool, only, str } from "./core/args.ts";
 import { childEnv } from "./core/child.ts";
 import { CliError, usage } from "./core/errors.ts";
 import { homeFolder } from "./core/files.ts";
@@ -11,7 +11,9 @@ import type { Io, Result } from "./core/output.ts";
 import { outsideProject, personsOwn, systemPath, systemProgram, windowsFolder, type Look, type ProjectProgram } from "./core/programs.ts";
 import { answeredYes } from "./core/yes.ts";
 import type { PlainLine, UpgradeLine } from "./leave-tool.ts";
+import { newerThan, RELEASE, releaseNotes, upgradeNote } from "./newer.ts";
 import { personHere } from "./profiles/profiles.ts";
+import { NOTES, renewal, type Renewal } from "./renew.ts";
 
 /** What runs the line, or why rightnow cannot start the first program on PATH. */
 function launcher({ line, shell, npm }: PlainLine, look: Look): string[] | ProjectProgram | null {
@@ -67,14 +69,14 @@ async function install(example: PlainLine, signal?: AbortSignal): Promise<boolea
 }
 
 /** `path` and `root`: the program that runs now, and what npm says of its folder. A test plays both. */
-export async function upgradeHere(io: Io, person?: boolean, ask = answeredYes, run = install, path = process.execPath, root = npmRoot, look: Look = {}): Promise<Result> {
+export async function upgradeHere(io: Io, person?: boolean, ask = answeredYes, run = install, path = process.execPath, root = npmRoot, look: Look = {}, news = upgradeNote()): Promise<Result> {
   const platform = look.platform ?? process.platform, env = look.env ?? process.env;
   const example = upgradeExample(platform, env, path), { line, shell, by, beforeUpgrade } = example;
-  const data = { install: line, ...(shell && { shell }), ran: false };
+  const data = { install: line, ...(shell && { shell }), ran: false, ...(news && { newer_version: news }) };
   const note = "This upgrades the RightNow CLI. rightnow update is for a kit.";
   // The installer takes this address in place of ours, so whoever says yes reads it. A name or a password in it is not shown.
   const base = example.npm ? undefined : env.RIGHTNOW_INSTALL_BASE_URL, other = base && (URL.canParse(base) ? new URL(base).host || "an address that is not on the web" : "an address that does not read");
-  const show = [note, "If an order runs on this computer, let it end first.", ...(other ? [`RIGHTNOW_INSTALL_BASE_URL is set, so it is fetched from ${other}.`] : []),
+  const show = [note, ...(news ? [`New in ${news.version}: ${news.says}`] : []), "If an order runs on this computer, let it end first.", ...(other ? [`RIGHTNOW_INSTALL_BASE_URL is set, so it is fetched from ${other}.`] : []),
     ...(by === null || by === "npm" ? [upgradeGuide(platform, env, path)] : [...(by === "installer" ? [] : [`This copy came with ${by}.`]), ...(beforeUpgrade ? [beforeUpgrade] : []), ...(shell ? [shell] : []), line])].join("\n");
   const fromNpm = env.npm_command !== undefined;
   const start = !fromNpm && (by === "installer" || by === "npm") ? launcher(example, { ...look, platform }) : null;
@@ -98,12 +100,63 @@ export async function upgradeHere(io: Io, person?: boolean, ask = answeredYes, r
   return { command: "upgrade", data: { ...data, ran: true }, text: "The installer finished. Check this copy with rightnow version." };
 }
 
-export const UPGRADE: Command = {
-  words: ["upgrade"], summary: "Show the CLI install line and ask before running it in your terminal.",
-  params: [], readOnly: false, changesMachine: true, shellOnly: true,
-  async run(p, io) {
-    only(p, []);
-    if (p.words.length > 1 || p.rest.length) throw usage("upgrade takes no arguments.");
-    return upgradeHere(io);
+export const CHANGELOG: Command = {
+  words: ["changelog"], summary: "Read the last ten CLI release summaries offline.",
+  params: [{ name: "since", type: "string", description: "Only versions newer than VERSION, such as 2.6.30." }],
+  readOnly: true, shellOnly: true, sendsOut: false,
+  async run(p) {
+    only(p, ["since"]);
+    const since = str(p, "since");
+    if (since !== undefined && !RELEASE.test(since)) throw usage("Give --since a version such as 2.6.30.");
+    const releases = releaseNotes().filter(note => since === undefined || newerThan(note.version, since));
+    return { command: "changelog", data: { releases },
+      text: releases.map(note => `rightnow ${note.version}\n${note.says}`).join("\n\n") || "No newer release notes in this copy." };
   },
 };
+export function upgradeCommand(copy: Renewal, person = personHere): Command {
+  const flags = copy.enabled ? ["auto", "back", "notes"] : copy.showsMode ? ["auto"] : [];
+  return {
+    words: ["upgrade"], summary: "Show the CLI install line and ask before running it in your terminal.",
+    params: copy.enabled ? [
+      { name: "auto", type: "string", enum: ["off", "latest", "stable"], description: "Show the setting or choose off, latest (default) or stable (a week later)." },
+      { name: "back", type: "boolean", description: "Restore the previous copy and turn off automatic updates." },
+      { name: "notes", type: "boolean", description: "Read this version's release notes." },
+    ] : copy.showsMode ? [{ name: "auto", type: "boolean", description: "Show how to renew this copy." }] : [],
+    ...(copy.showsMode && { booleans: copy.enabled ? ["back", "notes"] : ["auto"] }),
+    readOnly: false, changesMachine: true, shellOnly: true,
+    async run(p, io) {
+      only(p, flags);
+      if (p.words.length > 1 || p.rest.length) throw usage("upgrade takes no arguments.");
+      const given = flags.filter(f => p.flags.has(f));
+      if (given.length > 1) throw usage("Use just one of --auto, --back or --notes.");
+      if (!given.length) {
+        copy.checkHold();
+        return upgradeHere(io, undefined, answeredYes, (line, signal) => copy.manual(() => install(line, signal)));
+      }
+      if (given[0] !== "auto" && !bool(p, given[0]!)) throw usage("Use --back or --notes without a value.");
+      if (given[0] === "notes") return { command: "upgrade",
+        data: { version: copy.version, release_notes: NOTES }, text: "RightNow " + copy.version + "\n" + NOTES };
+      const requirePerson = () => {
+        if (!person(io, process.env)) throw new CliError("refused", "Change this copy in your own terminal.", "refused");
+      };
+      if (given[0] === "auto") {
+        const mode = p.flags.get("auto") === true ? undefined : str(p, "auto");
+        if (mode !== undefined && mode !== "off" && mode !== "latest" && mode !== "stable") throw usage("Choose off, latest or stable.");
+        const manual = copy.manualLine();
+        if (!copy.enabled || manual || mode === undefined) {
+          const auto = copy.status();
+          return { command: "upgrade", data: { auto_update: auto }, text: manual ?? `Automatic updates are set to ${auto.mode}. ${auto.reason}` };
+        }
+        requirePerson();
+        copy.setMode(mode);
+        return { command: "upgrade", data: { auto_update: copy.status() }, text: "Automatic updates set to " + mode + "." };
+      }
+      requirePerson();
+      copy.checkHold();
+      if (!await copy.change(null, true)) throw new CliError("refused", "The previous copy could not be restored.", "refused", "Check rightnow doctor.");
+      return { command: "upgrade", data: { restored: true, mode: "off" }, text: "Restored the previous copy. Automatic updates are off." };
+    },
+  };
+}
+
+export const UPGRADE = upgradeCommand(renewal);

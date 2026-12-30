@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 type Env = Record<string, string | undefined>;
 const LOCAL = ["127.0.0.1", "localhost", "::1"] as const;
@@ -37,6 +37,34 @@ export function bypassesProxy(host: string, noProxy: string): boolean {
 
 /** Whether an HTTPS request to `host` leaves this computer through a proxy. */
 export const throughProxy = (host: string, env: Env = process.env): boolean => !!(env.HTTPS_PROXY || env.https_proxy) && !bypassesProxy(host, env.NO_PROXY ?? env.no_proxy ?? "");
+
+/** Diagnose only a failed connection. Never include a value, a path or a runtime error in the answer. */
+export function networkProblem(url: URL, env: Env = process.env): string {
+  const problems: string[] = [];
+  const https = url.protocol === "https:";
+  if (!bypassesProxy(url.hostname, env.NO_PROXY ?? env.no_proxy ?? "")) {
+    const variable = https ? "HTTPS_PROXY" : "HTTP_PROXY";
+    const name = [variable, variable.toLowerCase(), "ALL_PROXY", "all_proxy"].find(key => env[key]?.trim());
+    if (name) {
+      const socks = /^socks(?:4a?|5h?)?:/i.test(env[name]!.trim());
+      const all = name.toUpperCase() === "ALL_PROXY";
+      if (socks || all) problems.push(`${name} ${socks ? "names a SOCKS proxy, which rightnow cannot use" : "alone does not set the proxy for rightnow"}. Use an HTTP proxy in ${variable}.`);
+    }
+  }
+  const ca = env.NODE_EXTRA_CA_CERTS;
+  if (https && ca) {
+    const step = "Set NODE_EXTRA_CA_CERTS to a CA file from your IT team.";
+    try {
+      // Never start a connection to a Windows share to diagnose a failed request.
+      if (process.platform === "win32" && /^[\\/]{2}/.test(ca)) return problems.join(" ");
+      const st = statSync(ca);
+      if (!st.isFile()) problems.push(`NODE_EXTRA_CA_CERTS names ${st.isDirectory() ? "a folder" : "something other than a file"}. ${step}`);
+    } catch {
+      problems.push(`The file named by NODE_EXTRA_CA_CERTS is missing or cannot be read. ${step}`);
+    }
+  }
+  return problems.join(" ");
+}
 
 /**
  * The user behind an open loopback connection of this machine, read by its port on Linux: `closed` when the table was

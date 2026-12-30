@@ -90,7 +90,7 @@ function folder(path: string, kind: "parent" | "root" | "child" = "root"): boole
   return true;
 }
 
-export function privateCollection(env: Env, create: boolean, kind: "profiles" | "resumes"): string | undefined {
+export function privateCollection(env: Env, create: boolean, kind: "profiles" | "resumes", existingOnly = false): string | undefined {
   // By the folder's name, never by the place its records are in now: that one changes once another program's file lies there.
   const config = baseDir(env);
   if (!isAbsolute(config) || (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(config))) throw unavailable();
@@ -118,7 +118,7 @@ export function privateCollection(env: Env, create: boolean, kind: "profiles" | 
     namespace = (info && !info.isSymbolicLink() ? realpathSync.native(normalized) : join(realpathSync.native(parent), basename(normalized))).toLowerCase();
   }
   const path = join(parent, "rightnow-" + kind + "-" + directoryName(namespace).slice(0, 32));
-  if (!create && kind === "resumes" && !lstatSync(path, { throwIfNoEntry: false })) return undefined;
+  if (!create && (kind === "resumes" || existingOnly) && !lstatSync(path, { throwIfNoEntry: false })) return undefined;
   if (!create && !folder(parent, "parent")) return undefined;
   if (!folder(path)) {
     if (!create) return undefined;
@@ -201,9 +201,9 @@ export function saveProfile(profile: Profile, env: Env = process.env): void {
 }
 
 /** `skip`: one that does not read is left out, so `rightnow uninstall` still ends the sign-in of each other one. */
-export function listProfiles(env: Env = process.env, skip = false): Profile[] {
+export function listProfiles(env: Env = process.env, skip = false, existingOnly = false): Profile[] {
   return local(() => {
-    const base = root(env, false);
+    const base = privateCollection(env, false, "profiles", existingOnly);
     if (!base) return [];
     return readdirSync(base).filter(s => /^[0-9a-f]{64}$/.test(s)).flatMap(key => { try { return [read(base, key)]; } catch (e) { if (skip) return []; throw e; } })
       .sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1);

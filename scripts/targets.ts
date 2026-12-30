@@ -1,4 +1,5 @@
 import { VERSION } from "../src/core/version.ts";
+import { releaseNotes } from "../src/newer.ts";
 import { OPENING } from "../src/opening.ts";
 
 import { TARGETS } from "../src/core/platform-targets.ts";
@@ -18,6 +19,7 @@ export const MAC_SIGNED = false;
 export const COMPILE_FLAGS: readonly string[] = Object.freeze([
   "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--no-compile-autoload-tsconfig", "--no-compile-autoload-package-json",
   "--minify", "--sourcemap=none",
+  "--define", "BUNDLED_CHANGES=" + JSON.stringify(JSON.stringify(releaseNotes())),
   // The outermost functions are compiled at the build (Bun ties that to its own exact version, and build.ts holds the
   // runtime to this one), so a start reads less. Depth 0 alone: each deeper level adds megabytes to every download. The
   // JavaScript stays in the file beside it and stays what the scan reads. ESM, because src/main.ts waits at its top level.

@@ -8,7 +8,7 @@ import { event, fitHint, fitsAnswer, nextLine, nextStep, ownLine, personHint, te
 import { personsScreen } from "../core/screen.ts";
 import { colourOn, dimLine, marks } from "../core/style.ts";
 import { quietKeys } from "../core/yes.ts";
-import { answeredNo, pauseAfter, unreadable4xx, utcTime } from "../api/client.ts";
+import { answeredNo, askedS, pauseAfter, remainingPause, unreadable4xx, utcTime, waitUntil, watchReads } from "../api/client.ts";
 import { monoOf, realClock, span, unnamedPause, type WaitClock } from "../core/clock.ts";
 import { authed, clean, current, kitKeySet, type Session } from "../auth/session.ts";
 import { LIVE_STAGES, liveNow, readRunLive, runLiveLines, stagePhrase, type RunLive } from "../run-live.ts";
@@ -19,6 +19,7 @@ import { beyondWords, readBeyond } from "../run-why.ts";
 import { stepSays } from "../run-usual.ts";
 import { readSaid, type RunSaid } from "../run-said.ts";
 import type { Command } from "../commands.ts";
+import { LOG_CURSOR as CURSOR, logPosition, logPrefix, unavailable, type LogPlace } from "../profiles/run-record.ts";
 
 /**
  * `rightnow logs RUN`: what the run is doing. A person first reads the run as its page shows it (run-live.ts, from one
@@ -77,7 +78,9 @@ export interface EventsPage {
 const WORD = /^[a-z][a-z0-9_]{0,40}$/;
 
 /** A cursor the CLI hands back out: letters, digits, dots, underscores and dashes, at most 200 characters. */
-export const CURSOR = /^[A-Za-z0-9._-]{1,200}$/;
+export { CURSOR };
+const LAST = "@last"; // Outside the wire alphabet. Never sent to the API.
+type Position = Awaited<ReturnType<typeof logPosition>>;
 
 /** A kit's sha256 kept only as 64 hex characters, never anything else a fault wrote. */
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -125,6 +128,35 @@ export const lostLine = (at: number | null, endless: boolean, ctrlC = "Ctrl-C st
 /** The one line a follow says once RightNow answers again. */
 export const backLine = (at: number | null): string => `Back${at === null ? "" : ` at ${clockWords(at)}`}, following again.`;
 export const RECONNECT_GIVE_UP_MS = 600_000;
+export const reconnectMs = (n: number): number => Math.min(RECONNECT_MAX_MS, RECONNECT_FIRST_MS * 2 ** (n - 1));
+
+/** A first GET can still be inside the client's own retries. Say so once, without inventing a last success. */
+export function openingWatch(io: Io, say = (line: string) => io.err(line), clock = realClock) {
+  let away = false;
+  const lost = (error?: unknown) => {
+    const wait = waitUntil(error, clock.now());
+    if (io.signal?.aborted || (away && !wait)) return;
+    const line = away ? wait! : "No answer from RightNow yet. Still trying." + (wait ? " " + wait : "");
+    const first = !away;
+    away = true;
+    if (!io.json) say(line);
+    event(io, first ? { event: "reconnecting", attempt: 1, say: line } : { event: "waiting", say: line });
+  };
+  const back = () => {
+    if (!away || io.signal?.aborted) return;
+    away = false;
+    if (!io.json) say("RightNow answers again.");
+    event(io, { event: "reconnected" });
+  };
+  async function read<T>(work: () => Promise<T>): Promise<T> {
+    const slow = AbortSignal.timeout(1_500);
+    const notice = () => lost();
+    slow.addEventListener("abort", notice);
+    try { return await work(); }
+    finally { slow.removeEventListener("abort", notice); }
+  }
+  return { read, lost, back };
+}
 
 /** A word field as the API sends it, else "unknown": a field that fails its check never blocks the other members. */
 function wordOf(v: unknown): string {
@@ -308,18 +340,21 @@ async function liveStatus(session: Session, id: string, signal?: AbortSignal) {
   }
 }
 
+// A page we cannot safely follow is not a connection failure on the first read.
+class BadPage extends CliError {}
+
 /**
  * One GET of the run's events. The path carries the query, the way readRun calls its route. A cursor or a limit the
  * server does not take answers 400 invalid_request, and another workspace's run or an unknown one answers 404: the
  * client throws both with their own codes.
  */
-async function readPage(session: Session, path: string, room: number, signal?: AbortSignal): Promise<EventsPage | null> {
+async function readPage(session: Session, path: string, room: number, signal?: AbortSignal, check?: () => void): Promise<EventsPage | null> {
   const r = await authed<Record<string, unknown>>(session, {
     method: "GET", path,
     ...(signal ? { signal } : {}),
-  });
+  }, check);
   // A page without its events is not an empty one. Said at once: a changed shape would never recover.
-  if (r.body !== null && !Array.isArray(r.body?.events)) throw new CliError("server", "RightNow's events could not be read by this CLI.", "network",
+  if (r.body !== null && !Array.isArray(r.body?.events)) throw new BadPage("server", "RightNow's events could not be read by this CLI.", "network",
     "The run itself goes on. Read its state with rightnow run and the same run ID. If this happens again, update rightnow.");
   // There is no cursor inside a page. Never accept its cursor if any of its events would be lost.
   if (Array.isArray(r.body?.events) && r.body.events.length > room) return null;
@@ -395,18 +430,20 @@ function requestedFilter(p: Parsed) {
   const needle = search?.trim().toLowerCase().replace(/[_ ]+/g, " ") ?? "";
   const match = (s: string | null) => s !== null && asWords(s).toLowerCase().includes(needle);
   const timed = start !== undefined || end !== undefined;
+  const inTime = (e: RunEvent) => {
+    if (!timed) return true;
+    if (e.at_utc === null) return false;
+    const ms = Date.parse(e.at_utc);
+    return (start === undefined || ms >= start) && (end === undefined || ms < end);
+  };
   const matches = (e: RunEvent) => {
     // A new or missing source cannot safely be assigned to either group.
     if (source !== undefined && source !== e.source && knownSource(e.source)) return false;
-    if (timed) {
-      if (e.at_utc === null) return false;
-      const ms = Date.parse(e.at_utc);
-      if ((start !== undefined && ms < start) || (end !== undefined && ms >= end)) return false;
-    }
+    if (!inTime(e)) return false;
     return !needle || match(e.stage) || match(stagePhrase(e.stage)) || match(e.step) || match(stepSay(e.step)) ||
       match(workStep(e) && workSays(workStep(e)!)) || match(e.status) || match(e.source) || match(e.code) || match(e.class) || match(e.action);
   };
-  return { source, since, until, timed, searching: search !== undefined, matches };
+  return { source, since, until, timed, searching: search !== undefined, inTime, matches };
 }
 
 type LogFilter = ReturnType<typeof requestedFilter>;
@@ -573,12 +610,12 @@ export const LOGS_COMMAND: Command = {
       description: "Wait locally 1 to 30 seconds for one read. Use the previous data.poll_after_s once. Keep --workspace-id, cursor and filters. Wait longer outside the CLI. Omit --follow." },
     { name: "stage", type: "string", enum: RUN_STAGES, description: "Filter locally after --tail or --limit. Keep failures, skips, coded events and unknown stages or statuses. Keep the stage on each read. The cursor covers every event. See data.stage_filter and data.filtered_out for the stage and hidden count." },
     { name: "source", type: "string", enum: LOG_SOURCES, description: "Use box for the run or host for setup and delivery. Filter locally after --tail or --limit. Unknown sources stay. Other failures can be hidden. The cursor covers every event. Keep the same source." },
-    { name: "since", type: "string", description: "Include events from a UTC time (2026-01-01T12:00:00Z) or duration ago (30m, 2h, 3d). Filter locally after --tail or --limit. Up to three fractional digits. data.missing_time counts events excluded for invalid times." },
-    { name: "until", type: "string", description: "Keep events before a UTC time (2026-01-01T13:00:00Z) or duration ago (30m, 2h, 3d). Filter locally after --tail or --limit. Follow continues. Up to three fractional digits. data.missing_time counts events excluded for invalid times." },
+    { name: "since", type: "string", description: "Include events from a UTC time (2026-01-01T12:00:00Z) or duration ago (30m, 2h, 3d). Filter locally before tail. Up to three fractional digits. data.missing_time counts invalid times." },
+    { name: "until", type: "string", description: "Keep events before a UTC time (2026-01-01T13:00:00Z) or duration ago (30m, 2h, 3d). A time range without tail reads up to 1000 events in range or 1000 pages. If data.more, continue with data.next. Follow continues." },
     { name: "search", type: "string", description: "Search locally after --tail or --limit, ignoring case. Use up to 64 ASCII letters, digits, spaces or underscores. Matches stage, step, status, source, code, class or action. Can hide failures. Responses omit search text. Keep the same arguments, using data.since_utc and data.until_utc for times. Wait data.poll_after_s seconds, then set after to data.next." },
-    { name: "tail", type: "number", numeric: { integer: true, minimum: 1, maximum: TAIL_MAX }, description: "Show the last N events, 1 to 1000. The initial view defaults to 100. Without it JSON holds the newest that fit and every failure. data.more_command has the rest. A follow reads all new events. In JSON, data.left_out counts earlier events omitted from the first read." },
+    { name: "tail", type: "number", numeric: { integer: true, minimum: 1, maximum: TAIL_MAX }, description: "Show the last N events in the time range, 1 to 1000. Without a time range the initial view defaults to 100. A follow reads all new events. data.left_out counts earlier events omitted from the first read." },
     { name: "limit", type: "number", numeric: { integer: true, minimum: 1, maximum: PAGE_MAX }, description: "Read one page, 1 to 200 events before filters, from the latest attempt's start or after the cursor. Omit --tail and --follow. If data.more is true, keep the limit. Wait data.poll_after_s seconds before using data.next." },
-    { name: "after", type: "string", description: "Use the opaque data.next cursor after waiting data.poll_after_s seconds. Without --tail or --limit, read up to 1000 consecutive events. Continue with data.next." },
+    { name: "after", type: "string", description: "Use data.next after waiting data.poll_after_s seconds. Without --tail or --limit, read up to 1000 consecutive events. With --follow, --after=@last continues from the place saved on this computer for this run, workspace, sign-in and filters. An unconfirmed event can repeat. Check its source and seq." },
   ],
   booleans: ["follow"],
   short: { f: "follow", n: "tail" },
@@ -596,11 +633,12 @@ export const LOGS_COMMAND: Command = {
     const tail = num(p, "tail", 1, TAIL_MAX);
     if (tail !== undefined && !Number.isInteger(tail)) throw usage("--tail takes a whole number from 1 to 1000.");
     const after = str(p, "after");
-    if (after !== undefined && !CURSOR.test(after)) {
+    const follow = bool(p, "follow");
+    if (after === LAST && !follow) throw usage("Use --after=@last with --follow.");
+    if (after !== undefined && after !== LAST && !CURSOR.test(after)) {
       throw usage("--after takes the cursor an earlier rightnow logs gave back.", "Use data.next from the last read, or run without --after for the latest events.");
     }
-    rememberPosition(after ?? null);
-    const follow = bool(p, "follow");
+    rememberPosition(after === LAST ? null : after ?? null);
     const limit = num(p, "limit", 1, PAGE_MAX);
     if (limit !== undefined) {
       if (!Number.isInteger(limit)) throw usage("--limit takes a whole number from 1 to 200.");
@@ -614,30 +652,39 @@ export const LOGS_COMMAND: Command = {
         throw usage("The pause leaves too little time for this read.", "Wait the full interval outside this call. Keep the original workspace, run and cursor.");
       }
     }
-    const id = short ? await (await import("../remote.ts")).wholeRunId(typed, io) : typed;
-    const remember = (delay?: number) => {
-      if (!filter.searching) rememberRead(() => logsStep(id, follow, tail, after, stage, filter, { limit, pause: delay }), nextLine);
-    };
-    remember(pause);
     const now = monoOf(realClock);
     const endBy = io.waitCapS === undefined ? undefined : now() + io.waitCapS * 1000;
+    let id = typed;
+    const remember = (delay?: number) => filter.searching ? undefined
+      : rememberRead(() => logsStep(id, follow, tail, after, stage, filter, { limit, pause: delay }), nextLine);
     try {
+      if (short) id = await (await import("../remote.ts")).wholeRunId(typed, io, false, follow,
+        endBy === undefined ? undefined : { end: endBy, again: remember(pause) });
+      remember(pause);
       // Delay before sign-in so the workspace is checked at read time. No timer or search term survives this call.
       if (pause !== undefined) {
         const due = now() + pause * 1000;
+        const wake = Math.min(due, endBy ?? Infinity);
         if (!io.json && io.tty?.err) io.err(`Reading in ${pause} s. Ctrl-C cancels this read.`);
-        for (let left = due - now(); left > 0 && !io.signal?.aborted; left = due - now()) {
+        for (let left = wake - now(); left > 0 && !io.signal?.aborted; left = wake - now()) {
           await realClock.sleep(Math.ceil(left), io.signal);
         }
         io.signal?.throwIfAborted();
         // A retry after the pause has already waited. A later page sets its own pace.
-        remember();
+        if (now() >= due) remember();
         if (endBy !== undefined && now() >= endBy) {
-          throw new CliError("network", "The pause used the remaining time. No request was sent.", "network", "Resume the same log read.");
+          throw new CliError("network", "The pause used the remaining time. No log request was sent.", "network", "Resume the same log read.");
         }
       }
       const session = await current();
-      const answer = await followLogs({ session, id, io, follow, tail: tail ?? null, limit, after: after ?? null, stage, filter, endBy });
+      const filters = [stage, filter.source, filter.since, filter.until, str(p, "search")].map(value => value ?? "");
+      const position = follow ? await logPosition(session, id, io.signal, filters.some(Boolean) ? filters : []).catch(() => { placeNotice(io); return undefined; }) : undefined;
+      const saved = after === LAST ? position?.saved : undefined;
+      if (after === LAST && !saved) throw unavailable("No saved log position for this run, sign-in and filters. Use your last cursor or read again without --after.");
+      if (saved) rememberPosition(saved.after);
+      else if (position?.saved && !after && personsScreen()) io.err("To pick up where you left off, add --after=@last");
+      const answer = await followLogs({ session, id, io, follow, tail: saved ? null : tail ?? null, limit,
+        after: saved ? saved.after : after ?? null, stage, filter, endBy, position, prefix: saved?.prefix });
       // A window, a filter or a cursor that somebody named stays exactly that.
       return io.json && !follow && tail === undefined && limit === undefined && after === undefined && !stage && !filter.source && !filter.timed && !filter.searching ? newestThatFit(answer, id) : answer;
     } catch (e) {
@@ -659,6 +706,11 @@ export const LOGS_COMMAND: Command = {
   }),
 };
 
+function placeNotice(io: Io, say = "Could not save the log position. Keep the last cursor or read the log again.") {
+  if (!io.json) io.err(say);
+  event(io, { event: "log_position", say });
+}
+
 function stoppedRead(e: CliError, id: string, cursor: string | null, searching: boolean): CliError {
   const data = { ...e.data, run: id, next: cursor, ...(searching && { search_applied: true }) };
   return Object.assign(new CliError(e.code, e.message, e.exit, e.hint, { data, human: e.human, retry: false }),
@@ -669,7 +721,7 @@ function searchError(e: CliError, id: string, cursor: string | null, filter: Log
   if (blocksRetry(e)) return stoppedRead(e, id, cursor, true);
   const seconds = e.data?.retry_after_s;
   const wait = typeof seconds === "number" && (e.code === "rate_limited" || e.code === "server")
-    ? `Wait ${seconds} s before retrying.` : undefined;
+    ? `Wait ${seconds} s before retrying. ${waitUntil(e) ?? ""}`.trim() : undefined;
   const data = { ...e.data, run: id, next: cursor, search_applied: true };
   const hint = [wait ?? e.hint, repeatSearch(cursor, filter)].filter(Boolean).join("\n");
   return new CliError(e.code, e.message, e.exit, hint, { data, human: e.human });
@@ -689,6 +741,8 @@ interface LogRead {
   tail: number | null;
   limit?: number;
   after: string | null;
+  position?: Position;
+  prefix?: string | null;
   stage?: LogStage;
   filter?: LogFilter;
   clock?: WaitClock;
@@ -703,10 +757,10 @@ interface LogRead {
 export async function followLogs(o: LogRead): Promise<Result> {
   // A person who follows at their own terminal sees one line under the log that moves, as run --watch has it. No key breaks it.
   const moving = o.follow && personsScreen() ? liveLine(o.io, { env: o.env, platform: o.platform, term: o.term, ticker: o.ticker }) : undefined;
-  if (!moving?.on) return readLog(o);
+  if (!moving?.on) return watchReads(o.follow, () => readLog(o), o.clock);
   const keys = quietKeys();
   try {
-    return await readLog(o, moving);
+    return await watchReads(true, () => readLog(o, moving), o.clock);
   } finally {
     moving.stop();
     keys();
@@ -721,8 +775,10 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
   const visible = (e: RunEvent) => (!filter || filter.matches(e)) && (!stage || e.stage === stage || e.code !== null ||
     (e.status !== "started" && e.status !== "done") || stagePhrase(e.stage) === null);
   const clock = o.clock ?? realClock;
-  const catchUp = !o.follow && o.after !== null && o.tail === null;
-  const tail = o.tail ?? (o.follow || catchUp || o.limit !== undefined ? null : FIRST_TAIL);
+  const range = filter?.timed && o.limit === undefined;
+  const catchUp = !range && !o.follow && o.after !== null && o.tail === null;
+  const tail = o.tail ?? (range || o.follow || catchUp || o.limit !== undefined ? null : FIRST_TAIL);
+  let outside = 0, outsideFailed = 0, missingTime = 0;
   let leftOut = 0;
   // Over MCP, --follow is refused before anything is read: a tool call that never returns would hang the agent.
   if (o.follow && io.waitCapS !== undefined) {
@@ -735,15 +791,22 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
   // Keep the instruction on stderr so a pipe or a file gets only the events.
   if (!io.json && o.follow) io.err(fitHint(`Following ${id}. Ctrl-C stops following, not the run.`, 80));
 
-  // The executable installs a page writer only for a redirected human follow.
-  // JSON progress and embedded callers retain whole-round validation.
-  const stream = o.follow && !io.json ? io.logPage : undefined;
+  const stream = o.follow ? (!io.json && io.logPage) || (o.position && io.logRecord) : undefined;
+  let recorder = stream && o.position;
+  let partial = !!o.prefix, pipeEnded = false;
+  const places = new WeakMap<RunEvent, LogPlace>();
+  const save = async (place: LogPlace) => {
+    if (!recorder || pipeEnded || io.signal?.aborted) return;
+    try {
+      await recorder.save(place);
+      if (!io.signal?.aborted) partial = !!place.prefix;
+    } catch { recorder = undefined; if (!io.signal?.aborted) placeNotice(io); }
+  };
   const pending: string[] = [];
   const out = (line: string) => { moving?.clear(); if (stream) pending.push(line); else io.out(line); };
-  let pipeEnded = false;
   const flush = async () => {
     if (!stream || !pending.length) return;
-    pipeEnded = !await stream(pending.join("\n"));
+    pipeEnded = io.signal?.aborted === true || !await stream(pending.join("\n")) || !!io.signal?.aborted;
     pending.length = 0;
   };
   const streamCursors = new Set<string | null>();
@@ -774,13 +837,18 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
   // Over MCP one call ends by io.waitCapS: a read of pages that never end hands back the cursor it reached by then.
   const mono = monoOf(clock);
   const endBy = o.endBy ?? (io.waitCapS === undefined ? null : mono() + io.waitCapS * 1000);
+  let lastOk = clock.now(), lastOkTick = mono();
+  const opening = o.follow ? openingWatch(io, undefined, clock) : undefined;
 
   // One round: pages of 200 until `more` is false, keeping only the last tail events. Events are never shown twice:
   // each round starts at the cursor the last one ended on. A nonempty live page must advance.
-  // An empty poll may keep the cursor. A final page needs no continuation. Redirected text
-  // commits each validated page after delivery. Other readers commit a complete round.
+  // An empty poll may keep the cursor. A final page needs no continuation. Checked writers
+  // commit after delivery. Other readers commit a complete round.
   const readPages = async (signal?: AbortSignal, initial = false): Promise<RunEvent[]> => {
     let count = 0;
+    const selectTime = initial && range && (!o.follow || tail !== null) ? filter?.inTime : undefined;
+    const bounded = !!selectTime && tail === null;
+    let hidden = 0, failed = 0, missing = 0;
     const fresh: RunEvent[] = [];
     let at = cursor;
     let roundAttempt = newestAttempt;
@@ -798,11 +866,12 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       // --limit asks the service for one page. A search never changes the query or cursor.
       const room = o.limit ?? (catchUp ? TAIL_MAX - count : Infinity);
       reading = `/optimizations/${id}/events?${eventsQuery(at, room)}`;
-      const page = await readPage(session, reading, room, signal);
+      const get = () => readPage(session, reading, room, signal, o.position?.check);
+      const page = await (initial && opening ? opening.read(get) : get());
       if (o.follow && signal?.aborted) throw new DOMException("Stopped following.", "AbortError");
       if (page === null) {
         // A server ignoring the smaller final limit can retry that entire page in the next call.
-        if (!last) throw new CliError("server", o.limit === undefined ? "The first log page exceeded 1000 events." : "The log page exceeded the requested limit.", "network",
+        if (!last) throw new BadPage("server", o.limit === undefined ? "The first log page exceeded 1000 events." : "The log page exceeded the requested limit.", "network",
           "No events were skipped. Repeat the same read later with the original cursor.", { data: { run: id, next: cursor } });
         left = true;
         break;
@@ -810,20 +879,50 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       // A nonempty live page with no usable next cursor would be printed
       // again on every poll. Retry from the last delivered page instead.
       const stalled = (page.next === null || page.next === sent) &&
-        ((o.limit !== undefined && page.more) ||
+        (((o.limit !== undefined || (range && !o.follow)) && page.more) ||
          (page.events.length > 0 && (page.more || (page.more_expected && page.poll_after_s !== null))));
       if (stalled || (page.attempt !== null && page.attempt < roundAttempt)) {
         const resume = initial && !searching ? logsStep(id, o.follow, o.tail, cursor, stage, filter, { limit: o.limit }) : null;
         const message = stalled ? "The log returned events without advancing its cursor." : "A log page belongs to an earlier attempt.";
-        throw new CliError("server", message, "network",
+        throw new BadPage("server", message, "network",
           "Read the same run again from the last confirmed cursor." + (resume ? "\n" + nextLine(resume) : ""),
           { data: { run: id, next: cursor }, ...(resume && { next: [resume] }) });
+      }
+      // The wire cursor goes forward only. Keep whole pages within the window, without sending its times or search.
+      let rows = page.held ? withoutResult(page.events) : page.events;
+      if (recorder || (initial && o.prefix)) {
+        // A cursor covers a whole page. Within it match every delivered ID in order, never a bare sequence number.
+        const wanted = initial && pages === 1 ? o.prefix : null;
+        let prefix: string | null = null, skip = 0;
+        if (page.id === id && page.attempt !== null) for (const [i, row] of rows.entries()) {
+          if (row.seq === null || !Number.isSafeInteger(row.seq) || row.source === "unknown") break;
+          prefix = logPrefix(prefix, page.attempt, row.source, row.seq);
+          if (wanted === prefix) skip = i + 1;
+          places.set(row, { after: sent, prefix });
+        }
+        if (wanted && !skip) placeNotice(io, "The saved events changed. Reading this page again.");
+        if (skip) rows = rows.slice(skip);
+        if (page.id === id && rows.length && page.next && page.next !== sent) {
+          places.set(rows[rows.length - 1]!, { after: page.next, prefix: null });
+        }
+      }
+      const events = selectTime ? rows.filter(selectTime) : rows;
+      if (bounded && count + events.length > TAIL_MAX) {
+        if (!last) throw new BadPage("server", "The first log page exceeded 1000 events.", "network",
+          "Read a smaller page with --limit and the same filters.", { data: { run: id, next: cursor } });
+        left = true;
+        break;
+      }
+      if (selectTime) for (const row of rows) {
+        if (selectTime(row)) continue;
+        hidden++;
+        if (row.status === "failed") failed++;
+        if (row.at_utc === null) missing++;
       }
       if (page.attempt !== null) roundAttempt = page.attempt;
       pagesSeen.push({ at: count, attempt: page.attempt, restarted: page.restarted, next: page.next });
       // Every check of the page and its cursor reads it whole, so nothing waits for an event that is left out.
       resulted ||= page.events.some(showsResult);
-      const events = page.held ? withoutResult(page.events) : page.events;
       count += events.length;
       last = page;
       ends = page.next ?? sent;
@@ -833,7 +932,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       // before any end of the round, a page with no event included: ending there would start the next read at that old
       // cursor, and show its events twice.
       if (page.more && page.next !== null && page.next !== sent && (sentHere.has(page.next) || streamCursors.has(page.next))) {
-        throw new CliError("server", "RightNow's log pages pointed back to a page already read, so the read stopped.", "network", "Wait a minute, then run the same command again.");
+        throw new BadPage("server", "RightNow's log pages pointed back to a page already read, so the read stopped.", "network", "Wait a minute, then run the same command again.");
       }
       // The limit applies to one complete page, even if the service returns fewer than requested.
       if (o.limit !== undefined) {
@@ -852,7 +951,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       // After a numbered attempt, hold unnumbered pages for the next attempt check.
       // If it goes backwards, retry from the last page actually delivered.
       const ready = streamPages && (page.attempt !== null || roundAttempt === 0);
-      if (ready || (catchUp && count >= TAIL_MAX) || pages >= PAGES_PER_ROUND || (endBy !== null && mono() >= endBy)) {
+      if (ready || ((bounded || catchUp) && count >= TAIL_MAX) || pages >= PAGES_PER_ROUND || (endBy !== null && mono() >= endBy)) {
         ends = at;
         left = true;
         break;
@@ -861,16 +960,22 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
     // Commit notices with their pages. Retrying an incomplete round cannot
     // consume a notice, and a second restart belongs above its own events.
     restarts = pagesSeen.filter(page => track(page) === "restart");
+    if (selectTime) {
+      outside = hidden;
+      outsideFailed = failed;
+      missingTime = missing;
+    }
     if (stream) {
+      if (initial) opening?.back();
       const omitted = initial ? count - fresh.length : 0;
-      if (omitted) sayOmitted(fresh.length, omitted);
+      if (omitted && !io.json) sayOmitted(fresh.length, omitted);
       // A run can omit its attempt number for many pages. Validate them
       // together, then render and acknowledge one page at a time.
       if (streamPages && pagesSeen.length > 1) {
         const notices = new Set(restarts);
         for (let i = 0; i < pagesSeen.length; i++) {
           const part = pagesSeen[i]!;
-          sayRound(fresh.slice(part.at, pagesSeen[i + 1]?.at), part.at, notices.has(part) ? [part] : []);
+          await sayRound(fresh.slice(part.at, pagesSeen[i + 1]?.at), part.at, notices.has(part) ? [part] : []);
           await flush();
           if (pipeEnded) {
             append(shown, fresh.slice(Math.max(0, part.at - keep), part.at), keep);
@@ -882,10 +987,11 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
           }
         }
       } else {
-        sayRound(fresh, omitted);
+        await sayRound(fresh, omitted);
         await flush();
         if (pipeEnded) return [];
       }
+      if (last.id === id && last.next && last.next !== cursor) await save({ after: last.next, prefix: null });
       immediate = streamPages && left && streamCursors.size + sentHere.size < PAGES_PER_ROUND;
       if (immediate) for (const sent of sentHere) streamCursors.add(sent);
       else streamCursors.clear();
@@ -901,7 +1007,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
     // A page that says more carries RightNow's pace 0 (read on at once). A round that ends at one with no event declined
     // that read, so the next read waits the follow's own pace at least, never the 1 s floor.
     pace = last.more && last.events.length === 0 && typeof last.poll_after_s === "number" ? Math.max(last.poll_after_s, FOLLOW_SLEEP_MS / 1000) : last.poll_after_s;
-    pagesLeft = left;
+    pagesLeft = left || (!!range && !o.follow && more);
     cursor = at;
     // A completed round must supply its own cursor. An empty poll with no
     // advancement may keep the previous one, never promote the input cursor.
@@ -935,7 +1041,8 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
   // from RightNow's own last word, and from each new line after that.
   let standing = "Waiting for the first line", stands = false, movedAt = mono(), retryAt: number | null = null;
   if (!io.json && !io.signal?.aborted) {
-    const [detail, status] = await Promise.all([readDetail(session, id, io.signal), liveStatus(session, id, io.signal)]);
+    const overview = () => Promise.all([readDetail(session, id, io.signal), liveStatus(session, id, io.signal)]);
+    const [detail, status] = await (opening ? opening.read(overview) : overview());
     const live = !detail ? null : status ? status.current(detail) : readRunLive(detail.live, id);
     if (live !== null) {
       const current = !status && live.phase === "ended" ? { ...live, money: null } : live;
@@ -998,7 +1105,8 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       }
       headed = true;
       const day = at === null ? null : dayAndTime(Date.parse(at)).slice(0, 10), nextDay = day !== null && day !== lastDay;
-      const line = eventLine({ ...e, at_utc: at }) + (filter?.source && !knownSource(e.source) ? "  (unknown source)" : "");
+      const line = eventLine({ ...e, at_utc: at }) + (filter?.source && !knownSource(e.source) ? "  (unknown source)" : "") +
+        (o.position && e.seq !== null ? `  ${e.source} #${e.seq}` : "");
       if (same !== null && !nextDay && same.words === `${day !== null}${line.slice(8)}`) {
         same.times++;
         same.last = line.slice(0, 8);
@@ -1011,28 +1119,43 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
     }
     // Only a follow says each event as it comes: a single read hands every event back once, in data.events.
     // A caller following stderr may never read the final data.events array.
-    if (o.follow) event(io, { event: "run_log", ...e, ...(e.gpu ? { untrusted: ["gpu"] } : {}) });
+    if (o.follow) event(io, { event: "run_log", ...e, ...(e.gpu ? { untrusted: ["gpu"] } : {}) }, stream ? out : undefined);
   };
 
   const counts = (line: string) => out((stage || filtered) && io.tty?.out ? fitHint(line, terminalWidth(io.tty.outColumns)) : line);
   const sayOmitted = (size: number, count: number) => counts(`${stage || filtered ? "Read" : "Showing"} the last ${size} event${size === 1 ? "" : "s"}. Omitted ${count} earlier event${count === 1 ? "" : "s"}.`);
-  const sayRound = (items: readonly RunEvent[], omitted = 0, notices = restarts): void => {
-    let index = 0, hidden = 0, hiddenFailure = false;
-    const show = (e: RunEvent) => {
+  const sayRound = async (items: readonly RunEvent[], omitted = 0, notices = restarts) => {
+    let index = 0, hidden = following ? 0 : outside, hiddenFailure = !following && outsideFailed > 0;
+    const show = async (e: RunEvent) => {
       const at = timed(e);
-      if (visible(e)) return say(e, at);
+      if (visible(e)) {
+        say(e, at);
+        const place = recorder && places.get(e);
+        if (place) {
+          saySame();
+          await flush();
+          await save(place);
+        }
+        return;
+      }
       if (following) movedAt = mono();
       hidden++;
       if (e.status === "failed") hiddenFailure = true;
     };
     for (const restart of notices) {
-      while (index < items.length && index + omitted < restart.at) show(items[index++]!);
+      while (index < items.length && index + omitted < restart.at) {
+        await show(items[index++]!);
+        if (pipeEnded) return;
+      }
       saySame();
       if (!io.json) out(restartLine(marks().going, restart.attempt));
       // Keep the existing progress event's numeric fallback for older readers.
-      if (o.follow) event(io, { event: "run_restarted", attempt: restart.attempt ?? 0 });
+      if (o.follow) event(io, { event: "run_restarted", attempt: restart.attempt ?? 0 }, stream ? out : undefined);
     }
-    while (index < items.length) show(items[index++]!);
+    while (index < items.length) {
+      await show(items[index++]!);
+      if (pipeEnded) return;
+    }
     saySame();
     // A fully filtered page still has a line to deliver before committing its cursor.
     if (!io.json && hidden) {
@@ -1041,7 +1164,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       // A failed event can be followed by a successful retry. Only the run
       // read can say how it ended. Keep filtered event details out of view.
       if (hiddenFailure) counts("A hidden event is marked failed.");
-      const missing = filter?.timed && items.filter(e => e.at_utc === null).length;
+      const missing = filter?.timed && items.filter(e => e.at_utc === null).length + (following ? 0 : missingTime);
       if (missing) counts(missing + (missing === 1 ? " event had no valid time." : " events had no valid time."));
     }
   };
@@ -1057,11 +1180,11 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       else if (item.status === "failed") failures++;
     }
     return {
-      events, filtered_out: shown.length - events.length, filtered_failures: failures,
+      events, filtered_out: outside + shown.length - events.length, filtered_failures: outsideFailed + failures,
       ...(stage && { stage_filter: stage }), ...(searching && { search_applied: true }),
       ...(filter?.source && { source_filter: filter.source }),
       ...(filter?.since && { since_utc: filter.since }), ...(filter?.until && { until_utc: filter.until }),
-      ...(filter?.timed && { missing_time: shown.filter(e => e.at_utc === null).length }),
+      ...(filter?.timed && { missing_time: missingTime + shown.filter(e => e.at_utc === null).length }),
     };
   };
   const data = (): Record<string, unknown> => ({
@@ -1072,7 +1195,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
     // Once, in place of the order's state. A run held before it has a result reads as it always did.
     ...(held && resulted ? { under_review: true } : { order_state: orderState }),
     more_expected: moreExpected,
-    ...(o.limit !== undefined && { limit: o.limit, more }),
+    ...(o.limit !== undefined ? { limit: o.limit, more } : range && !o.follow && more && { more }),
     ...windowEvents(),
     left_out: leftOut,
     next,
@@ -1086,11 +1209,12 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
   let following = false;
   const stopped = (beforeFirst = false): Result => {
     following = false;
-    const resume = searching ? null : readOn(true);
-    const instruction = resume ? "Next: " + nextLine(resume) : repeatSearch(next, filter);
+    const place = recorder && partial ? LAST : next;
+    const resume = searching ? null : place === LAST ? logsStep(id, true, null, LAST, stage, filter) : readOn(true);
+    const instruction = resume ? "Next: " + nextLine(resume) : repeatSearch(place, filter);
     // A blocked pipe cannot carry its own recovery instruction. A consumer that
     // deliberately closed the pipe still exits quietly.
-    if (pipeEnded && io.signal?.aborted) {
+    if (pipeEnded && io.signal?.aborted && !io.json) {
       io.err("Stopped following. The last page may be incomplete. No stop request was sent.\n" + instruction);
     }
     // Retain the original first-read interrupt message and JSON flag alongside the resume cursor.
@@ -1108,30 +1232,10 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
     };
   };
 
-  // Only the complete first round changes the cursor. A cancelled first read resumes at the input.
-  if (pipeEnded || (o.follow && io.signal?.aborted)) return stopped(true);
-  let first: RunEvent[];
-  try {
-    first = await readPages(io.signal, true);
-  } catch (e) {
-    if (!o.follow || !io.signal?.aborted || isRunMismatch(e)) throw e;
-    return stopped(true);
-  }
-  if (pipeEnded) return stopped(true);
-  if (!stream) {
-    if (leftOut > 0 && !io.json) sayOmitted(shown.length, leftOut);
-    sayRound(tail === null ? first : shown, leftOut);
-  }
-  if (o.follow && io.signal?.aborted) return stopped();
-
-  // --follow keeps reading from next while the run may still post. Only the new events of each round are shown.
-  if (o.follow && (immediate || ((moreExpected || more) && pace !== null))) {
-    following = true;
+  const round = async (initial: boolean): Promise<RunEvent[] | null> => {
     // A follow outlives a lost connection (a laptop that slept, a network that dropped): it reads again from its cursor
     // until RightNow answers. Without a terminal it gives up RECONNECT_GIVE_UP_MS after the last read that answered.
-    let lastOk = clock.now();
-    let lastOkTick = mono();
-    const endless = !io.json && io.tty?.err === true;
+    const endless = !io.json && io.tty?.out === true && io.tty.err === true;
     const dim = (s: string): string => dimLine(s, colourOn(io.tty?.err === true));
     // A failure that ends the follow keeps its place: the same error, with the read-on step from the last event shown. A
     // refusal names no such step, since the same read would be refused again (an outdated CLI reads on once updated).
@@ -1152,47 +1256,63 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       // A bare run ID or a rejected fixed token must not invite a replay either.
       if (e.exit === "auth") return e;
       if (searching) return e;
-      const again = new CliError(e.code, e.message, e.exit, e.hint, { next: [...(e.next ?? []), resume], data: e.data, human: e.human });
-      return Object.assign(again, { person: `${personHint(e, "logs")}\nNext: ${nextLine(resume)}` });
+      const wait = waitUntil(e, clock.now());
+      const again = new CliError(e.code, e.message, e.exit, wait ?? e.hint, { next: [...(e.next ?? []), resume], data: e.data, human: e.human });
+      return Object.assign(again, { person: `${wait ?? personHint(e, "logs")}\nNext: ${nextLine(resume)}` });
     };
-    // Reads again with a growing pause until a round answers. Null when stopped from outside while it waits.
-    const reconnect = async (first: unknown): Promise<RunEvent[] | null> => {
-      let failed = first;
-      for (let n = 1; ; n++) {
-        if (!passing(failed)) throw resumable(failed);
-        const now = mono();
-        const limit = endless ? Infinity : lastOkTick + RECONNECT_GIVE_UP_MS;
-        const asked = failed instanceof CliError && typeof failed.data?.retry_after_s === "number" ? failed.data.retry_after_s * 1000 : 0;
-        // Hand the wait and cursor back intact if the server's next allowed read is outside this command's budget.
-        if (now + asked >= limit) throw resumable(failed);
-        const backoff = Math.min(RECONNECT_MAX_MS, RECONNECT_FIRST_MS * 2 ** n / 2);
-        const due = Math.min(limit, now + pauseAfter(failed, backoff));
-        if (n === 1 && !io.json) {
-          moving?.clear();
-          io.err(dim(lostLine(clock.now(), endless)));
-        }
-        retryAt = due;
-        event(io, { event: "reconnecting", attempt: n, last_ok_utc: `${new Date(lastOk).toISOString().slice(0, 19)}Z` });
-        // A timer can wake early. Wall-clock corrections affect the displayed UTC time only.
-        for (let left = due - mono(); left > 0 && !io.signal?.aborted; left = due - mono()) {
-          await clock.sleep(Math.ceil(left), io.signal);
-        }
-        if (io.signal?.aborted) return null;
-        if (mono() >= limit) throw resumable(failed);
-        try {
-          const fresh = await readPages(io.signal);
-          retryAt = null;
+    for (let n = 0; ; n++) {
+      try {
+        const fresh = await readPages(io.signal, initial);
+        retryAt = null;
+        if (initial) opening?.back();
+        else if (n) {
           moving?.clear();
           if (!io.json) io.err(dim(backLine(clock.now())));
           event(io, { event: "reconnected" });
-          return fresh;
-        } catch (e) {
-          if (isRunMismatch(e)) throw e;
-          if (io.signal?.aborted) return null;
-          failed = e;
         }
+        lastOk = clock.now();
+        lastOkTick = mono();
+        return fresh;
+      } catch (failed) {
+        if (!o.follow || isRunMismatch(failed)) throw failed;
+        if (io.signal?.aborted) return null;
+        if (initial && failed instanceof BadPage) throw failed;
+        if (!passing(failed)) throw initial ? failed : resumable(failed);
+        const now = mono();
+        const limit = endless ? Infinity : lastOkTick + RECONNECT_GIVE_UP_MS;
+        const asked = (askedS(failed) ?? 0) * 1000, wait = waitUntil(failed, clock.now());
+        // Hand the wait and cursor back intact if the server's next allowed read is outside this command's budget.
+        if (now + asked >= limit) throw resumable(failed);
+        const due = Math.min(limit, now + pauseAfter(failed, reconnectMs(n + 1)));
+        if (initial) opening?.lost(failed);
+        else if ((n === 0 || wait) && !io.json) {
+          moving?.clear();
+          io.err(dim([n === 0 && lostLine(clock.now(), endless), wait].filter(Boolean).join(" ")));
+        }
+        retryAt = due;
+        if (!initial) event(io, { event: "reconnecting", attempt: n + 1, last_ok_utc: `${new Date(lastOk).toISOString().slice(0, 19)}Z`, ...(wait && { say: wait }) });
+        // A timer can wake early. Wall-clock corrections affect the displayed UTC time only.
+        for (let left = due - mono(); left > 0 && !io.signal?.aborted; left = due - mono()) {
+          await clock.sleep(Math.min(2_147_483_647, Math.ceil(left)), io.signal);
+        }
+        if (io.signal?.aborted) return null;
+        const woke = mono();
+        if (woke >= limit) throw resumable(failed instanceof CliError ? remainingPause(failed, woke - now) : failed);
       }
-    };
+    }
+  };
+
+  if (pipeEnded || (o.follow && io.signal?.aborted)) return stopped(true);
+  const first = await round(true);
+  if (first === null || pipeEnded) return stopped(true);
+  if (!stream) {
+    if (leftOut > 0 && !io.json) sayOmitted(shown.length, leftOut);
+    await sayRound(tail === null ? first : shown, leftOut);
+  }
+  if (o.follow && io.signal?.aborted) return stopped();
+
+  if (o.follow && (immediate || ((moreExpected || more) && pace !== null))) {
+    following = true;
     moving?.set(waiting);
     let unnamedFrom = mono();
     for (;;) {
@@ -1201,21 +1321,11 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       // move within a minute. A server that does not say is read in the pauses of unnamedPause.
       if (!immediate) await clock.sleep(typeof pace === "number" ? Math.min(FOLLOW_MAX_MS, Math.max(FOLLOW_MIN_MS, pace * 1000)) : unnamedPause(mono() - unnamedFrom), io.signal);
       if (io.signal?.aborted) break;
-      let fresh: RunEvent[];
-      try {
-        fresh = await readPages(io.signal);
-      } catch (e) {
-        if (isRunMismatch(e)) throw e;
-        if (io.signal?.aborted) break;
-        const back = await reconnect(e);
-        if (back === null) break;
-        fresh = back;
-      }
-      lastOk = clock.now();
-      lastOkTick = mono();
+      const fresh = await round(false);
+      if (fresh === null) break;
       if (typeof pace === "number") unnamedFrom = lastOkTick;
       if (pipeEnded) return stopped();
-      if (!stream) sayRound(fresh);
+      if (!stream) await sayRound(fresh);
       // Nothing posts any more: RightNow said so in either word.
       if (!immediate && ((!moreExpected && !more) || pace === null)) break;
     }
@@ -1227,13 +1337,13 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
   // A run that posts nothing more, or that RightNow says nothing moves any more (no pace to read on at), points to its
   // result. One that may still post reads on from the cursor, and the step an agent gets is the --after read, which also
   // runs over MCP, where --follow does not.
-  const none = shown.length === 0 ? [o.limit !== undefined && more ? "No events on this page." : o.after === null ? "No events yet." : "No new events."] : [];
+  const none = shown.length === 0 && !outside ? [o.limit !== undefined && more ? "No events on this page." : o.after === null ? "No events yet." : "No new events."] : [];
   const pause = pollAfterS();
   if (pause === null) {
     const result = nextStep(["run"], { name: "id", value: id });
     return { command: "logs", data: data(), text: [...none, `Next: ${nextLine(result)}`].join("\n"), next: [result] };
   }
-  const notice = o.limit === undefined ? none : [...none, more
+  const notice = range && more && !o.follow ? [...none, `More events remain. Wait ${pause} s, then continue from this page.`] : o.limit === undefined ? none : [...none, more
     ? `More events available. Wait ${pause} s before reading the next page.`
     : `Wait ${pause} s before checking for new events.`];
   if (searching) return { command: "logs", data: data(), text: [...notice, repeatSearch(next, filter, io)].join("\n") };

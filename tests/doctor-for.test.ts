@@ -8,7 +8,7 @@ import { doctor, gradeOf, heldOnly, libraryOf, readGpus, readLibrary, selectedGp
 import { HF_FROM } from "../src/hf-line.ts";
 import { freeBytes, hfLocal, hfRoots, isModelId } from "../src/machine/hf.ts";
 import { gpuFit } from "../src/kit/run.ts";
-import { calledBy, DISK_RULE_GB, doctorText, FIXES, readyFor, readyText, type Fix } from "../src/machine/ready.ts";
+import { DISK_RULE_GB, doctorText, FIXES, readyFor, readyText, type Fix } from "../src/machine/ready.ts";
 import { commandLine, lineShell } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
 import { VERSION } from "../src/core/version.ts";
@@ -117,8 +117,8 @@ const FIX_WORDS: Record<Fix, [string, string]> = {
   weights_missing: ["its weights are not on this machine", "hf download <id>"],
   weights_incomplete: ["its weights here are not complete", "hf download <id>"],
   no_python: ["Python 3 could not be confirmed", "check that python3 --version runs in the kit environment"],
-  no_engine: ["no vllm or sglang runs from PATH", "install the engine and version the run's order names"],
   no_runtime: ["nothing that calls it was found", "install the engine that serves it for you, or activate the Python that calls it"],
+  kit_not_writable: ["you cannot write to the kit folder", "choose a writable kit folder"],
   disk_low: ["a checked disk reports no free space", "check free space on the drives for your kit and model"],
   no_free_gpu: ["every GPU here is in use", "free the GPUs a kit step needs, then run this again"],
 };
@@ -228,19 +228,19 @@ describe("ready or the one thing to fix first", () => {
     lay(join(hf, "hub"), "org/called", { "config.json": '{"architectures": ["AnyForSpeechSeq2Seq"], "transformers_version": "9.9.9"}', "model.safetensors": "w" });
     lay(join(hf, "hub"), "org/part", { "config.json": "{}", "model-00001-of-00002.safetensors": "a" }, { index: ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"] });
     const env = { HF_HOME: hf };
-    const cases: [string, Report, typeof roomy, Fix][] = [
+    const cases: [string, Report, typeof roomy, Fix, string?][] = [
       ["org/whole", { ...B200, os: "win32" }, roomy, "not_linux"],
       ["org/whole", { ...B200, gpu: null, gpus: null, free_gpus: null }, roomy, "no_gpu"],
       ["org/absent", B200, roomy, "weights_missing"],
       ["org/part", B200, roomy, "weights_incomplete"],
       ["org/whole", { ...B200, checks: [] }, roomy, "no_python"],
-      ["org/whole", { ...B200, engine: null }, roomy, "no_engine"],
       ["org/called", { ...B200, engine: null }, roomy, "no_runtime"],
+      ["org/whole", B200, roomy, "kit_not_writable", join(dir, "missing destination")],
       ["org/whole", B200, full, "disk_low"],
       ["org/whole", { ...B200, free_gpus: [] }, roomy, "no_free_gpu"],
     ];
-    for (const [id, report, statfs, fix] of cases) {
-      const f = readyFor(id, report, { env, statfs, home });
+    for (const [id, report, statfs, fix, kitDir] of cases) {
+      const f = readyFor(id, report, { env, statfs, home, kitDir });
       expect(f.verdict, fix).toBe("fix_first");
       expect(f.fix_first, fix).toBe(fix);
       expect(f.say, fix).toBeTruthy();
@@ -265,10 +265,7 @@ describe("ready or the one thing to fix first", () => {
 
 describe("what calls the model", () => {
   const home = join(import.meta.dir, "..");
-  test("is a serving engine where the config says that it writes text, and not known for every other kind", () => {
-    for (const names of [["AnyForCausalLM"], ["OtherLMHeadModel"], ["AForCausalLM", "BForCausalLM"]]) expect(calledBy({ architectures: names }), names.join()).toBe("engine");
-    // A word inside of a class name is a name, and says nothing.
-    for (const config of [null, {}, { architectures: [] }, { architectures: "AnyForCausalLM" }, { architectures: [1] }, { architectures: ["AForCausalLM", "AForSpeechSeq2Seq"] }, ...["AnyForConditionalGeneration", "AnyForCTC", "AnyModel", "ForCausalLMTower", "AnyForCausalLMWithVision"].map(n => ({ architectures: [n] }))]) expect(calledBy(config), JSON.stringify(config)).toBe("not_known");
+  test("only explicit package metadata names the library", () => {
     expect([libraryOf({ transformers_version: "4.1" }), libraryOf({ _diffusers_version: "0.3" }), libraryOf({ transformers_version: 4 }), libraryOf({}), libraryOf(null)]).toEqual(["transformers", "diffusers", null, null, null]);
   });
 
@@ -285,10 +282,11 @@ describe("what calls the model", () => {
     const none = ready("org/speech", bare);
     expect(none).toMatchObject({ fix_first: "no_runtime", library: null });
     expect([none.ways, none.say!.includes("If vllm or sglang serves it for you"), none.say!.includes("If your own Python calls it")]).toEqual([undefined, true, true]);
-    // An engine serves such a model too, and one that writes text is held to it whatever Python has.
+    // An architecture in a config cannot say which program the person uses.
     expect(ready("org/speech", B200)).toMatchObject({ verdict: "ready", called_by: "not_known" });
-    expect(ready("org/text", bare, { library })).toMatchObject({ fix_first: "no_engine", called_by: "engine" });
-    expect([ready("org/text", bare, { library }).library, ready("org/speech", B200).ways]).toEqual([undefined, undefined]);
+    expect(ready("org/text", bare, { library })).toMatchObject({ verdict: "ready", called_by: "not_known", library });
+    expect(ready("org/text", bare).fix_first).toBe("no_runtime");
+    expect(ready("org/speech", B200).ways).toBeUndefined();
   });
 
   test("a python3 that is not started and whose files say nothing is not read as one without the library", async () => {
@@ -338,6 +336,25 @@ describe("how the chip reaches the computer's own memory", () => {
 });
 
 describe("rightnow doctor --for through the binary", () => {
+  test("an explicit commit and its page check just that snapshot, even in a later cache", async () => {
+    const first = join(dir, "first"), home = join(dir, "second"), id = "org/pinned", revision = "b".repeat(40);
+    lay(first, id, { "config.json": "{}", "main.safetensors": "w" });
+    const other = join(home, "hub", "models--org--pinned", "snapshots", revision);
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, "config.json"), "{}");
+    const check = (name: string) => cli(["doctor", "--for", name, "--json"], { HF_HUB_CACHE: first, HF_HOME: home });
+    for (const name of [id + "@" + revision, "https://huggingface.co/" + id + "/tree/" + revision,
+      "https://huggingface.co/" + id + "/commit/" + revision]) {
+      const r = await check(name);
+      expect(r.code).toBe(0);
+      expect(r.doc.data.for.weights).toMatchObject({ found: true, revision, cache: "HF_HOME", config: true, safetensors: 0 });
+      expect(r.doc.data.for.verdict).toBe("fix_first");
+    }
+    const absent = await check(id + "@" + "c".repeat(40));
+    expect(absent.doc.data.for.weights).toMatchObject({ found: false, revision: null, safetensors: 0 });
+    expect((await check(id + "@bad")).code).toBe(2);
+  }, 60_000);
+
   test("it reads this machine and the cache only: the API sees no call", async () => {
     const hf = join(dir, "hf-bin");
     lay(join(hf, "hub"), "org/bin", { "config.json": "{}", "model.safetensors": "w" });
@@ -352,15 +369,17 @@ describe("rightnow doctor --for through the binary", () => {
     const esc = (m: string) => m.replace(/[*+]/g, (c) => "\\" + c);
     expect(text.out).toContain("This machine  (read here, nothing sent)\n");
     expect(text.out).toMatch(new RegExp(`^(?:${esc(marks().done)} Ready for org/bin|${esc(marks().wait)} Not ready for org/bin: [a-zA-Z0-9 ,]+\\.)$`, "m"));
-    expect(text.out).toMatch(/^  disk      .+ \(50 GB guide\)$/m);
+    expect(text.out).toMatch(/^Disk \d+  (?:.+ free|free space not known)/m);
+    expect(text.out).toMatch(/^Files 2, .+ here, missing not known$/m);
   }, 60_000);
 
-  test("without --for the report is the same as before: no for member", async () => {
+  test("without --for the local setup leaves the model alone and keeps the machine fields", async () => {
     const r = await cli(["doctor", "--json"]);
     expect(r.code).toBe(0);
     expect(r.doc.data.for).toBeUndefined();
     // Where runs on a person's own computer are open, a system that cannot be lent says so beside it.
-    expect(Object.keys(r.doc.data).filter(k => !(k === "own_run" && ownRunsOpen())).sort()).toEqual(["checks", "engine", "free_gpus", "gpu", "gpus", "os", "signed_in", "today"]);
+    expect(r.doc.data.setup).toMatchObject({ privacy: "stays here", model: null });
+    expect(Object.keys(r.doc.data).filter(k => !(k === "own_run" && ownRunsOpen())).sort()).toEqual(["checks", "engine", "free_gpus", "gpu", "gpus", "os", "setup", "signed_in", "today"]);
     // The platform id stays as it is read: only the person's row names the system.
     expect(r.doc.data.os).toBe(process.platform);
     expect(r.doc.data.checks.find((c: { id: string }) => c.id === "os").value).toBe(process.platform);
@@ -381,11 +400,11 @@ describe("rightnow doctor as a person reads it", () => {
   test("the home disk check accepts the threshold and explains what was measured", async () => {
     const cases: [number | null, Check["state"], Check["result"], number | null][] = [
       [51, "true", "pass", 51], [50, "true", "pass", 50],
-      [49.6, "false", "warn", 50], [null, "unknown", "warn", null],
+      [49.6, "false", "warn", 49], [null, "unknown", "warn", null],
     ];
     for (const [gb, state, result, value] of cases) {
       const run: Run = ([command]) => command === "df" && gb !== null
-        ? { ok: true, out: `header\nfixture 0 0 ${Math.floor(gb * 1e9 / 1024)} 0% /private-path\n` }
+        ? { ok: true, out: `header\nfixture 100000000 0 ${Math.ceil(gb * 1e9 / 1024)} 0% /private-path\n` }
         : { ok: false, out: "header\nfixture 0 0 999999999 0% /private-path\n" };
       const report = await doctor(run, () => false, undefined, "linux");
       const disk = report.checks.find(c => c.id === "disk")!;
@@ -452,7 +471,7 @@ describe("rightnow doctor as a person reads it", () => {
       `  ${m.done} engine    sglang 0.4.10  from the python3 on PATH`,
       `  ${m.done} systemd   -              not needed`,
       `  ${m.wait} disk      12 GB free     home disk only`,
-      `  ${m.wait} user      root           the kit runs as root too`,
+      `  ${m.wait} user      root           checks use an ordinary user`,
       "50 GB is a rough guide. Check free space on the drives for your kit and model.",
       "These kit checks do not block a benchmark on a running endpoint.",
       "With permission, inspect it with rightnow detect --url URL.",
@@ -828,7 +847,7 @@ describe("a chip without a memory of its own", () => {
     expect([own.gpu.memory_gb, own.gpu.shared, own.says.why.includes("24 GB each")]).toEqual([24, undefined, true]);
     for (const o of [{ total: "" }, { total: "unknown" }, { cards: 2 }, { meminfo: "" }, { meminfo: "MemTotal: many kB\n" }]) {
       const r = await read(o);
-      expect([r.gpu.memory_gb, r.gpu.shared], JSON.stringify(o)).toEqual([0, undefined]);
+      expect([r.gpu.memory_gb, r.gpu.shared], JSON.stringify(o)).toEqual([null, undefined]);
     }
   });
 });
@@ -894,7 +913,7 @@ describe("a Mac", () => {
     }
     for (const word of ["newgpu_z9q", "air64_v27", "x".repeat(24)]) for (const l of doctorText((await at(word)).r).split("\n")) expect(l.length, l).toBeLessThanOrEqual(80);
     // Also where the memory was not read.
-    expect(gpuOf(await doctor(mac("Apple X77\n", null), () => false, undefined, "darwin", null, () => "newgpu_z9q")).why).toBe(`Memory unread, type newgpu_z9q. ${today}`);
+    expect(gpuOf(await doctor(mac("Apple X77\n", null), () => false, undefined, "darwin", null, () => "newgpu_z9q")).why).toBe(`Memory not known, type newgpu_z9q. ${today}`);
     // A stand-in for this computer's programs is never answered by this computer's own chip.
     expect((await read(mac("Apple X77\n"))).gpu).not.toHaveProperty("chip_word");
   });
@@ -925,9 +944,9 @@ describe("a Mac", () => {
     expect((await read(mac("Apple X77 Max\n", "549755813888\n"))).gpu).toMatchObject({ name: "Apple X77 Max", memory_gb: 512, shared: true });
     for (const bytes of [null, "", "0", "-5", "1e12", "0x400000000", "many", "17179869184\n1", "9".repeat(16)]) {
       const r = await read(mac("Apple X77\n", bytes));
-      expect([r.gpu?.memory_gb, r.gpu?.shared], String(bytes)).toEqual([0, undefined]);
-      expect(gpuOf(r).why).toBe(`Memory unread. ${today}`);
-      expect(doctorText(r)).toContain("1x Apple X77  memory not read");
+      expect([r.gpu?.memory_gb, r.gpu?.shared], String(bytes)).toEqual([null, undefined]);
+      expect(gpuOf(r).why).toBe(`Memory not known. ${today}`);
+      expect(doctorText(r)).toContain("1x Apple X77  memory not known");
     }
   });
 

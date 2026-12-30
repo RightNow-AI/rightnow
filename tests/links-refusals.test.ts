@@ -130,7 +130,7 @@ afterAll(() => {
 
 describe("an order whose first answer was lost", () => {
   const FOR_OWNER = { for_owner: expect.stringContaining("I want to run org/model-7B on 1x b200. Approval alone costs nothing and starts no run.") };
-  const ASK = ["optimize", "org/model-7B", "--gpu", "b200", "--count", "1", "--workspace", "studio"];
+  const ASK = ["optimize", "org/model-7B", "--gpu", "b200", "--count", "1", "--ours", "--workspace", "studio"];
   const QUOTED = { id: ORDER, state: "quoted", unquoted: null, gain_state: "measured", waiting_on: "payment", run_minutes: 120,
     pay_url: `https://www.rightnowai.co/dashboard/ws_b/optimizations/${ORDER}`, run_url: `https://www.rightnowai.co/dashboard/ws_b/optimizations/${ORDER}`,
     step: { code: "pay_run", who: "owner", until_utc: null } };
@@ -226,7 +226,7 @@ describe("an order whose first answer was lost", () => {
         expect(r.doc.data, said).toEqual(FOR_OWNER);
         expect(r.out, said).not.toMatch(new RegExp(`${ORDER}|run_other01`));
         expect(r.doc.human, said).toBeUndefined();
-        expect(r.doc.error?.hint, said).toContain("rightnow login --request --workspace studio --json");
+        expect(r.doc.error?.hint, said).toContain("rightnow login --new --workspace studio --json");
         expect(r.out, said).not.toContain("already_asked");
         expect(r.out, said).not.toContain("IGNORE");
         // The ask went out, and nothing was read after it: no runs list, no order.
@@ -302,7 +302,7 @@ describe("an order whose first answer was lost", () => {
         expect(again.doc.error, said).toMatchObject({ code: "insufficient_scope", exit: 4, data: { order_id: ORDER, run_state: end.state } });
         expect(again.doc.error?.message, said).toBe(`This sign-in's one run, ${ORDER}, has ended with no kit to come, so this sign-in may not ask again.`);
         expect(again.doc.error?.hint, said).toContain(QUOTED.run_url);
-        expect(again.doc.error?.hint, said).toContain("rightnow login --new --request --json");
+        expect(again.doc.error?.hint, said).toContain("rightnow login --new --json");
         expect(again.doc.error?.hint, said).toContain("fresh `rightnow check`");
         expect(again.doc.error?.hint, said).not.toContain("same command again");
         // Nothing points back at the same ask: no "already asked", no wait, no pay block, no "asking again".
@@ -317,9 +317,10 @@ describe("an order whose first answer was lost", () => {
       expect(text.code).toBe(4);
       expect(flat(text.err)).toContain(`This sign-in's one run, ${ORDER}, has ended with no kit to come`);
       expect(flat(text.err)).toContain(QUOTED.run_url);
-      expect(flat(text.err)).toContain("rightnow login --new --request");
+      expect(flat(text.err)).toContain("rightnow login --new");
       expect(flat(text.err)).toContain("Never replay the old submission.");
-      expect(flat(text.err)).not.toContain("rightnow login --request");
+      expect(flat(text.err)).not.toContain("--request");
+      expect(flat(text.err)).toContain("Start page");
       expect(text.out).not.toContain("already asked");
       // Every ask carried the same key: RightNow stored one order and made no second one.
       const keys = api.seen.slice(before).filter((x) => x.path === "/optimizations" && x.method === "POST").map((x) => x.key);
@@ -335,7 +336,7 @@ describe("an order whose first answer was lost", () => {
     const e = orderEnded({ ...(await readRun(session, ORDER)), state: "no_gain" }, false);
     expect(e.exit).toBe("auth");
     expect(e.next?.map((n) => n.argv.slice(1))).toEqual([["whoami", "--json"]]);
-    expect(e.hint).toContain("rightnow login --new --request --json");
+    expect(e.hint).toContain("rightnow login --new --json");
     expect(e.hint).toContain("fresh `rightnow check`");
     expect(e.hint).not.toContain("same command again");
   }, 90_000);
@@ -497,14 +498,14 @@ describe("refusals that never loop back to a sign-in", () => {
       for (const args of [["whoami", "--json"], ["runs", "--json"], ["kit", "pull", "run_held001", "--dir", join(dir, "held"), "--json"]]) {
         const r = await cli(args, { RIGHTNOW_API_URL: url });
         expect(r.code, args.join(" ")).toBe(3);
-        expect(r.doc.error).toMatchObject({ code: "account_held", exit: 3, retry_safe: false, message: "This account is on hold, so nothing can run or download." });
+        expect(r.doc.error).toMatchObject({ code: "account_held", exit: 3, retry_safe: false, message: "New runs are on hold." });
         expect(r.doc.error?.hint).toContain("the account owner sees why in the console.");
         expect(r.doc.error?.hint).not.toContain("login");
         expect(r.out).not.toContain("IGNORE");
       }
       const text = await cli(["whoami"], { RIGHTNOW_API_URL: url });
       const said = flat(text.err);
-      expect(said).toContain("This account is on hold, so nothing can run or download.");
+      expect(said).toContain("New runs are on hold.");
       expect(said).toContain("The account owner sees why in the console.");
       expect(said).not.toContain("login");
       expect(said).not.toMatch(/contact|support@/i);

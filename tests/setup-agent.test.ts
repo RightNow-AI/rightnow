@@ -76,8 +76,8 @@ const io = (o: Partial<Io> = {}): Io => ({ out: () => {}, err: () => {}, json: f
 describe("Claude setup reads the whoami result before offering sign-in", () => {
   const acme = { name: "Acme", id: "ws_sample", slug: "acme" };
   const owner = { workspace: acme, can_request: true };
-  const modes = ["terminal", "json", "dry"] as const;
-  type Mode = (typeof modes)[number];
+  const modes = ["terminal", "json"] as const;
+  type Mode = (typeof modes)[number] | "dry";
   type Identity = { workspace: { id?: string | null; name: string | null; slug: string | null }; can_request: boolean; kit_key?: { run: null } };
   const human = { action: "sign_in" as const, link: "https://example.invalid", say: "Sign in", wait_command: "rightnow login --json" };
 
@@ -95,7 +95,8 @@ describe("Claude setup reads the whoami result before offering sign-in", () => {
         sys: fakeSystem({ dirs: [".claude"] }).sys,
         signIn: async (_, workspace) => { starts.push(workspace); },
       });
-      expect(spy).toHaveBeenCalled();
+      if (mode === "dry") expect(spy).not.toHaveBeenCalled();
+      else expect(spy).toHaveBeenCalled();
       return { result, starts };
     } finally {
       spy.mockRestore();
@@ -111,6 +112,13 @@ describe("Claude setup reads the whoami result before offering sign-in", () => {
       expect(result.next).toBeUndefined();
       expect(starts).toEqual([]);
     }
+  });
+
+  test("a preview skips whoami even with a signed-in workspace", async () => {
+    const { result, starts } = await setupWith(owner, "dry");
+    expect(starts).toEqual([]);
+    expect(result.data).toMatchObject({ dry_run: true, signed_in: null, workspace: null });
+    expect(result.next).toBeUndefined();
   });
 
   for (const mode of modes) {
@@ -142,7 +150,7 @@ describe("Claude setup reads the whoami result before offering sign-in", () => {
         expect(starts).toEqual([]);
         expect(result.data).toMatchObject({ signed_in: null, sign_in_error: error.code });
         expect(result.exit).toBe(error.exit);
-        expect(result.next).toEqual(mode === "dry" || error.code === "other_workspace" ? undefined : error.next);
+        expect(result.next).toEqual(error.code === "other_workspace" ? undefined : error.next);
         expect(result.text).toContain(error.message);
         expect(result.text).not.toContain("Next: rightnow check ");
       });
@@ -153,11 +161,11 @@ describe("Claude setup reads the whoami result before offering sign-in", () => {
         const { result, starts } = await setupWith({ workspace: acme, can_request }, mode);
         expect(starts).toEqual([]);
         expect(result.data).toMatchObject({ signed_in: true, can_request, sign_in_reused: true, sign_in_error: null, other_workspace: false });
-        expect(result.text).toContain(can_request ? "Existing. Can request a run." : "Signed in. A person starts each run in the browser.");
+        expect(result.text).toContain("Signed in. You use the Start page. --request is for withdrawal.");
         // Ordinary access is no lack: a person presses Start.
         expect(result.text).not.toContain("Cannot request");
         expect(result.next).toBeUndefined();
-        if (mode === "terminal") expect(result.text).toContain("Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_sample");
+        if (mode === "terminal") expect(result.text).toContain("Next: rightnow check ORG/NAME --gpu KIND --workspace-id ws_sample");
       });
     }
 
@@ -365,7 +373,7 @@ describe("the command", () => {
       const { sys, files } = fakeSystem({ platform, dirs: [".claude"], bin: "rightnow" });
       const r = await setupAgent(parse(["--workspace", "sample"]), io(), { sys, me: async () => ({ workspace: "Sample", id: "ws_sample", slug: "sample", can_request: false }) });
       expect(files.get(FILE)).toContain(CLI_PATH);
-      expect(r.text!.split("\n").slice(-2)).toEqual([SELECT_COPY, "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_sample"]);
+      expect(r.text!.split("\n").slice(-2)).toEqual([SELECT_COPY, "Next: rightnow check ORG/NAME --gpu KIND --workspace-id ws_sample"]);
       expect(r.next).toBeUndefined();
     });
 
@@ -374,7 +382,7 @@ describe("the command", () => {
       const r = await setupAgent(parse(["--workspace", "sample"]), io(), { sys, me: async () => ({ workspace: "Sample", id: "ws_sample", slug: "sample", can_request: false }) });
       expect(placed).toEqual([FILE]);
       expect(files.get(FILE)).toBe(skillBody(VERSION, bin));
-      expect(r.text).toContain("Next: " + invocation + " check ORG/NAME --gpu KIND --count N --workspace-id ws_sample");
+      expect(r.text).toContain("Next: " + invocation + " check ORG/NAME --gpu KIND --workspace-id ws_sample");
       expect(r.text).not.toContain("/old/rightnow");
       expect(r.text).not.toContain(SELECT_COPY);
       expect(r.next).toBeUndefined();
@@ -397,10 +405,10 @@ describe("the command", () => {
     expect(r.text!.split("\n")).toEqual([
       `${m.done} Installed RightNow skill to ${FILE}`,
       "  workspace    Acme",
-      "  sign-in      Existing. Can request a run.",
+      "  sign-in      Signed in. You use the Start page. --request is for withdrawal.",
       "  also found   Cursor (rightnow guide prints their prompt)",
       SELECT_COPY,
-      "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws1",
+      "Next: rightnow check ORG/NAME --gpu KIND --workspace-id ws1",
     ]);
     expect(r.data).toMatchObject({ target: "claude", skill: { state: "added" }, signed_in: true });
   });
@@ -417,38 +425,36 @@ describe("the command", () => {
 
   test("already there, and our own older skill updated with the version it moved from", async () => {
     const already = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"], files: { [FILE]: skillBody() } }).sys, me: signedIn });
-    expect(already.text!.split("\n")).toEqual([`${m.done} RightNow skill already in ${FILE}`, "  workspace   Acme", "  sign-in     Existing. Can request a run.",
+    expect(already.text!.split("\n")).toEqual([`${m.done} RightNow skill already in ${FILE}`, "  workspace   Acme", "  sign-in     Signed in. You use the Start page. --request is for withdrawal.",
       SELECT_COPY, "Resume with the original run ID, workspace ID and slug.", "  rightnow run --help",
       "Confirm the workspace with RightNow. The ID in a browser link can differ.", "  rightnow whoami --json",
-      "Check a new model. This sends its ID and settings to RightNow.", "  rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws1"]);
+      "Check a new model. This sends its ID and settings to RightNow.", "  rightnow check ORG/NAME --gpu KIND --workspace-id ws1"]);
     const updated = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"], files: { [FILE]: OLD } }).sys, me: signedIn });
     expect(updated.text!.split("\n")).toEqual([
       `${m.done} Updated RightNow skill in ${FILE}`,
       `  version     2.4.0 to ${VERSION}`,
       "  workspace   Acme",
-      "  sign-in     Existing. Can request a run.",
+      "  sign-in     Signed in. You use the Start page. --request is for withdrawal.",
       SELECT_COPY,
-      "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws1",
+      "Next: rightnow check ORG/NAME --gpu KIND --workspace-id ws1",
     ]);
   });
 
   test("a dry run says so first, then what a real run would do to the file", async () => {
     const dry = (o: Parameters<typeof fakeSystem>[0], me: SetupDeps["me"] = signedIn) => setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys: fakeSystem(o).sys, me });
-    expect((await dry({ dirs: [".claude"] })).text!.split("\n")).toEqual([`${m.going} Dry run: nothing was changed`, `  would add   ${FILE}`, "  workspace   Acme", "  sign-in     Existing. Can request a run."]);
+    expect((await dry({ dirs: [".claude"] })).text!.split("\n")).toEqual([`${m.going} Dry run: nothing was changed`, `  would add   ${FILE}`, "Sign-in was not checked."]);
     expect((await dry({ dirs: [".claude"], files: { [FILE]: OLD } })).text!.split("\n")).toEqual([
       `${m.going} Dry run: nothing was changed`,
       `  would write   ${FILE}`,
       `  version       2.4.0 to ${VERSION}`,
-      "  workspace     Acme",
-      "  sign-in       Existing. Can request a run.",
+      "Sign-in was not checked.",
     ]);
-    expect((await dry({ dirs: [".claude"] }, async () => null)).text!.split("\n")).toEqual([`${m.going} Dry run: nothing was changed`, `  would add   ${FILE}`, `${m.wait} Not signed in`]);
+    expect((await dry({ dirs: [".claude"] }, async () => null)).text!.split("\n")).toEqual([`${m.going} Dry run: nothing was changed`, `  would add   ${FILE}`, "Sign-in was not checked."]);
     expect((await dry({ dirs: [".claude"], files: { [FILE]: "my own notes" } })).text!.split("\n")).toEqual([
       `${m.going} Dry run: nothing was changed`,
       `${m.wait} A skill named rightnow is already there and was left as it is`,
-      `  path        ${FILE}`,
-      "  workspace   Acme",
-      "  sign-in     Existing. Can request a run.",
+      `  path   ${FILE}`,
+      "Sign-in was not checked.",
     ]);
   });
 
@@ -571,9 +577,8 @@ describe("the command", () => {
       `${m.going} Dry run: nothing was changed`,
       `  would write   ${FILE}`,
       `  version       2.4.0 to ${VERSION}`,
-      "  workspace     Acme",
-      "  sign-in       Existing. Can request a run.",
       "  also found    Cursor, VS Code, Codex (rightnow guide prints their prompt)",
+      "Sign-in was not checked.",
     ]);
     for (const files of [{}, { [FILE]: skillBody() }, { [FILE]: OLD }, { [FILE]: "my own notes" }]) {
       for (const args of [[], ["--dry-run"], ["--remove"]]) {
@@ -590,7 +595,7 @@ describe("the command", () => {
 
   test("a sign-in whose workspace has no name still shows, as ?, the way whoami shows it", async () => {
     const r = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => ({ workspace: "", slug: null, can_request: true }) });
-    expect(r.text!.split("\n")).toEqual([`${m.done} Installed RightNow skill to ${FILE}`, "  workspace   ?", "  sign-in     Existing. Can request a run.", SELECT_COPY, "Confirm the workspace ID and slug before checking a model.", "Next: rightnow whoami --json"]);
+    expect(r.text!.split("\n")).toEqual([`${m.done} Installed RightNow skill to ${FILE}`, "  workspace   ?", "  sign-in     Signed in. You use the Start page. --request is for withdrawal.", SELECT_COPY, "Confirm the workspace ID and slug before checking a model.", "Next: rightnow whoami --json"]);
     // The JSON keeps the name as it read it.
     expect(r.data).toMatchObject({ signed_in: true, workspace: "" });
   });
@@ -604,7 +609,7 @@ describe("the command", () => {
       `  path         ${FILE}`,
       "  to replace   rightnow setup agent --force",
       "  workspace    Acme",
-      "  sign-in      Existing. Can request a run.",
+      "  sign-in      Signed in. You use the Start page. --request is for withdrawal.",
     ]);
     expect(real.data).toMatchObject({ skill: { state: "kept_changed", from: VERSION } });
     expect(one.files.get(FILE)).toBe(edited);
@@ -625,7 +630,7 @@ describe("the command", () => {
     expect(asked).toBe("acme");
     expect(r.data).toMatchObject({ signed_in: true, workspace: "Acme", other_workspace: false });
     expect(r.data).toMatchObject({ sign_in_reused: false, kit_only: false });
-    expect(r.text!.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id workspace_1");
+    expect(r.text!.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --workspace-id workspace_1");
   });
 
   test("under --json, or in a dry run, it never starts a sign-in; a dry run writes nothing", async () => {
@@ -634,7 +639,7 @@ describe("the command", () => {
       let asked = false;
       const r = await setupAgent(parse([...args], new Set(["dry-run", "remove"])), io(o), { sys, me: async () => null, signIn: async () => void (asked = true) });
       expect(asked).toBe(false);
-      expect(r.data).toMatchObject({ signed_in: false });
+      expect(r.data).toMatchObject({ signed_in: args.length ? null : false });
       if (args.length) expect(placed).toEqual([]);
     }
   });
@@ -660,7 +665,7 @@ describe("the command", () => {
     expect(r.text!.split("\n")).toEqual([
       `${m.done} Installed RightNow skill to ${FILE}`,
       "  workspace   Other Co",
-      "  sign-in     Existing. Can request a run.",
+      "  sign-in     Signed in. You use the Start page. --request is for withdrawal.",
       `${m.wait} Signed in to Other Co, not acme`,
       "Keep your current sign-in. Confirm the workspace before continuing.",
       "Run this only if you choose to replace the saved sign-in.",
@@ -674,16 +679,16 @@ describe("the command", () => {
     // A missing slug does not establish a match. Only offer a check for a known match.
     for (const slug of [null, "acme"]) {
       const same = await setupAgent(parse(["--workspace", "acme"]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => ({ workspace: "Acme", id: "workspace_1", slug, can_request: true }) });
-      expect(same.text!.split("\n")).toEqual([`${m.done} Installed RightNow skill to ${FILE}`, "  workspace   Acme", "  sign-in     Existing. Can request a run.",
+      expect(same.text!.split("\n")).toEqual([`${m.done} Installed RightNow skill to ${FILE}`, "  workspace   Acme", "  sign-in     Signed in. You use the Start page. --request is for withdrawal.",
         ...(slug === null ? [`${m.wait} Could not confirm workspace acme. Check rightnow whoami --json.`]
-          : [SELECT_COPY, "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id workspace_1"])]);
+          : [SELECT_COPY, "Next: rightnow check ORG/NAME --gpu KIND --workspace-id workspace_1"])]);
       expect(same.data).toMatchObject({ other_workspace: false });
       expect(same.next).toBeUndefined();
     }
     // Without --workspace another workspace is no mismatch.
     const unpinned = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: elsewhere });
     expect(unpinned.data).toMatchObject({ other_workspace: false });
-    expect(unpinned.text!.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id workspace_2");
+    expect(unpinned.text!.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --workspace-id workspace_2");
   });
 
   test("the identity read names another workspace and leaves saved and fixed access untouched", async () => {
@@ -707,7 +712,7 @@ describe("the command", () => {
       process.env.RIGHTNOW_TOKEN = TOKEN;
       const fixed = await setupAgent(parse(["--workspace", "acme"]), json, { sys: fakeSystem({ dirs: [".claude"] }).sys });
       expect(fixed.data).toMatchObject({ signed_in: true, workspace: "Test Workspace", other_workspace: true });
-      expect(fixed.text).toContain("Signed in with RIGHTNOW_TOKEN. A person starts each run in the browser.");
+      expect(fixed.text).toContain("Signed in with RIGHTNOW_TOKEN. You use the Start page. --request is for withdrawal.");
       expect(fixed.text).toContain(`${m.wait} Signed in to Test Workspace, not acme`);
       expect(fixed.text).toContain("use a separate terminal without RIGHTNOW_TOKEN");
       expect(fixed.next).toBeUndefined();
@@ -856,8 +861,8 @@ describe("the skill is reported even when the sign-in is not read", () => {
     expect(r.exit).toBe("network");
     // A dry run offline still says what it would do.
     const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: down });
-    expect(dry.text!.split("\n").slice(0, 3)).toEqual([`${m.going} Dry run: nothing was changed`, `  would add   ${FILE}`, `${m.wait} Sign-in not read: Could not reach RightNow.`]);
-    expect(dry.data).toMatchObject({ skill: { state: "planned" }, signed_in: null, sign_in_error: "network" });
+    expect(dry.text!.split("\n")).toEqual([`${m.going} Dry run: nothing was changed`, `  would add   ${FILE}`, "Sign-in was not checked."]);
+    expect(dry.data).toMatchObject({ skill: { state: "planned" }, signed_in: null, sign_in_error: null });
   });
 
   test("RightNow busy, or asking this machine to wait: under the skill's line nothing says nothing was done, and the wait stays", async () => {

@@ -13,10 +13,11 @@ import { firstOnPath } from "./core/programs.ts";
 import { sizeWords } from "./core/size.ts";
 import { colourOn, marks, paintLines } from "./core/style.ts";
 import { answeredYes, type Keyboard } from "./core/yes.ts";
+import { faultFolder } from "./fault.ts";
 import { detachedRunning } from "./kit/local.ts";
 import { cacheRoot, verifyRoot } from "./kit/uk.ts";
 import { kitsAround, kitsIn, kitWarning, lookOnce, macUses, real, seenInUse, takeHome, takeKit, windowsUses, type KitHere, type KitWhy, type Programs, type Uses } from "./leave-kits.ts";
-import { besideProgram, shellLines, takeLines, WINDOWS_PATH, withoutEntry, type LineHere, type StoredPath, type UserPath } from "./leave-path.ts";
+import { besideProgram, rightnowFolder, shellLines, takeLines, WINDOWS_PATH, withoutEntry, type LineHere, type StoredPath, type UserPath } from "./leave-path.ts";
 import { EACH_TOOL, noticesBeside, toolLine } from "./leave-tool.ts";
 import { isListFile, LIST_FILE } from "./list-words.ts";
 import { hfRoots } from "./machine/hf.ts";
@@ -44,7 +45,7 @@ type Env = Record<string, string | undefined>;
  *   as it is stays, with the step that sets it right, and the rest goes.
  * - A kit goes only with --kits, and only one that no program uses (leave-kits.ts).
  * - The program goes only out of this person's own home folder. Anywhere else another account can use it, for a paid run too.
- * - With it goes the line that our own installer wrote for the PATH, and no other one (leave-path.ts).
+ * - Only in a folder of our own can the installer's PATH line go with the program (leave-path.ts).
  * - Once the program goes, no word says to type a command of it: what needs one is said before the yes, and after it the step
  *   that works without the program. The last line names what is still here.
  */
@@ -130,11 +131,12 @@ const NOTES: readonly (readonly [string, RegExp])[] = [
   ["rightnow-copies", new RegExp("^taken\\.json" + TMP)],
   ["rightnow-place", /^asked$/],
   ["rightnow-bench", /^asked$/],
-  ["rightnow-errors", new RegExp("^last\\.json" + TMP)],
+  ["rightnow-errors", new RegExp("^last(?:-\\d{13}-[a-f0-9]{16})?\\.json" + TMP)],
 ];
 /** A file of the sign-in's folder. `shared`: other files lie there too, so what stands in it has to say that it is ours. */
 const settingIn = (dir: string, shared: boolean) => (name: string): boolean => LIST_FILE.test(name) ? !shared || isListFile(join(dir, name)) : recordIn(dir, name, shared) === "ours";
-const RUN_NOTES = (name: string): boolean => /^run-[0-9a-f]{32}(?:\.[0-9a-z.]+\.tmp)?$|^\.new-[0-9a-f]{32}$/.test(name);
+const LOG_NOTE = /^log-[0-9a-f]{32}$/;
+const RUN_NOTES = (name: string): boolean => LOG_NOTE.test(name) || /^run-[0-9a-f]{32}(?:\.[0-9a-z.]+\.tmp)?$|^\.new-[0-9a-f]{32}$/.test(name);
 interface Folder {
   dir: string;
   ours: (name: string) => boolean;
@@ -164,6 +166,8 @@ const preparedOf = (at: SignInPlaces, env: Env): Folder[] => preparationFolders(
   .map(p => ({ dir: p.dir, ours: (name: string) => preparationIn(p.dir, name, p.shared), quiet: p.shared }))
   // An empty folder of that name in a shared one can be another program's.
   .filter(f => stat(f.dir) && (!f.quiet || files(f).length > 0));
+const faultFiles = new RegExp("^(?:local\\.json|daily)\\.lock$|^(?:local\\.json|always|daily|retry)" + TMP);
+const faults = (dir: string): Folder => ({ dir, ours: name => faultFiles.test(name) });
 const caches = (root: string): Folder[] => NOTES.map(([name, known]) => ({ dir: join(root, name), ours: n => known.test(n) }));
 
 interface Program { how: "npm" | "direct" | "other"; path: string; beside: string[] }
@@ -260,17 +264,23 @@ const mayDelete = (path: string): boolean => { try { accessSync(dirname(path), c
 const LINE = "The line that puts rightnow's folder in your PATH", ENTRY = "rightnow's folder in your own PATH";
 const lineWords = (l: LineHere): string => `Line ${l.line}${displayablePath(l.text) ? `: ${l.text}` : ""}`;
 const inPath = (dir: string, env: Env): boolean => (Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "").split(delimiter).some(at => at !== "" && resolve(at) === resolve(dir));
-const ENTRY_BY_HAND = "Take it out yourself: open Start, type environment variables, choose to edit those of your account, then Path.";
+const ENTRY_BY_HAND = (step = "Take it out yourself"): string => `${step}: open Start, type environment variables, choose to edit those of your account, then Path.`;
 /** What makes the name rightnow work in this person's terminals. `leaves`: the program goes now, or by the line that the person types last. */
 function pathHere(program: Program, leaves: boolean, platform: string, env: Env, d: LeaveDeps): Pick<Seen, "goes" | "stays" | "path"> {
   const goes: Goes[] = [], stays: Stays[] = [], direct = program.how === "direct", dir = dirname(program.path), win = platform === "win32";
-  // Another program in that folder is found by the same line, so the line stays for it.
+  // An exact match in a shared folder can be the person's own line, even if rightnow is the last program there.
   const alone = direct && besideProgram(program.path, program.beside)?.length === 0, may = alone && leaves;
-  const kept = (how: string): Pick<Stays, "why" | "how" | "ours"> => ({ ours: true, ...(leaves ? { why: "others_use_it" as const, how: `${how}Other programs in that folder need it.` } : { why: "with_the_program" as const, how: `${how}Take it out once the program is gone.` }) });
+  const remove = may && rightnowFolder(dir, env);
+  const kept = (how: string): Pick<Stays, "why" | "how" | "ours"> => {
+    if (!leaves) return { ours: true, why: "with_the_program", how: `${how}Take it out once the program is gone.` };
+    if (!alone) return { ours: true, why: "others_use_it", how: `${how}Other programs in that folder need it.` };
+    const step = "Take it out yourself only if other programs do not need this folder";
+    return { why: "yours", how: how + (win ? ENTRY_BY_HAND(step) : `${step}.`) };
+  };
   const lines = shellLines(direct && !win ? dir : null, env), files: string[] = [];
   for (const path of new Set(lines.filter(l => l.is === "exact").map(l => l.path))) {
     const said = lines.filter(l => l.is === "exact" && l.path === path).map(lineWords).join("\n");
-    if (may) { files.push(path); goes.push({ what: "shell_line", says: LINE, path, how: said }); } else stays.push({ what: "shell_line", says: LINE, path, ...kept(`${said}\n`) });
+    if (remove) { files.push(path); goes.push({ what: "shell_line", says: LINE, path, how: said }); } else stays.push({ what: "shell_line", says: LINE, path, ...kept(`${said}\n`) });
   }
   for (const l of lines.filter(l => l.is === "held")) stays.push({ what: "shell_line", says: LINE, path: l.path, ...(may ? { ours: `a line in ${shown(l.path)}`, why: "yours", how: `${lineWords(l)}\nrightnow does not change this file as it stands. Take the line out yourself.` } : kept(`${lineWords(l)}\n`)) });
   if (may) for (const l of lines.filter(l => l.is === "near" && /rightnow/i.test(l.text))) stays.push({ what: "shell_line", says: "A line that names rightnow's folder for your PATH", path: l.path, why: "yours", how: `Line ${l.line}. It is not as the installer of rightnow writes it, so it stays. Take it out yourself if you do not need it.` });
@@ -283,11 +293,11 @@ function pathHere(program: Program, leaves: boolean, platform: string, env: Env,
 
   const store = d.userPath !== undefined ? d.userPath : process.platform === "win32" ? WINDOWS_PATH : null, was = store?.read() ?? null, entry = was && withoutEntry(was.value, dir, env);
   if (store && was && entry && entry.now !== null) {
-    if (may) goes.push({ what: "shell_line", says: ENTRY, path: dir, how: "Every other entry there stays as it is." });
+    if (remove) goes.push({ what: "shell_line", says: ENTRY, path: dir, how: "Every other entry there stays as it is." });
     else stays.push({ what: "shell_line", says: ENTRY, path: dir, ...kept("") });
-    return { goes, stays, path: may ? { dir, files, windows: { store, was, now: entry.now } } : null };
+    return { goes, stays, path: remove ? { dir, files, windows: { store, was, now: entry.now } } : null };
   }
-  if (may && (entry?.near ? /[\\/]rightnow([\\/]bin)?$/i.test(dir) : !was && inPath(dir, env))) stays.push({ what: "shell_line", says: ENTRY, path: dir, why: "yours", ...(!entry?.near && { ours: true as const }), how: `${entry ? "It is not as the installer of rightnow writes it, so it stays." : "rightnow could not read it."} ${ENTRY_BY_HAND}` });
+  if (may && (entry?.near ? /[\\/]rightnow([\\/]bin)?$/i.test(dir) : !was && inPath(dir, env))) stays.push({ what: "shell_line", says: ENTRY, path: dir, why: "yours", ...(!entry?.near && { ours: true as const }), how: `${entry ? "It is not as the installer of rightnow writes it, so it stays." : "rightnow could not read it."} ${ENTRY_BY_HAND()}` });
   return { goes, stays, path: null };
 }
 
@@ -364,15 +374,25 @@ async function look(io: Io, env: Env, sys: SetupSystem, d: LeaveDeps, withKits: 
   const prepared = preparedOf(at, env);
   // Our own folder goes too where a sign-out left it empty.
   const empty = (f: Folder): boolean => !f.quiet && stat(f.dir)?.isDirectory() === true && names(f.dir).length === 0 && mayDelete(f.dir);
-  for (const f of [...homes, ...(resumes ? [resumes] : [])]) if (files(f).length || empty(f)) goes.push({ what: "settings", says: "Settings", path: f.dir });
+  for (const f of [...homes, ...(resumes ? [resumes] : [])]) {
+    const ours = files(f);
+    const logs = f === resumes && ours.some(path => LOG_NOTE.test(basename(path)));
+    if (ours.length || empty(f)) goes.push({ what: "settings", says: logs ? "Settings and saved log positions" : "Settings", path: f.dir });
+  }
   for (const f of prepared) if (files(f).length) goes.push({ what: "cache", says: "What rightnow prepare keeps of a preparation", path: f.dir });
   for (const f of caches(cacheRoot(env))) if (files(f).length) goes.push({ what: "cache", says: "A small note that rightnow keeps for itself", path: f.dir });
+  const reports = [faults(faultFolder(env))];
+  for (const key of keys) {
+    const cache = join(collection!, key, "cache");
+    if (stat(cache)?.isDirectory()) reports.push(faults(join(cache, "rightnow-faults")));
+  }
+  for (const f of reports) if (files(f).length) goes.push({ what: "cache", says: "Local fault reports from rightnow", path: f.dir });
   const notes = own && here ? own.notesHere(env) : null;
   if (own && here && notes?.ours) goes.push({ what: "notes", says: own.SAYS.notes, path: here.root });
 
   // One of our folders in another one of ours is no stranger there.
   const inner = [...homes, ...prepared].filter(f => stat(f.dir)?.isDirectory()).map(f => f.dir);
-  for (const path of [...[...prepared, ...homes, ...(resumes ? [resumes] : []), ...caches(cacheRoot(env))].flatMap(foreign), ...(notes?.foreign ?? [])]) if (!inner.includes(path)) stays.push({ ...NOT_OURS, path });
+  for (const path of [...[...prepared, ...homes, ...(resumes ? [resumes] : []), ...caches(cacheRoot(env)), ...reports].flatMap(foreign), ...(notes?.foreign ?? [])]) if (!inner.includes(path)) stays.push({ ...NOT_OURS, path });
   if (at.refused) stays.push(refusedItem(at));
   for (const path of unread) stays.push({ what: "sign_in", says: "A file that does not read as the sign-in of rightnow", path, why: "unread", ...(!at.named && { ours: true as const }),
     ...(at.named && basename(path) === SIGN_IN ? { how: "If it is from rightnow, before you say yes: rightnow logout", then: `If it is from rightnow, delete it yourself. End that sign-in in the console: ${END_SESSION_URL}` } : { how: "Look at it yourself. If it is from rightnow, delete it." }) });
@@ -557,6 +577,7 @@ async function take(s: Seen, io: Io, env: Env, sys: SetupSystem, d: LeaveDeps): 
       wipe({ dir: join(at, "auth"), ours: settingIn(join(at, "auth"), false) });
       wipe({ dir: join(at, "prepare"), ours: n => preparationIn(join(at, "prepare"), n, false) });
       for (const f of caches(join(at, "cache"))) wipe(f);
+      if (stat(join(at, "cache"))?.isDirectory()) wipe(faults(join(at, "cache", "rightnow-faults")));
       for (const inner of [join(at, "cache"), kept]) try { removeEmpty(inner); } catch { /* it holds a kit, or what a kit keeps */ }
       // The runs of a profile are noted beside its sign-in.
       const r = clear({ dir: at, ours: n => n === PROFILE || RUN_NOTES(n) });
@@ -567,7 +588,7 @@ async function take(s: Seen, io: Io, env: Env, sys: SetupSystem, d: LeaveDeps): 
     if (!left.some(x => x.what === "profiles")) done("profiles");
   }
   // The sign-in's own folder is empty by now, and goes before the one around it.
-  for (const f of [...prepared, ...(mine ? homes : []), ...(s.resumes ? [s.resumes] : []), ...caches(cacheRoot(env))]) wipe(f);
+  for (const f of [...prepared, ...(mine ? homes : []), ...(s.resumes ? [s.resumes] : []), ...caches(cacheRoot(env)), faults(faultFolder(env))]) wipe(f);
   if (s.own && s.here) {
     const notes = s.own.clearNotes(env);
     others.push(...notes.left);
@@ -597,7 +618,7 @@ async function take(s: Seen, io: Io, env: Env, sys: SetupSystem, d: LeaveDeps): 
     else if (held) leave("shell_line", g.says, "not_removed", w ? `It goes once the rest is gone. ${again}` : `It goes with the program. ${again}`, g.path);
     else if (needed) stays.push({ what: "shell_line", says: g.says, path: g.path!, why: "others_use_it", how: "Other programs in that folder need it.", ours: true });
     else if (w ? w.store.write(w.was, w.now) : takeLines(g.path!, s.path!.dir, env)) gone.push(g);
-    else leave("shell_line", g.says, "not_removed", w ? `It could not be changed. ${ENTRY_BY_HAND}` : `${g.how}\nIt could not be taken out. Take it out yourself.`, g.path);
+    else leave("shell_line", g.says, "not_removed", w ? `It could not be changed. ${ENTRY_BY_HAND()}` : `${g.how}\nIt could not be taken out. Take it out yourself.`, g.path);
   }
 
   // From here on the person may have no program of that name: what is said then works without it.

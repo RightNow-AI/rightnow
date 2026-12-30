@@ -175,8 +175,8 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
       return r.doc;
     };
     const first = api.seen.length;
-    let doc = await step(["rightnow", "check", "Qwen/Qwen3-8B", "--gpu", "b200,h200", "--count", "1", "--target-ms", "12", "--at-load", "8", "--workspace", "studio", "--json"]);
-    expect(api.seen.slice(first).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/check"]]);
+    let doc = await step(["rightnow", "check", "--ours", "Qwen/Qwen3-8B", "--gpu", "b200,h200", "--count", "1", "--target-ms", "12", "--at-load", "8", "--workspace", "studio", "--json"]);
+    expect(api.seen.slice(first).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["GET", "/catalog"], ["POST", "/check"]]);
     expect(doc.next?.[0]?.arguments).toMatchObject({ "workspace-id": "ws_test01" });
     expect(doc.next?.[0]?.arguments["check-sha256"]).toMatch(/^[a-f0-9]{64}$/);
     let deployNext: Next | null = null;
@@ -198,7 +198,7 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
       const before = api.seen.length;
       doc = await step(n.argv);
       if (n.tool === "rightnow_optimize") {
-        expect(api.seen.slice(before, before + 2).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/optimizations"]]);
+        expect(api.seen.slice(before, before + 3).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["GET", "/catalog"], ["POST", "/optimizations"]]);
       }
       expect(ran.length).toBeLessThan(10);
     }

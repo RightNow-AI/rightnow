@@ -1,7 +1,9 @@
 import { ownRunsOpen } from "../src/own/ship.ts";
+import { foldersOpen } from "../src/own/road.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import { tmpdir } from "node:os";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { COMMANDS, exampleOf, find, firstAnswer, type Command } from "../src/commands.ts";
 import { parse, str } from "../src/core/args.ts";
@@ -32,6 +34,8 @@ const linux = process.platform === "linux";
 const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
 const TOKEN = "at_" + "a1b2c3d4".repeat(6);
 let dir = "";
+// Doctor can ask an installed command for its version, never a command from the project being checked.
+let installed = "";
 let api: Fake;
 let session: Session;
 let env: Record<string, string>;
@@ -39,6 +43,7 @@ const envWas = { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME, LOCALAPPDATA: proce
 
 beforeAll(async () => {
   dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  installed = mkdtempSync(join(tmpdir(), "rightnow-test-tools-"));
   process.env.XDG_CACHE_HOME = join(dir, "cache");
   process.env.LOCALAPPDATA = join(dir, "cache");
   api = fakeApi();
@@ -63,6 +68,7 @@ afterAll(() => {
     else process.env[k] = v;
   }
   rmSync(dir, { recursive: true, force: true });
+  rmSync(installed, { recursive: true, force: true });
 });
 
 async function cli(extra: Record<string, string>, ...args: string[]) {
@@ -406,12 +412,13 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")
 
   test("a ping answers while doctor waits on the engine's own command, and doctor still reads that engine", async () => {
     // A vllm first on PATH that answers after 3 s, as on a GPU box where the engine's import takes seconds.
-    const s = mcpServer(slowEngineFirst("doctor-slow", 3000));
+    const path = slowEngineFirst("doctor-slow", 3000);
+    const s = mcpServer(path);
     try {
       s.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
       expect(await s.reply(1, 10_000)).toBeTruthy();
       s.send(call(20, "rightnow_doctor", {}));
-      await Bun.sleep(300);
+      expect(await until(() => existsSync(path.ran) && readFileSync(path.ran, "utf8").includes("vllm\n") ? true : undefined, 10_000)).toBe(true);
       const sent = Date.now();
       s.send({ jsonrpc: "2.0", id: 21, method: "ping" });
       s.send(call(22, "rightnow_version", {}));
@@ -422,7 +429,11 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")
       expect(ping!.at - sent).toBeLessThan(1000);
       expect(version!.at - sent).toBeLessThan(1000);
       expect(ping!.at).toBeLessThan(doctor!.at);
-      expect(doctor?.msg.result.structuredContent.data.engine).toEqual({ name: "vllm", version: "0.11.0" });
+      const data = doctor?.msg.result.structuredContent.data;
+      expect(data.engine).toEqual({ name: "vllm", version: "0.11.0" });
+      expect(data.checks.find((c: { id: string }) => c.id === "python3")).toMatchObject({ state: "true", value: "3.12.7" });
+      const starts = readFileSync(path.ran, "utf8").trim().split("\n");
+      expect(starts.slice(0, starts.indexOf("vllm done")).sort()).toEqual(["python3", "sglang", "vllm"]);
     } finally {
       expect(await s.close()).toBe(0);
     }
@@ -430,31 +441,37 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")
 });
 
 /**
- * PATH with a stand-in vllm first: it notes each start in `ran` (a file in its folder), waits `ms`, then prints its
- * version, as a GPU box's vllm does after its import. That folder counts as one of the system's own. The key keeps the case this OS gives PATH.
+ * The person's PATH, outside the system folders. The first engine takes time to load.
+ * The second engine and Python should both be asked before the first finishes.
  */
 function slowEngineFirst(name: string, ms: number): Record<string, string> & { ran: string } {
-  const bin = join(dir, name);
+  const bin = join(installed, name);
   mkdirSync(bin, { recursive: true });
   const ran = join(bin, "ran.txt");
-  const script = join(bin, "slow-vllm.ts");
-  writeFileSync(script, `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(ran)}, "ran\\n");\nawait Bun.sleep(${ms});\nprocess.stdout.write("0.11.0\\n");\n`);
-  if (process.platform === "win32") writeFileSync(join(bin, "vllm.cmd"), `@"${process.execPath}" "${script}" %*\r\n`);
-  else {
-    writeFileSync(join(bin, "vllm"), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
-    chmodSync(join(bin, "vllm"), 0o755);
+  const script = join(bin, "versions.ts");
+  writeFileSync(script, `import { appendFileSync } from "node:fs";
+const [name, flag] = process.argv.slice(2);
+const note = word => appendFileSync(${JSON.stringify(ran)}, word + "\\n");
+note(name);
+if (flag !== "--version") process.exit(1);
+if (name === "vllm") { await Bun.sleep(${ms}); note("vllm done"); }
+console.log({ vllm: "0.11.0", sglang: "1.2.3", python3: "Python 3.12.7" }[name]);
+`);
+  for (const command of ["vllm", "sglang", "python3"]) {
+    if (process.platform === "win32") writeFileSync(join(bin, command + ".cmd"), `@"${process.execPath}" "${script}" ${command} %*\r\n`);
+    else writeFileSync(join(bin, command), `#!/bin/sh\nexec "${process.execPath}" "${script}" ${command} "$@"\n`, { mode: 0o755 });
   }
   const key = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
-  return Object.assign({ [key]: `${bin}${delimiter}${process.env[key] ?? ""}`, ...standInFolder(bin) }, { ran }) as Record<string, string> & { ran: string };
+  return { [key]: `${bin}${delimiter}${process.env[key] ?? ""}`, ran };
 }
 
 describe("check --gpu here reads only the GPUs", () => {
   test("no engine command runs for it: the engine has nothing to say about which GPU this is", async () => {
-    const path = slowEngineFirst("check-here", 0);
+    const path = { ...slowEngineFirst("check-here", 0), ...standInFolder(join(installed, "check-here")) };
     const { ran, ...extra } = path;
     // No real hardware is needed. These stand-ins report no visible devices.
     for (const name of ["nvidia-smi", "amd-smi", "rocm-smi"]) {
-      const probe = join(dir, "check-here", name);
+      const probe = join(installed, "check-here", name);
       if (process.platform === "win32") writeFileSync(probe + ".cmd", "@exit /b 1\r\n");
       else writeFileSync(probe, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     }
@@ -667,7 +684,7 @@ describe("results and errors carry what --json carries (item 21)", () => {
   test("the instructions give the kit's order and which tools need model, in plain sentences", async () => {
     const r = (await handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })) as any;
     expect(r.result.instructions).toBe(HOST_INSTRUCTIONS);
-    expect(r.result.instructions).toStartWith("1. New run: rightnow_prepare {model:");
+    expect(r.result.instructions).toStartWith("1. On their GPU computer: rightnow_prepare {model:");
     expect(r.result.instructions).toContain("For help, rightnow_guide with no arguments");
     const words = INSTRUCTIONS;
     expect(words).not.toContain("Every kit tool needs");
@@ -721,7 +738,7 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
     const start = t.rightnow_optimize.inputSchema.properties;
     const prep = t.rightnow_prepare.inputSchema;
     expect(prep.additionalProperties).toBe(false);
-    expect(prep.properties).toMatchObject({ watch: { type: "boolean" }, agreed: { type: "string" } });
+    expect(prep.properties).toMatchObject({ ours: { type: "boolean" }, "workspace-id": { type: "string" }, watch: { type: "boolean" }, agreed: { type: "string" } });
     for (const word of ["call", "models", "yours-today", "start-only", "wait", "pay", "lend"]) expect(prep.properties).not.toHaveProperty(word);
     expect(start).not.toHaveProperty("agreed");
     const run = t.rightnow_run.inputSchema.properties;
@@ -912,12 +929,15 @@ describe("help an agent can read (item 37)", () => {
       const doc = JSON.parse(r.out);
       expect(Object.keys(doc.data)[0]).toBe("start_here");
       expect(r.out.indexOf('"start_here"')).toBeLessThan(120);
-      expect(doc.data.start_here.map((s: { run: string }) => s.run)).toEqual(["rightnow version --json", "rightnow prepare ORG/NAME --gpu here --json", "data.if_yes.argv"]);
-      expect(doc.data.start_here[1].do).toContain("Run its line in next at once, again and again, until data.state is ready.");
-      expect(doc.data.start_here[2].do).toContain("run it only after a yes.");
+      expect(doc.data.start_here.map((s: { run: string }) => s.run)).toEqual(["rightnow prepare ORG/NAME --gpu here --json", "data.if_yes.argv", "rightnow version --json"]);
+      expect(doc.data.start_here[0].do).toMatch(/Follow next when offered.*one question at a time.*show data\.say.*next to watch/);
+      expect(doc.data.start_here[1].do).toContain("run it only after a yes.");
+      expect(doc.data.start_here[2].do).toContain("data.executable");
       expect(doc.data.for_people).toContain("--human");
       // Then every command's first word, by group, with one line each and no options.
       const named = Object.values(doc.data.commands as Record<string, Record<string, string>>).flatMap(g => Object.keys(g));
+      expect(Object.keys(doc.data.commands).length).toBeLessThanOrEqual(5);
+      expect(named[0]).toBe("prepare");
       for (const c of COMMANDS) expect(named, c.words[0]).toContain(c.words[0]!);
       // The road to a person's own computer brings its pointer and one line, and no more than that.
       expect(r.out.length).toBeLessThan(ownRunsOpen() ? 3_400 : 3_000);
@@ -947,6 +967,7 @@ describe("help an agent can read (item 37)", () => {
     // mcp is a command too: an agent that checks this list must find it.
     expect(doc.data.commands.length).toBe(COMMANDS.length + 1);
     expect(doc.data.commands.at(-1).words).toEqual(["mcp"]);
+    for (const c of doc.data.commands) expect(c.example ?? "").not.toContain("--ours");
     const verify = doc.data.commands.find((c: any) => c.words.join(" ") === "kit verify");
     expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "no-send", "detach", "whole", "second", "sounds", "requests", "table", "table-names", "allow-unread-gpus", "as-root", "beside", "key-from", "yes", "agreed"]);
     expect(verify.example).toContain("rightnow kit verify");
@@ -961,7 +982,13 @@ describe("help an agent can read (item 37)", () => {
     const line = JSON.stringify(doc.data.commands.find((c: any) => c.words.join(" ") === "place")).length;
     expect(line).toBeLessThan(350);
     // Two commands more since 2.6.38, upgrade and uninstall. An agent that only begins reads rightnow --help --json, which is a quarter of this.
-    expect(r.out.length - road - line).toBeLessThan(21_500);
+    // Only check and optimize take the two folder arguments. Count exactly those four entries separately.
+    const folders = doc.data.commands.flatMap((c: any) => c.params.filter((p: any) => ["made-from", "files-sha256"].includes(p.name))
+      .map((p: any) => [c.words.join(" "), p]));
+    expect(folders).toEqual(foldersOpen() ? ["check", "optimize"].flatMap(command =>
+      ["made-from", "files-sha256"].map(name => [command, { name, required: false }])) : []);
+    const folderSize = folders.reduce((n: number, [, p]: [string, object]) => n + JSON.stringify(p).length, 0);
+    expect(r.out.length - road - line - folderSize).toBeLessThan(21_500);
     // A flag that is offered nowhere stands in its command's own help alone.
     const check = (d: any) => d.data.commands.find((c: any) => c.words.join(" ") === "check").params.map((p: any) => p.name);
     const alone = JSON.parse((await cli({}, "help", "check", "--all", "--json")).out);

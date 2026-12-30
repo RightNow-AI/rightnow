@@ -17,7 +17,7 @@ const MAIN = join(import.meta.dir, "../src/main.ts");
 const TOKEN = "at_" + "c4l5l6s7".repeat(6);
 const workspace = { id: "ws_test01", name: "Test", slug: "studio" };
 // A direct submission takes the slug. The API ID travels with a checked request's digest.
-const selectors = { workspace: workspace.slug };
+const selectors = { ours: true, workspace: workspace.slug };
 let dir = "";
 let api: Fake;
 
@@ -321,7 +321,7 @@ test("a slow sign-in renewal saves the new pair but cannot retry Start after the
     const sent = api.seen.length;
     s.send(call(1, "rightnow_optimize", { model: "example/synthetic", gpu: "sample", count: 1, wait: true, timeout: 1, ...selectors }));
     const result = (await s.reply(1, 10_000))?.msg.result.structuredContent;
-    expect(api.seen.slice(sent, sent + 2).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/optimizations"]]);
+    expect(api.seen.slice(sent, sent + 3).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["GET", "/catalog"], ["POST", "/optimizations"]]);
     expect(attempts() - before).toBe(1);
     expect(api.orders).toHaveLength(orders);
     const after = await store.read(saved);
@@ -387,7 +387,7 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
       s.send(call(30, "rightnow_optimize", order));
       const ordered = await s.reply(30, 20_000);
       expect(ordered?.msg.result.isError).toBe(false);
-      expect(api.seen.slice(sent, sent + 2).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/optimizations"]]);
+      expect(api.seen.slice(sent, sent + 3).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["GET", "/catalog"], ["POST", "/optimizations"]]);
       expect(api.orders).toHaveLength(1);
     } finally {
       api.refreshDelayMs = 0;
@@ -724,7 +724,7 @@ describe("a later sign-in call over MCP waits for the Allow (item 64)", () => {
       expect(second.structuredContent.data.state).toBe("signed_in");
       expect(Date.now() - started).toBeGreaterThan(1000);
     });
-    expect(INSTRUCTIONS).toContain("While data.state is pending: with next, call it in the same turn. Without next, write the person its link or code and end your turn. Once they say that they pressed, call data.resume.");
+    expect(INSTRUCTIONS).toContain("While pending, call next now. Without next, show the link or code and end your turn. Call data.resume only after they confirm pressing.");
     expect(INSTRUCTIONS).toContain("Each call waits up to 50 s.");
     expect(INSTRUCTIONS).not.toContain("rightnow_login again with the same arguments");
     expect(INSTRUCTIONS).not.toContain("waits for the person to press Authorize. Otherwise");
@@ -798,12 +798,17 @@ describe("arguments speak in the tool's own words (item 67)", () => {
     expect(by.rightnow_kit_pull!.post!.description).toStartWith("Only with a separate yes: tell RightNow the error code");
     // Exercise conversion directly. An upload is never the advice for a local-only call.
     expect(toolWords("kit verify --last --post", find(["deploy"])!.cmd)).toBe("rightnow_kit_verify {last:true, post:true}");
-    expect(by.rightnow_check!.workspace!.description).toContain("is refused (other_workspace), and nothing is sent.");
+    expect(by.rightnow_check!.workspace!.description).toContain("is refused (other_workspace) before model details are sent.");
     expect(by.rightnow_check!.gpu!.description).toContain("as rightnow_catalog names them");
     // An order points back to the check for a setting, so the check has to explain each one.
     const back = Object.entries(by.rightnow_optimize!).filter(([, p]) => p.description === undefined);
     expect(back.length).toBeGreaterThan(5);
-    for (const [name] of back) expect(by.rightnow_check![name]!.description.length, name).toBeGreaterThan(15);
+    for (const [name] of back) {
+      // The explicit hosted switch has no promotional copy on either tool.
+      if (name === "ours") expect(by.rightnow_check![name]).toHaveProperty("type", "boolean");
+      else if (name === "workspace-id") expect(tools().find(t => t.name === "rightnow_whoami")!.description).toContain(name);
+      else expect(by.rightnow_check![name]?.description?.length, name).toBeGreaterThan(15);
+    }
     for (const step of ["check", "manifest", "warm", "verify", "serve", "rollback"]) {
       const params = by[`rightnow_kit_${step}`]!;
       expect(params.dir!.description).toContain("data.kit_dir from rightnow_kit_pull");

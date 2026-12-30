@@ -30,6 +30,7 @@ describe("one colour, one meaning, only on a real terminal", () => {
   test("no colour in a pipe, with NO_COLOR set, or on TERM=dumb", () => {
     expect(colourOn(false, {})).toBe(false);
     expect(colourOn(true, { NO_COLOR: "1" })).toBe(false);
+    expect(colourOn(true, { RIGHTNOW_QUIET: "1" })).toBe(false);
     expect(colourOn(true, { TERM: "dumb" })).toBe(false);
     expect(colourOn(true, {})).toBe(true);
     expect(paintLines(`${m.done} ok`, false, m)).toBe(`${m.done} ok`);

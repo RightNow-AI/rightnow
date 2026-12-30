@@ -8,9 +8,10 @@ import { marks } from "./style.ts";
 export const STILL_ASKING_MS = 3_000;
 /** At a person's own terminal a line stands this soon: nothing at all after Enter reads as a command that hangs. */
 export const FIRST_SIGN_MS = 400;
+const READ_SIGN_MS = 1_500;
 /** The reads that say nothing by themselves while they wait. `events`: under --json too, for these have progress events. */
 const QUIET: Readonly<Record<string, { events: boolean }>> = {
-  whoami: { events: false }, logout: { events: false }, runs: { events: false }, catalog: { events: false }, check: { events: true }, logs: { events: true },
+  whoami: { events: false }, logout: { events: false }, runs: { events: true }, catalog: { events: false }, check: { events: true }, logs: { events: true },
 };
 /** One look at a run is as silent. It gets the line of a person's terminal and nothing else, and only where no other flag asks more of it than the look. */
 const LOOKS = (name: string, p: Parsed): boolean => name === "run" && [...p.flags.keys()].every(f => f === "workspace-id" || f === "status-only");
@@ -57,7 +58,7 @@ function personsLine(io: Io, screen: Screen): { begin(from: number): Asking; end
 interface Screen { env?: Record<string, string | undefined>; term?: LiveTerminal; ticker?: Ticker }
 
 /**
- * Run a command. When RightNow takes longer than STILL_ASKING_MS over one answer, one line or one event says so, once.
+ * Run a command. When an answer takes too long, one line or one event says so, once.
  * At a person's own terminal a line that moves stands there long before that (personsLine).
  * A command that follows a run has a line of its own that moves.
  */
@@ -75,7 +76,7 @@ export function saysWhenSlow<T>(name: string, p: Parsed, io: Io, work: () => Pro
     if (io.onEvent || (io.json && QUIET[name]!.events)) event(io, { event: "still_asking", of: "rightnow" });
     else if (!io.json) io.err(`${marks().wait} ${NOT_ANSWERED} This command ends by itself if none comes.`);
   };
-  return asking.run(() => ({ after: STILL_ASKING_MS, says, over() {} }), work);
+  return asking.run(() => ({ after: name === "runs" ? READ_SIGN_MS : STILL_ASKING_MS, says, over() {} }), work);
 }
 
 /** One request to RightNow with all its tries, timed for the command around it. */

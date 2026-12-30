@@ -165,14 +165,14 @@ describe("the global flags, help, --version and mcp", () => {
 
   test("a flag and its value before the command word are read as such: --gpu b200 check runs the check", async () => {
     api.checks.length = 0;
-    const args = ["--gpu", "b200", "check", "org/model-7B", "--count", "1", "--json"];
+    const args = ["--gpu", "b200", "check", "org/model-7B", "--count", "1", "--ours", "--json"];
     // Model a local script even when Bun itself is running inside CI.
     const unscoped = await cli(args, { ...signedIn, CI: "false" });
     expect(unscoped.code).toBe(3);
     expect(unscoped.doc?.error?.code).toBe("workspace_confirmation_required");
     // A person reads the whole command they typed, with the workspace named, never two loose flags.
     const person = await cli([...args.slice(0, -1), "--human"], { ...signedIn, CI: "false" });
-    expect(person.err + person.out).toMatch(/\n +rightnow check org\/model-7B --gpu b200 --count 1 --workspace-id \S+/);
+    expect(person.err + person.out).toMatch(/\n +rightnow check org\/model-7B --gpu b200 --count 1 --ours --workspace-id \S+/);
     expect(api.checks).toEqual([]);
     const r = await cli([...args, ...workspace], signedIn);
     expect(r.doc?.command).toBe("check");
@@ -269,7 +269,7 @@ describe("--yours-today", () => {
 
   test("a file larger than any bench file is refused before it is read", async () => {
     api.checks.length = 0;
-    const check = ["check", "org/model-7B", "--gpu", "b200", "--count", "1", ...workspace,
+    const check = ["check", "org/model-7B", "--gpu", "b200", "--count", "1", "--ours", ...workspace,
       "--today-engine", "vllm", "--today-engine-version", "0.11.0", "--json", "--yours-today"];
     const small = await cli([...check, benchFile("small.json")], signedIn);
     expect(small.code).toBe(0);

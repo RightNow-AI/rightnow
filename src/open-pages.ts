@@ -10,20 +10,53 @@ import { startRef, validStartAttempt } from "./start-return.ts";
  * can go on, and the same settings get the same page back. Each is read from RightNow again before anything is offered.
  */
 export interface OpenPage { workspace: string; /** The digest that RightNow keeps for it (startAskDigest). */ ask: string; attempt: string; link: string; until_ms: number }
-/** RightNow holds more, and nobody has as many open for one model. The oldest goes first. */
-const MOST = 8;
 const text = (v: unknown, most: number): v is string => typeof v === "string" && v.length > 0 && v.length <= most;
 
-/** A file on a disk is never taken at its word: only a Start page of RightNow, with the reference of its own attempt. */
+/** Keep only the address and ids of a page whose reference matches its attempt. */
+function checked(value: unknown, page: RegExp): OpenPage | null {
+  if (!value || typeof value !== "object") return null;
+  const { workspace, ask, attempt, link, until_ms } = value as OpenPage;
+  return text(workspace, 200) && text(ask, 64) && text(attempt, 32) && validStartAttempt(attempt) &&
+    text(link, 2000) && page.test(link) && link === registeredPage(addressOf(link), startRef(attempt)) &&
+    Number.isSafeInteger(until_ms) ? { workspace, ask, attempt, link, until_ms } : null;
+}
+
+function savePage(files: ReturnType<typeof store.pageFiles>, p: OpenPage, page: RegExp): boolean {
+  return files.save(p) || JSON.stringify(checked(files.read(p.attempt), page)) === JSON.stringify(p);
+}
+
 function readPages(session: Session, now: number): OpenPage[] {
-  // A token given for one command keeps nothing here.
   if (session.fixed) return [];
-  let all: unknown;
-  try { all = store.readPages(session.env); } catch { return []; }
-  const page = pageOf(session.env);
-  return (Array.isArray(all) ? all.slice(-MOST) : []).filter((p: OpenPage | null): p is OpenPage => p !== null && typeof p === "object" && text(p.workspace, 200) &&
-    text(p.ask, 64) && text(p.attempt, 32) && validStartAttempt(p.attempt) && text(p.link, 2000) && page.test(p.link) && p.link === registeredPage(addressOf(p.link), startRef(p.attempt)) &&
-    typeof p.until_ms === "number" && p.until_ms > now);
+  const live = new Map<string, OpenPage>();
+  try {
+    const files = store.pageFiles(session.env), page = pageOf(session.env);
+    // Publish each old page before retiring the list. A second reader or a restart can repeat any part.
+    try {
+      const old = files.read();
+      if (Array.isArray(old)) {
+        let saved = true;
+        for (const value of old) {
+          const p = checked(value, page);
+          if (!p) { saved = false; continue; }
+          if (p.until_ms <= now) continue;
+          live.set(p.attempt, p);
+          try {
+            if (!savePage(files, p, page)) saved = false;
+          } catch { saved = false; }
+        }
+        if (saved && JSON.stringify(files.read()) === JSON.stringify(old)) files.drop();
+      }
+    } catch { /* a held list leaves the separate pages readable */ }
+    for (const attempt of files.attempts()) {
+      try {
+        const p = checked(files.read(attempt), page);
+        if (!p || p.attempt !== attempt) continue;
+        if (p.until_ms <= now) files.drop(attempt);
+        else live.set(attempt, p);
+      } catch { /* one unreadable page cannot hide another */ }
+    }
+  } catch { /* no private storage */ }
+  return [...live.values()].sort((a, b) => a.until_ms - b.until_ms);
 }
 
 /** Those for this very ask, where the one that RightNow means is among them: it names no page but the end of its newest. */
@@ -32,16 +65,16 @@ export function openPages(session: Session, workspace: unknown, ask: string | un
   return its.some(p => p.until_ms === Date.parse(expires)) ? its : [];
 }
 
-/**
- * A disk that takes no file costs the way back to the page, never the page. Two commands at once each read the list and
- * write it anew, so it is read and written under the lock of the sign-in's own records. A lock that another command holds
- * for longer than `waitMs` keeps nobody from the page: it is written without it then.
- */
-export async function keepPage(session: Session, page: OpenPage, now = Date.now(), waitMs = 5_000): Promise<void> {
-  if (session.fixed || !pageOf(session.env).test(page.link)) return;
-  const until = Date.now() + waitMs;
-  const unlock = await store.lockSettle(session.env, { strict: true, giveUp: () => Date.now() >= until }).catch(() => () => {});
-  try { store.writePages([...readPages(session, now), page].slice(-MOST), session.env); } catch { /* the link is in the chat */ } finally { unlock(); }
+/** A disk that takes no record costs the way back to the page, never the page. */
+export async function keepPage(session: Session, page: OpenPage, now = Date.now()): Promise<string | undefined> {
+  if (session.fixed) return;
+  const pattern = pageOf(session.env), p = checked(page, pattern);
+  if (!p || p.until_ms <= now) return;
+  readPages(session, now);
+  try {
+    if (savePage(store.pageFiles(session.env), p, pattern)) return;
+  } catch { /* the registered link still works */ }
+  return "This computer could not save the Start link. Copy it and keep it private.";
 }
 
 /** The page of a link without the reference behind its #: two of the same address open with the same settings. */

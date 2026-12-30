@@ -67,7 +67,7 @@ function testIo(o: { json?: boolean; signal?: AbortSignal; waitCapS?: number; tt
  * detail answers `detail` when one is given (else 404, as a run with none), and each read of it is counted. The run read
  * answers `run` when one is given (else 404).
  */
-function eventsApi(pages: Record<string, unknown>, detail?: Record<string, unknown>, run?: Record<string, unknown>): { url: string; queries: string[]; details: () => number; stop: () => void } {
+function eventsApi(pages: Record<string, unknown>, detail?: Record<string, unknown> | Response, run?: Record<string, unknown>): { url: string; queries: string[]; details: () => number; stop: () => void } {
   const queries: string[] = [];
   let details = 0;
   const server = Bun.serve({
@@ -77,7 +77,7 @@ function eventsApi(pages: Record<string, unknown>, detail?: Record<string, unkno
       const u = new URL(req.url);
       if (u.pathname.endsWith("/detail") && detail !== undefined) {
         details++;
-        return Response.json(detail);
+        return detail instanceof Response ? detail : Response.json(detail);
       }
       if (run !== undefined && /\/optimizations\/[^/]+$/.test(u.pathname)) return Response.json(run);
       if (u.pathname.endsWith("/events")) {
@@ -994,7 +994,7 @@ test("the logs tool promises an agent what its call returns: the log's events, n
   const tool = (toolList() as { name: string; description: string }[]).find((t) => t.name === "rightnow_logs")!;
   expect(LOGS_COMMAND.summary).toContain("A person first reads it as its run page shows it");
   expect(LOGS_COMMAND.summary).toContain("--json and MCP return the log's events alone, each with its step.");
-  expect(tool.description).toContain("log events with their steps");
+  expect(tool.description).toContain("Log events with steps.");
   expect(tool.description).toContain("rightnow_run");
   expect(tool.description).not.toMatch(/--json|A person first reads/);
 });
@@ -1068,6 +1068,23 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
       api.stop();
     }
     expect(eventLine(readEvent({ ...ev(1) }))).toBe(row("", "09:00:01", "measure", "ok"));
+  });
+
+  test("the first follow reconnects from its input and applies the tail once, after the whole round", async () => {
+    let failures = 2;
+    const api = eventsApi({
+      start: page([ev(1), ev(2)], { more: true, next: "second" }),
+      second: () => failures-- > 0 ? new Response(null, { status: 500 }) : page([ev(3)], { next: "end", more_expected: false }),
+    });
+    try {
+      const { io, events } = testIo({ json: true });
+      const clock = testClock(() => { expect(events.map(e => e.event)).toEqual(["reconnecting"]); });
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: 2, after: "start", clock });
+      expect(clock.slept).toEqual([1_000, 2_000]);
+      expect(api.queries).toEqual(Array(3).fill(["?after=start&limit=200", "?after=second&limit=200"]).flat());
+      expect(events.map(e => e.seq ?? e.event)).toEqual(["reconnecting", "reconnected", 2, 3]);
+      expect(r.data).toMatchObject({ next: "end", left_out: 1 });
+    } finally { api.stop(); }
   });
 
   test("a round whose second page fails once: read again from the round's start, every event shown exactly once, and one line each way", async () => {
@@ -1164,7 +1181,32 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
     }
   });
 
-  for (const [status, seconds] of [[429, 900], [503, 595]] as const) {
+  test("a terminal follow waits two hours and names the time of its next read", async () => {
+    let calls = 0;
+    const api = eventsApi({ "": () => ++calls === 1 ? new Response(null, { status: 503, headers: { "Retry-After": "7200" } }) : page([ev(1)]) });
+    try {
+      const clock = testClock(), { io, errs } = testIo({ tty: { out: true, err: true } });
+      await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock });
+      expect(clock.slept).toEqual([7_200_000]);
+      expect(errs.join(" ")).toContain("wait until 2026-12-06 11:30:00 UTC");
+      expect(calls).toBe(2);
+    } finally { api.stop(); }
+  });
+
+  test("even a delay on the optional overview holds the first events request", async () => {
+    const clock = testClock(), before = clock.now();
+    let at = 0;
+    const api = eventsApi({ "": () => { at = clock.now(); return page([ev(1)]); } },
+      new Response(null, { status: 503, headers: { "Retry-After": "7200" } }));
+    try {
+      const { io } = testIo({ tty: { out: true, err: true } });
+      await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock });
+      expect(at - before).toBe(7_200_000);
+      expect(api.queries).toEqual(["?limit=200"]);
+    } finally { api.stop(); }
+  });
+
+  for (const [status, seconds] of [[429, 900], [503, 595], [503, 7200]] as const) {
     test(`a ${status} whose Retry-After reaches the foreground deadline keeps the cursor without an early read`, async () => {
       let calls = 0;
       const api = eventsApi({
@@ -1189,6 +1231,26 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
       }
     });
   }
+
+  test("a follow waking past its deadline keeps the cursor and hands back just one second", async () => {
+    let elapsed = 0;
+    const clock: WaitClock = {
+      now: () => Date.UTC(2026, 0, 1) + elapsed,
+      mono: () => elapsed,
+      sleep: async ms => { elapsed += ms >= 30_000 ? 600_000 : ms; },
+    };
+    const api = eventsApi({
+      "": page([ev(1)], { more_expected: true, next: "busy" }),
+      busy: () => new Response(null, { status: 429, headers: { "Retry-After": "30" } }),
+    });
+    try {
+      const { io } = testIo({ json: true });
+      const result = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock }).catch(e => e);
+      expect(api.queries).toHaveLength(2);
+      expect(result).toMatchObject({ code: "rate_limited", data: { retry_after_s: 1 } });
+      expect(result.next.at(-1).arguments.after).toBe("busy");
+    } finally { api.stop(); }
+  });
 
   test("a timer waking early during Retry-After must wait the remainder on a monotonic clock", async () => {
     let elapsed = 0;

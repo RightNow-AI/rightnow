@@ -847,6 +847,19 @@ describe("the verify work folder: made by the CLI, private to this user", () => 
 });
 
 describe("the kit's lock", () => {
+  test("a lock from another PID namespace lasts two minutes from its last touch, even with reused PIDs", async () => {
+    const k = await openKit(kitDir("run_lockns"), keys), path = join(k.dir, LOCK);
+    for (const text of [`${process.pid} 1 ns=0123456789abcdef`, "999999999 1 99 2 ns=0123456789abcdef"]) {
+      writeFileSync(path, text);
+      const ago = (seconds: number) => new Date(Date.now() - seconds * 1000);
+      utimesSync(path, ago(130), ago(90));
+      await expect(withLock(k, async () => true)).rejects.toMatchObject({ code: "kit_busy" });
+      utimesSync(path, ago(1), ago(121));
+      expect(await withLock(k, async () => true)).toBe(true);
+      expect(existsSync(path)).toBe(false);
+    }
+  });
+
   test("a lock is held only by another live process that started when the lock says", () => {
     expect(lockHeld(`${process.pid} 1`)).toBe(false); // this process, not holding it: a restarted container reuses pids
     expect(lockHeld(`${process.pid} 1`, process.pid, true)).toBe(true); // this process holds it: the MCP server's second step
@@ -1780,7 +1793,7 @@ describe("a kept verify counts only for the model it measured (U2)", () => {
     expect((await last({})).sha256).toBe(stable.sha256);
     for (const [change, reason] of [
       [{ driver: "590.10.01" }, "driver_changed"], [{ runtime: "44" }, "runtime_changed"],
-      [{ vendor: "amd" }, "gpu_changed"], [{ memory_gb: hardware.memory_gb + 1 }, "gpu_changed"],
+      [{ vendor: "amd" }, "gpu_changed"], [{ memory_gb: hardware.memory_gb! + 1 }, "gpu_changed"],
     ] as const) {
       const error = await see(change).catch(e => e);
       expect([error.code, error.data?.reason]).toEqual(["verify_not_run", reason]);

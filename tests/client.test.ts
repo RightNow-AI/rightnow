@@ -1,15 +1,19 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { withRetrySleep, answeredNo, call, causeOf, mayHaveReached, repeatKey, spread, toError, unreadable4xx, type NetCause } from "../src/api/client.ts";
 import { retrySafe } from "../src/core/codes.ts";
 import type { Session } from "../src/auth/session.ts";
+import * as auth from "../src/auth/session.ts";
+import { parse } from "../src/core/args.ts";
+import { realClock } from "../src/core/clock.ts";
+import { saysWhenSlow } from "../src/core/slow.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { MODEL_STEP } from "../src/why-exact.ts";
 import { CliError } from "../src/core/errors.ts";
 import { personHint } from "../src/core/output.ts";
-import { outcomeOf, readRun, waitForRun, type WaitClock } from "../src/remote.ts";
+import { outcomeOf, readRun, REMOTE_COMMANDS, waitForRun, type WaitClock } from "../src/remote.ts";
 
 /**
  * call(), the one door to RightNow, against a plain loopback socket that can break an answer halfway: the headers and
@@ -40,9 +44,10 @@ async function raw(answer: (n: number) => Answer): Promise<{ url: string; connec
     let answered = false;
     s.on("data", (d) => {
       head += d.toString("latin1");
-      if (answered || a === "silent" || !head.includes("\r\n\r\n")) return;
+      if (answered || !head.includes("\r\n\r\n")) return;
       answered = true;
       requests.push(head.split("\r\n", 1)[0]!.split(" ", 2).join(" "));
+      if (a === "silent") return;
       if (typeof a === "object") {
         const bytes = Buffer.from(a.body);
         s.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.length}\r\nConnection: close\r\n\r\n${a.body}`);
@@ -173,6 +178,38 @@ function standIn(answer: () => Response): { url: string; hits: () => number; sto
 }
 
 describe("why RightNow could not be reached (error.data.cause)", () => {
+  // A watch goes on trying, with a notice of its own (run-reconnect.test.ts).
+  test("a silent server gets one short wait notice and one deadline across both tries of runs", async () => {
+    const api = await raw(() => "silent");
+    const current = spyOn(auth, "current").mockResolvedValue({ base: api.url, env: {}, fixed: true,
+      creds: { api: api.url, access_token: TOKEN, refresh_token: "", expires_utc: "9999-12-31T00:00:00Z", workspace: { id: "ws_sample07", name: "" } } });
+    let elapsed = 0;
+    const clock = spyOn(realClock as Required<WaitClock>, "mono").mockImplementation(() => elapsed);
+    // Keep the first two seconds real so the waiting line has to arrive on time.
+    const timer = spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+      const stop = new AbortController();
+      setTimeout(() => { elapsed += ms; stop.abort(); }, elapsed ? 300 : 2_100);
+      return stop.signal;
+    });
+    try {
+      const cmd = REMOTE_COMMANDS.find(c => c.words[0] === "runs")!, p = parse(["runs"], new Set(cmd.booleans));
+      const lines: { text: string; ms: number }[] = [], start = performance.now();
+      const io = { json: true, out() {}, err(text: string) { lines.push({ text, ms: performance.now() - start }); } };
+      const e = await failure(withRetrySleep(() => saysWhenSlow("runs", p, io, async () => cmd.run(p, io)), async ms => { elapsed += ms; }));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]!.ms).toBeLessThanOrEqual(2_000);
+      expect(JSON.parse(lines[0]!.text)).toMatchObject({ event: "still_asking", of: "rightnow" });
+      expect(elapsed).toBeLessThanOrEqual(41_000); // The status check may take another four seconds.
+      expect(e).toMatchObject({ code: "network", data: { cause: "timeout" }, message: `RightNow did not answer within ${Math.round(elapsed / 1000)} s.` });
+      expect(api.requests).toEqual(["GET /optimizations", "GET /optimizations"]);
+    } finally {
+      timer.mockRestore();
+      clock.mockRestore();
+      current.mockRestore();
+      api.stop();
+    }
+  }, 15_000);
+
   test("a server that takes the connection and never answers: timeout, a GET read once more, a POST never", async () => {
     const draw = spread.draw;
     // The pause between the GET's two tries at its middle: exactly 1 s.
@@ -255,6 +292,37 @@ describe("why RightNow could not be reached (error.data.cause)", () => {
       [undefined, undefined, "reset"],
     ];
     for (const [e, timeout, cause] of cases) expect(causeOf(e, timeout), JSON.stringify(e)).toBe(cause);
+  });
+
+  test("a connection failure tells both readers how to fix unusable settings without disclosing them", async () => {
+    const original = globalThis.fetch;
+    const names = ["NO_PROXY", "no_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NODE_EXTRA_CA_CERTS"];
+    const saved = names.map(name => [name, process.env[name]] as const);
+    let calls = 0;
+    globalThis.fetch = Object.assign(async () => { calls++; throw new Error("private failure"); }, { preconnect() {} });
+    try {
+      for (const name of names) delete process.env[name];
+      process.env.ALL_PROXY = "http://hidden:private@inside.invalid:8123";
+      process.env.NODE_EXTRA_CA_CERTS = import.meta.dir;
+      for (const name of ["ALL_PROXY", "HTTPS_PROXY"]) {
+        if (name === "HTTPS_PROXY") process.env.HTTPS_PROXY = "socks5://hidden:private@inside.invalid:8123";
+        const e = await failure(call("https://example.invalid", { method: "GET", path: "/me", retry: false }));
+        expect(e.data).toEqual({ cause: "reset" });
+        for (const words of [e.hint!, personHint(e, "runs")]) {
+          expect(words).toContain(name);
+          expect(words).toContain(name === "ALL_PROXY" ? "alone" : "SOCKS");
+          expect(words).toContain("NODE_EXTRA_CA_CERTS");
+          expect(words).toContain("folder");
+          expect(words.replace(/\s+/g, " ")).toContain("CA file");
+          expect(words).not.toMatch(/hidden|private|inside|8123/);
+          expect(words).not.toContain(import.meta.dir);
+        }
+      }
+      expect(calls).toBe(2);
+    } finally {
+      globalThis.fetch = original;
+      for (const [name, value] of saved) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
   });
 
   test("a certificate that cannot be checked (a network that inspects HTTPS): tls, the CA is the person's to give, never read again", async () => {
@@ -368,12 +436,28 @@ describe("refusals said plainly", () => {
     }
   });
 
-  test("a kit whose payment was refunded says it is closed by that refund, with no step a person could take and no wait", () => {
+  test("a hold never guesses whether a payment was disputed or refunded", () => {
+    for (const kit_lock of ["disputed", "refund_owed"]) {
+      const e = toError(402, { error: { code: "payment_not_cleared", message: "untrusted words", data: { kit_lock } } }, KIT);
+      expect(e.message).toBe("This kit is on hold.");
+      expect(e.hint).toContain("Do not pay again.");
+      expect(e.hint).toContain("/optimizations/" + RUN);
+      expect(e.message + e.hint).not.toMatch(/untrusted|dispute|refund/);
+    }
+    for (const code of ["account_held", "payment_disputed"]) {
+      const e = toError(403, { error: { code } }, "/check", "POST");
+      expect(e.message + " " + e.hint).toContain("New runs are on hold.");
+      expect(e.hint).toContain("sees why in the console");
+      expect(e.message + e.hint).not.toMatch(/download|top.up|refund|dispute/i);
+    }
+  });
+
+  test("a kit with an amount outstanding says it is on hold, with no payment step and no wait", () => {
     const page = `https://www.rightnowai.co/dashboard/optimizations/${RUN}`;
     const e = toError(402, { error: { code: "payment_not_cleared", data: { kit_lock: "refund_owed" } } }, KIT);
     expect(e.code).toBe("payment_not_cleared");
     expect(e.data).toEqual({ kit_lock: "refund_owed" });
-    expect(e.message).toBe("The kit is closed: a payment that paid for it was refunded.");
+    expect(e.message).toBe("This kit is on hold.");
     expect(e.hint).toBe(`Nothing was downloaded. Do not pay again. Waiting alone will not open it. Check kit access on ${page}.`);
     expect(e.human).toBeUndefined();
     expect(e.next).toBeUndefined();
@@ -383,8 +467,8 @@ describe("refusals said plainly", () => {
   test("a closed kit keeps the original status page without a payment, watch, retry or conflicting date", () => {
     const page = `https://www.rightnowai.co/dashboard/group/optimizations/${RUN}?tab=kit#run-kit`;
     const messages = {
-      disputed: "payment dispute", unpaid: "does not cover", rail_over_threshold: "payment method",
-      never_clears: "cannot clear", refund_owed: "refunded",
+      disputed: "This kit is on hold.", unpaid: "does not cover", rail_over_threshold: "payment method",
+      never_clears: "cannot clear", refund_owed: "This kit is on hold.",
     };
     for (const [lock, reason] of Object.entries(messages)) {
       const data = { kit_lock: lock, opens_utc: "2030-01-01T00:00:00Z", retry_after_s: 10, pay_url: page };
@@ -585,7 +669,8 @@ describe("refusals said plainly", () => {
     expect(order.hint).toContain("rightnow whoami");
     expect(order.hint).toContain("rightnow check");
     expect(order.hint).not.toContain("same command again");
-    expect(order.next?.[0]?.argv).toEqual(["rightnow", "login", "--request", "--json"]);
+    expect(order.next?.[0]?.argv).toEqual(["rightnow", "login", "--new", "--json"]);
+    expect(order.hint).toContain("Start page");
   });
 });
 

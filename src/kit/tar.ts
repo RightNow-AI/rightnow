@@ -106,7 +106,7 @@ export interface Unpacked {
 const PRIVATE: KitModes = { folder: 0o700, file: 0o600, program: 0o700 };
 
 /** One entry of an archive: its name with every header's word on it, and its bytes, which are read before the next one or passed over. */
-interface Member { type: string; name: string; link: string; runs(): boolean; size: number; bytes(chunk: Buffer, each: (part: Buffer) => void): void }
+interface Member { offset: number; type: string; name: string; link: string; runs(): boolean; size: number; bytes(chunk: Buffer, each: (part: Buffer) => void): void }
 
 /** The entries of a tar, in their order: ustar, with pax (`x`, `g`) and GNU long names (`L`, `K`). Nothing is judged here but the headers themselves. */
 function* members(fd: number): Generator<Member> {
@@ -146,7 +146,7 @@ function* members(fd: number): Generator<Member> {
     const ustarName = magic === "ustar" && header[345] !== 0 ? `${text(header, 345, 155)}/${text(header, 0, 100)}` : text(header, 0, 100);
     const size = paxSize ?? own, name = (paxPath ?? longName ?? ustarName).replace(/^(\.\/)+/, ""), start = pos;
     let left = size;
-    yield { type, name: type === "5" ? name.replace(/\/+$/, "") : name, link: paxLink ?? longLink ?? text(header, 157, 100), runs: () => (octal(header, 100, 8, "mode") & 0o100) !== 0, size, bytes(chunk, each) {
+    yield { offset: start - BLOCK, type, name: type === "5" ? name.replace(/\/+$/, "") : name, link: paxLink ?? longLink ?? text(header, 157, 100), runs: () => (octal(header, 100, 8, "mode") & 0o100) !== 0, size, bytes(chunk, each) {
       while (left > 0) {
         const n = Math.min(left, chunk.length);
         read(chunk, n);
@@ -247,17 +247,38 @@ const inside = (name: string): boolean => INSIDE.test(name) && name.split("/").e
  * one. It says how much it wrote. `write` is for tests only, as in unpack.
  */
 export function unpackTree(archive: string, dest: string, most: number, write?: (fd: number, part: Uint8Array) => number): number {
-  try { return tree(archive, dest, most, write); } catch (e) {
+  const entries = checkedTree(archive, dest, most, write);
+  let step = entries.next();
+  while (!step.done) step = entries.next();
+  return step.value;
+}
+
+/** Give the other downloads and the progress line time between batches. A stop also closes the archive. */
+export async function unpackBeside(archive: string, dest: string, most: number, checkpoint: (offset: number) => void, write?: (fd: number, part: Uint8Array) => number): Promise<number> {
+  const entries = checkedTree(archive, dest, most, write);
+  try {
+    for (;;) {
+      const step = entries.next();
+      if (step.done) return step.value;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      checkpoint(step.value);
+    }
+  } finally { entries.return(0); }
+}
+
+function* checkedTree(archive: string, dest: string, most: number, write?: (fd: number, part: Uint8Array) => number): Generator<number, number> {
+  try { return yield* tree(archive, dest, most, write); } catch (e) {
     // This machine's own refusal stays as it is.
     if (e instanceof CliError || diskError(e)) throw e;
     throw bad((e as { code?: unknown } | null)?.code === "EEXIST" ? "it holds a name twice" : "a file of it could not be written");
   }
 }
-function tree(archive: string, dest: string, most: number, write?: (fd: number, part: Uint8Array) => number): number {
+function* tree(archive: string, dest: string, most: number, write?: (fd: number, part: Uint8Array) => number): Generator<number, number> {
   const fd = openSync(archive, "r"), chunk = Buffer.alloc(CHUNK), done = new Set<string>(), links: { name: string; to: string }[] = [];
-  let bytes = 0;
+  let bytes = 0, batch = 0;
   try {
     for (const m of members(fd)) {
+      if (++batch % 64 === 0) yield m.offset;
       if (m.type === "5" && (m.name === "" || m.name === ".")) continue;
       if (!inside(m.name)) throw bad("it holds a path outside of its folder");
       const at = join(dest, m.name);
