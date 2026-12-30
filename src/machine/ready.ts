@@ -12,7 +12,7 @@ import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
 import { freeBytes, hfLocal, hfRoots, type HfLocal, type HfRootFrom, type StatFs } from "./hf.ts";
 import { hostFree } from "../own/road.ts";
 import { IN_WINDOWS, macToday, systemHere, WINDOWS_DRIVE, WSL_ROAD, WSL_UNREAD, WSL_USE } from "../own/able.ts";
-import { DISK_GUIDE, DISK_RULE_GB, gpuNamed, hidesSays, onMacChip, type Check, type Report } from "./doctor.ts";
+import { DISK_GUIDE, DISK_RULE_GB, generalGpuAdvice, gpuNamed, hidesSays, onMacChip, type Check, type Report } from "./doctor.ts";
 
 /**
  * `rightnow doctor --for <org/name>`: is this machine ready to run a kit of that model, read here alone. No network:
@@ -288,6 +288,7 @@ export function readyText(f: ReadyFor): string {
 
 /** The same in one row: where the maker's tool is here and named no GPU. The sentence with its next step stands under the rows. */
 const DRIVER_NOTE: Record<NonNullable<Report["gpu_driver"]>["state"], string> = {
+  no_access: "cannot open the device", compute_unknown: "compute access not known", no_tool: "use not read",
   versions_differ: "driver versions differ", not_running: "its driver does not run", no_right: "this user may not use it", gpu_lost: "the driver lost a GPU", no_answer: "the driver's tool names none",
 };
 
@@ -296,9 +297,12 @@ const DRIVER_NOTE: Record<NonNullable<Report["gpu_driver"]>["state"], string> = 
 export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver" | "gpu_without_driver" | "gpu_driver" | "gpu_tool" | "other_gpus">, row = false): string {
   if (!r.gpu && r.gpu_driver) return DRIVER_NOTE[r.gpu_driver.state];
   if (!r.gpu && r.gpu_tool && r.gpu_tool.state !== "no_answer") return `${r.gpu_tool.name} is here and was not asked`;
-  if (r.gpu_without_driver) return `${r.gpu_without_driver.count}x ${r.gpu_without_driver.maker.toUpperCase()} on PCI`;
+  if (r.gpu_without_driver) {
+    const { count, maker } = r.gpu_without_driver;
+    return `${count}x ${maker === "unknown" ? "accelerator" : generalGpuAdvice(r) ? maker : maker.toUpperCase() + " on PCI"}`;
+  }
   if (!r.gpu && r.gpu_by_driver) return "a driver, but no tool of its maker answers";
-  if (!r.gpu) return r.os === "darwin" ? "no Apple chip read" : "no NVIDIA or AMD GPU read";
+  if (!r.gpu) return r.os === "darwin" ? "no Apple chip read" : "no GPU read";
   if (r.other_gpus) return [{ gpu: r.gpu, gpus: r.gpus }, r.other_gpus].map(({ gpu, gpus }) =>
     `${gpu.vendor} ${gpus ? gpus.filter(g => g.busy).length + " in use" : "use not read"}`).join(", ");
   // A short list names the GPUs in use. More than two read as a count, so 8 busy GPUs stay one short row.
@@ -366,10 +370,11 @@ const OS_NAMES: ReadonlyMap<string, string> = new Map([
 function checkValue(c: Check, r: Report, room: number): string {
   // The name of the first one would stand for all of them. Each has its own line below.
   if (c.id === "gpu" && r.other_gpus && r.gpu) return `${r.gpu.count + r.other_gpus.gpu.count} GPUs`;
-  if (c.id === "gpu" && r.gpu?.mixed) return `${r.gpu.count} GPUs`;
-  if (c.id === "gpu" && r.gpu) {
-    const count = `${r.gpu.count}x `;
-    return count.length + r.gpu.name.length <= room ? `${count}${r.gpu.name}` : `${count}${r.gpu.name.slice(0, Math.max(1, room - count.length - 3))}...`;
+  const card = r.gpu ?? (r.gpu_driver?.state === "compute_unknown" ? r.gpu_by_driver : null);
+  if (c.id === "gpu" && card?.mixed) return `${card.count} GPUs`;
+  if (c.id === "gpu" && card) {
+    const count = `${card.count}x `;
+    return count.length + card.name.length <= room ? `${count}${card.name}` : `${count}${card.name.slice(0, Math.max(1, room - count.length - 3))}...`;
   }
   // A rounded 50 alone cannot distinguish 49.6 from 50.
   if (c.id === "disk" && typeof c.value === "number") {

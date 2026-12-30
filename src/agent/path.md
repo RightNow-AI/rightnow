@@ -92,7 +92,7 @@ Show data.result.best as printed (none: no speeds), the original beside optimize
 
 A kit is a signed folder: what makes this model run faster on these GPUs, its own check, and its start line or the lines for their own program. The model's weights are not in it. KIT_ID is the kit the last run answer names. Ask: "Your kit is ready. May I download it to FOLDER, warm it up and check it on COUNT x GPU? We can check answers beside your running server. Only timing needs idle GPUs. Save your own start command first, and pick the time." Not now: stop and give them data.run_url. Only the download: the `kit pull` line below. After the check, only when data.quick is not true, on its own: "May I send RightNow the report, or do I keep it here? It holds the result, the speeds, and your GPU, driver and engine versions. No prompts, answers, file names or machine names." Without a yes, nothing is sent. With a yes, read the whole step first: only `--post` sends it.
 
-Run `rightnow deploy RUN --expect-kit KIT_ID --no-send --workspace-id ID --json` for steps 8 to 10. It sends no report and starts no server.
+With ordinary sign-in use the matching step in next for data.kit.kit_id or stop. Keep <<--expect-files||expect-files>> if given. For example, `rightnow deploy RUN --expect-kit KIT_ID --no-send --workspace-id ID --json` covers steps 8 to 10. It sends no report and starts no server.
 
 - data.state verifying: wait data.poll_after_s seconds, then run only the returned next. Never repeat deploy to look.
 - needs_model: step 9, then the same line with `--model MODEL_DIR`.

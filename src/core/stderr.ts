@@ -19,7 +19,10 @@ export const onReaderGone = (then: (() => void) | null): void => { told = then; 
 /** For the program's own watch on stdout: whether such a command is at work. It was told. */
 export const readerGone = (): boolean => { told?.(); return told !== null; };
 
-export function writeProgress(data: string | Buffer, done?: () => void): void {
+/** Whether all that was written so far got out. A question whose words reach nobody has no answer. */
+export const reached = (): Promise<boolean> => new Promise(done => writeProgress("", e => done(!e && !lost)));
+
+export function writeProgress(data: string | Buffer, done?: (e?: Error | null) => void): void {
   if (lost) return done?.();
   if (!listening) {
     process.stderr.on("error", failed);
@@ -30,6 +33,6 @@ export function writeProgress(data: string | Buffer, done?: () => void): void {
     else process.stderr.write(data);
   } catch (e) {
     failed(e);
-    done?.();
+    done?.(e as Error);
   }
 }

@@ -1,13 +1,18 @@
 import { posix } from "node:path";
-import { pciMaker } from "./doctor.ts";
-import { amount, checkedSpace, numberRead, type Reads } from "./setup-read.ts";
-import { busKey, type ToolCard } from "./setup-tools.ts";
+import { amount, busKey, checkedName, checkedSpace, namesHere, numberRead, type Reads } from "./setup-read.ts";
+import type { ToolCard } from "./setup-tools.ts";
 
 const PCI = /^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i;
 const NODE = /^(?:card\d+|renderD\d+|accel\d+)$/;
 const pci = "/sys/bus/pci/devices/", platform = "/sys/bus/platform/devices/";
 const drm = "/sys/class/drm/", accel = "/sys/class/accel/";
-const hex = (s: string | null) => s && /^0x[0-9a-f]{4,6}$/i.test(s) ? s.toLowerCase() : null;
+const hex = (s: string | null) => s && /^0x[0-9a-f]{4}$/i.test(s) ? s.toLowerCase() : null;
+const pciClass = (s: string | null) => s && /^0x[0-9a-f]{4,6}$/i.test(s) ? s.toLowerCase() : null;
+const eventClass = (s: string | null) => {
+  const code = /^PCI_CLASS=([a-f0-9]{1,6})$/im.exec(s ?? "")?.[1];
+  return code ? "0x" + code.toLowerCase().padStart(6, "0") : null;
+};
+const acceleratorClass = (code: string | null) => /^0x(?:03|12|0b40)/.test(code ?? "");
 const label = (s: string | null | undefined) => s && /^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}$/.test(s) &&
   !/\d{8}|[a-f0-9]{12}|\d+\.\d+\.\d+\.\d+|^unknown$/i.test(s) ? s : null;
 const speed = (s: string | null) => {
@@ -42,7 +47,12 @@ function blank(source: Device["source"]): Device {
     link: { gt_s: null, width: null, max_gt_s: null, max_width: null, switch: null }, memory_node: null, peers: null };
 }
 
-interface Observation { device: Device; bus: string | null; parent: string | null; bridge: string | null }
+interface Observation {
+  device: Device; bus: string | null; parent: string | null; bridge: string | null;
+  /** Local only. A display or a render node by itself says nothing about compute. */
+  compute?: boolean | null;
+}
+export interface SystemDevices { observations: Observation[]; known: boolean; incomplete?: boolean; timedOut?: boolean }
 
 /** Check a pool before it can supply the card's own figures. A known zero use is valid. */
 function pool(p: Pool, whole: number | null): Pool {
@@ -72,7 +82,7 @@ export function deviceMemory(cards: Device[]) {
 }
 
 /** A board need not have PCI. DRM and the kernel accelerator class also point straight at platform devices. */
-async function discover(f: Reads, entries: string[], boards: string[], classes: string[]): Promise<Site[]> {
+async function discover(f: Reads, entries: string[], boards: string[], classes: string[]) {
   const sites = new Map<string, Site>();
   const add = (at: string, bus: string | null, classCode: string | null) => {
     const key = bus ?? at;
@@ -80,11 +90,13 @@ async function discover(f: Reads, entries: string[], boards: string[], classes: 
     return sites.get(key)!;
   };
   const [codes, attached, nodes] = await Promise.all([
-    Promise.all(entries.filter(n => PCI.test(n)).map(async b => ({ b, code: hex(await f.text(pci + b + "/class")) }))),
+    Promise.all(entries.filter(n => PCI.test(n)).map(async b => ({
+      b, code: pciClass(await f.text(pci + b + "/class")) ?? eventClass(await f.text(pci + b + "/uevent")),
+    }))),
     Promise.all(boards.map(async n => {
       const at = platform + n;
       const [event, dir] = await Promise.all([f.text(at + "/uevent"), f.names(at)]);
-      if (dir?.some(x => x === "drm" || x === "accel") || /^OF_NAME=(gpu|npu|accelerator)$/m.test(event ?? "")) return at;
+      if (dir?.some(x => x === "drm" || x === "accel") || /^(?:OF_NAME=(gpu|npu|accelerator)|DEVNAME=accel\/accel\d+)$/m.test(event ?? "")) return at;
       if (dir?.includes("of_node")) {
         const name = await f.text(at + "/of_node/name");
         if (/^(gpu|npu|accelerator)\0?$/.test(name ?? "")) return at;
@@ -99,7 +111,7 @@ async function discover(f: Reads, entries: string[], boards: string[], classes: 
       return { at, node, path, bus: bus && PCI.test(bus) ? busKey(bus) : null };
     })),
   ]);
-  for (const { b, code } of codes) if (/^0x(?:03|12|0b40)/.test(code ?? "")) add(pci + b, busKey(b), code);
+  for (const { b, code } of codes) if (acceleratorClass(code)) add(pci + b, busKey(b), code);
   for (const at of attached) if (at) add(at, null, null);
   for (const { at, node, path, bus } of nodes) {
     const board = last(path);
@@ -108,15 +120,14 @@ async function discover(f: Reads, entries: string[], boards: string[], classes: 
     const location = bus ? at : board && boards.includes(board) ? platform + board : path?.startsWith("/sys/") ? path : at;
     add(location, bus, null).nodes.push(node);
   }
-  return [...sites.values()];
+  return { sites: [...sites.values()], incomplete: codes.some(c => !c.code) };
 }
 
-async function observe(f: Reads, site: Site, connectors: string[]): Promise<Observation> {
+async function observe(f: Reads, site: Site, connectors: string[], privateNames: string[]): Promise<Observation> {
   const { at, bus } = site, read = (name: string) => f.text(at + "/" + name);
   const d = blank(site.kind);
-  d.pci_class = site.classCode;
   const [vendor, device, event, driver, name, version, real, numa, rate, width, maxRate, maxWidth, physical, vfs, mode,
-    nodes, others, info, pools] = await Promise.all([
+    nodes, others, info, pools, maker, model, treeName, treeMaker, units, code, deviceName, manufacturer, partitions] = await Promise.all([
     read("vendor"), read("device"), read("uevent"), f.link(at + "/driver"), read("product_name"), read("driver/module/version"),
     f.real(at), read("numa_node"), read("current_link_speed"), read("current_link_width"), read("max_link_speed"), read("max_link_width"),
     f.link(at + "/physfn"), read("sriov_numvfs"), read("current_compute_partition"),
@@ -125,12 +136,26 @@ async function observe(f: Reads, site: Site, connectors: string[]): Promise<Obse
       const [size, used] = await Promise.all([read("mem_info_" + kind + "_total"), read("mem_info_" + kind + "_used")]);
       return { kind, total_bytes: numberRead(size), used_bytes: numberRead(used) };
     })),
+    read("vendor_name"), read("of_node/model"), read("of_node/name"), read("of_node/vendor"), read("compute_units"),
+    site.classCode ?? read("class"), read("name"), read("manufacturer"), read("available_compute_partition"),
   ]);
-  d.vendor_id = hex(vendor);
-  d.device_id = hex(device);
-  d.name = label(name) ?? label(/^Model:\s*(.+)$/m.exec(info ?? "")?.[1]);
-  d.driver = label(last(driver) ?? /^DRIVER=(.+)$/m.exec(event ?? "")?.[1]);
-  d.driver_loaded = d.driver || driver || info ? true : event !== null && !f.late ? false : null;
+  const ids = /^PCI_ID=([a-f\d]{4}):([a-f\d]{4})$/im.exec(event ?? "");
+  d.pci_class = pciClass(code) ?? eventClass(event);
+  d.vendor_id = hex(vendor) ?? hex("0x" + ids?.[1]);
+  d.device_id = hex(device) ?? hex("0x" + ids?.[2]);
+  const safe = (s?: string | null) => {
+    const name = checkedName(s?.replace(/\0$/, "") ?? null, privateNames);
+    return name && !/^(none|not[ -]?supported|unavailable)$/i.test(name) ? name : null;
+  };
+  d.maker = (safe(maker) ?? safe(manufacturer) ?? safe(treeMaker) ?? (/^(0x|\d+$)/i.test(vendor ?? "") ? null : safe(vendor)))?.toLowerCase()
+    ?? (d.vendor_id && (site.kind === "pci" || ids) ? "pci:" + d.vendor_id.slice(2) : null);
+  const ofName = /^OF_NAME=(.+)$/m.exec(event ?? "")?.[1];
+  const tree = safe(treeName) ?? safe(ofName);
+  d.name = safe(name) ?? safe(/^Model:\s*(.+)$/m.exec(info ?? "")?.[1]) ?? safe(model) ?? safe(deviceName)
+    ?? (tree && !/^(gpu|npu|accelerator)$/i.test(tree) ? tree : null);
+  const bound = last(driver) ?? /^DRIVER=(.+)$/m.exec(event ?? "")?.[1]?.trim();
+  d.driver = label(bound);
+  d.driver_loaded = bound || info ? true : event !== null && !f.late ? false : null;
   d.driver_version = label(version);
   const vram = pool(pools[0]!, null);
   d.memory_bytes = vram.total_bytes;
@@ -149,31 +174,48 @@ async function observe(f: Reads, site: Site, connectors: string[]): Promise<Obse
   const display = connectors.filter(n => all.includes(n.split("-")[0]!));
   const status = await Promise.all(display.map(n => f.text(drm + n + "/status")));
   d.screen = status.includes("connected") ? true : status.length && status.every(s => s === "disconnected") ? false : null;
-  const files = all.filter(n => !n.startsWith("card")).map(n => n.startsWith("render") ? "dri/" + n : "accel/" + n);
+  const files = new Set(all.filter(n => !n.startsWith("card")).map(n => n.startsWith("render") ? "dri/" + n : "accel/" + n));
   const minor = /^Device Minor:\s*(\d+)$/m.exec(info ?? "")?.[1];
-  if (minor) files.push("nvidia" + minor);
+  if (minor) files.add("nvidia" + minor);
   const dev = /^DEVNAME=([a-zA-Z0-9_/-]+)$/m.exec(event ?? "")?.[1];
-  if (dev && !dev.startsWith("/")) files.push(dev);
-  const reach = await Promise.all(files.map(n => f.reachable(n)));
-  d.reachable = reach.includes(true) ? true : reach.length && reach.every(x => x === false) ? false : null;
-  return { device: d, bus, parent, bridge };
+  if (dev && !dev.startsWith("/")) files.add(dev);
+  const access = await Promise.all([...files].map(async node => ({ node, open: await f.reachable(node) })));
+  const reach = (nodes: typeof access) => nodes.some(n => n.open) ? true : nodes.length && nodes.every(n => n.open === false) ? false : null;
+  // Never borrow access to a primary display node for a different, blocked compute node.
+  const processing = /^0x(?:12|0b40)/.test(d.pci_class ?? "") ||
+    (site.kind === "platform" && [treeName, ofName].some(n => /^(npu|accelerator)\0?$/i.test(n ?? "")));
+  const partition = d.partition_mode && !/^(?:none|disabled|not[ _-]?supported|unsupported|off|0)$/i.test(d.partition_mode)
+    && partitions?.split(/[,\s]+/).includes(d.partition_mode);
+  const compute = access.filter(({ node }) => /^accel\/accel\d+$/.test(node) ||
+    (processing && !/^dri\/card\d+$/.test(node)) ||
+    (/^dri\/renderD\d+$/.test(node) && (partition || (numberRead(units) ?? 0) > 0)));
+  d.reachable = reach(compute.length ? compute : access);
+  const open = bound && compute.length ? d.reachable : null;
+  if (open) { d.name ??= "unknown"; d.maker ??= "unknown"; }
+  return { device: d, bus, parent, bridge, compute: open };
 }
 
-export async function systemDevices(f: Reads) {
+export async function systemDevices(f: Reads): Promise<SystemDevices> {
   const [buses, boards, cards, accelerators] = await Promise.all([f.names(pci), f.names(platform), f.names(drm), f.names(accel)]);
-  const sites = await discover(f, buses ?? [], boards ?? [], [...cards ?? [], ...accelerators ?? []]);
-  const observations = await Promise.all(sites.map(s => observe(f, s, (cards ?? []).filter(n => /^card\d+-/.test(n)))));
-  return { observations, known: [buses, boards, cards, accelerators].some(x => x !== null) };
+  const { sites, incomplete } = await discover(f, buses ?? [], boards ?? [], [...cards ?? [], ...accelerators ?? []]);
+  const privateNames = namesHere(), connectors = (cards ?? []).filter(n => /^card\d+-/.test(n));
+  const observations = await Promise.all(sites.map(s => observe(f, s, connectors, privateNames)));
+  return { observations, known: [buses, boards, cards, accelerators].some(x => x !== null), incomplete, timedOut: f.late };
 }
 
-/** A missing bus can be resolved only for one PCI device and one reading of that same maker. */
+/** Without a bus, join only a single pair with corroborating readings and no contradictions. */
 export function devices(rows: Observation[], tools: ToolCard[]): Device[] {
   const buses = new Map(rows.filter(r => r.bus).map(r => [r.bus!, r.device]));
   const single = rows.length === 1 && tools.length === 1 && rows[0]!.device.source === "pci" ? rows[0]!.device : null;
+  const matches = (d: Device, c: ToolCard) => {
+    const named = d.name && d.name !== "unknown" && c.name !== "unknown";
+    const sized = d.memory_bytes !== null && c.memory !== null;
+    return (named || sized) && (!named || d.name === c.name) && (!sized || d.memory_bytes === c.memory);
+  };
   const system = rows.slice();
   const placed = new Map<ToolCard, Device>();
   for (const card of tools) {
-    let d = card.bus ? buses.get(card.bus) : single && pciMaker(single.vendor_id) === card.maker ? single : undefined;
+    let d = card.bus ? buses.get(card.bus) : single && matches(single, card) ? single : undefined;
     if (!d) {
       d = blank(card.tool ? "tool" : "driver");
       if (system.some(r => !r.bus || !card.bus)) d.unplaced = true;

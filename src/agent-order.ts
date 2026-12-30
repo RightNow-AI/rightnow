@@ -21,7 +21,7 @@ import { usd } from "./core/money.ts";
 import { awayLine, carriesYes, event, fitsAnswer, humanWaitLine, nextLine, nextStep, ownLine, runnable, waitFor, type AgentEvent, type Io, type Next, type PlainPage, type Result } from "./core/output.ts";
 import { checkedWorkspaceId, expectedWorkspace, pinOf, selectedRunModel, SLUG } from "./core/read-workspace.ts";
 import { typedKind } from "./gpu-spelling.ts";
-import { unreadAdvice, type Report } from "./machine/doctor.ts";
+import { generalGpuAdvice, unreadAdvice, type Report } from "./machine/doctor.ts";
 import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { hubName, hubNameLine, sameModel } from "./model-check.ts";
 import { modelsCommand } from "./models/road.ts";
@@ -615,7 +615,7 @@ async function prepareCall(p: Parsed, io: Io, run: Run, model: string, watch: bo
 /** The first call reads this computer before it asks anything. */
 const LOOKS_HERE = "RightNow looks at this computer first. Nothing about it is sent.";
 const theirs = (p: Parsed): boolean => !bool(p, "ours");
-const plainPage = (memory: boolean) => `${memory ? CARD_DIFFERENCE.memory : CARD_DIFFERENCE.type}. The page learns of it from this computer, so name the model there yourself. Press Start only if At most there is no more than the total above.`;
+const plainPage = (page: PlainPage) => `${page.otherMemory ? CARD_DIFFERENCE.memory : page.trial ? ownCommand()!.CHIP_WORDS.describe.text : CARD_DIFFERENCE.type}. The page learns of it from this computer, so name the model there yourself. Press Start only if At most there is no more than the total above.`;
 const PAGE_GONE = "The Start page from before has ended, and no press of Start is known here. If you did press it, say so, and I look at your runs first.";
 const OFFER_GONE = "The original GPU offer is gone. First check the original workspace for a run. Only agree to a fresh preparation if no run started.";
 /** How long the page's own status is asked for before anything on it is made again. */
@@ -658,6 +658,7 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     const wall = container && own?.IN_CONTAINER;
     const noGpu = () => {
       const why = machine.checks?.find(c => c.id === "gpu")?.why ?? unreadAdvice(machine)?.join(" ");
+      if (why && generalGpuAdvice(machine)) return why;
       return ["No GPU was read on this computer.", why && why.replace(/^No GPU was read on this computer\.\s*/, ""),
         "Run the same line on the computer that has it.", RENT_GPU].filter(Boolean).join(" ");
     };
@@ -665,7 +666,8 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     if (machine.own_run) {
       // On a system or a processor that takes no run a GPU would change nothing, and its own line names the right computer.
       const nowhere = ["system_not_open", "wsl_not_open", "processor_not_open"].includes(machine.own_run.reason);
-      const says = [machine.gpu === null && !nowhere && noGpu(), wall,
+      const seen = machine.gpu_driver?.state === "no_tool" && machine.gpu && !machine.gpu.mixed && `Read on this computer: ${machine.gpu.count}x ${machine.gpu.name}.`;
+      const says = [seen, machine.gpu === null && !nowhere && noGpu(), wall,
         machine.own_run.says.replaceAll(hereLine(), lineWords(p)),
         warning && !machine.own_run.says.includes(warning.why) && warning.why].filter(Boolean).join(" ");
       return elsewhere(machine.own_run.reason, says);
@@ -967,7 +969,7 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
   }
   if (state.plain) {
     const { link, revision, kit, connect, fixed, card } = state.plain;
-    page = { command: "prepare", data: c, human: { action: "start_run", link, wait_command: "", say: startPageSay(link, false, revision, kit, plainPage(!!state.plain.otherMemory), connect, "", "", false, fixed, state.code, c.last_start) } };
+    page = { command: "prepare", data: c, human: { action: "start_run", link, wait_command: "", say: startPageSay(link, false, revision, kit, plainPage(state.plain), connect, "", "", false, fixed, state.code, c.last_start) } };
     state.ready = ready(w, d, c, page, lines.watch, state.code, card);
     save();
     return state.ready;

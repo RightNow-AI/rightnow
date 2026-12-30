@@ -1,6 +1,26 @@
 import { constants } from "node:fs";
 import { open, readFile, readdir, readlink, realpath } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { homedir, hostname, userInfo } from "node:os";
+import { basename, join, relative, sep } from "node:path";
+import { homeNames } from "../core/files.ts";
+
+/** Bus keys join two local observations. They are never part of setup, even in JSON. */
+export const busKey = (s: string) => s.toLowerCase().replace(/^0+(?=[0-9a-f]{4}:)/, "");
+
+/** Account names that thousands of computers have. They name nobody, and one of them would hide half of the text. */
+const EVERYBODY = new Set(["root", "admin", "administrator", "user", "ubuntu", "linux", "windows", "home", "localhost", "gpu", "dev", "test"]);
+/** The names of this person and this computer, in lower case. */
+export function namesHere(env: Record<string, string | undefined> = process.env): string[] {
+  const said = (read: () => string | undefined): string => { try { return read() ?? ""; } catch { return ""; } };
+  return [said(() => userInfo().username), said(hostname), env.USER, env.USERNAME, env.LOGNAME, env.HOSTNAME, env.COMPUTERNAME, said(() => basename(homedir())), ...homeNames(env).map(h => basename(h))]
+    .flatMap(n => [n ?? "", (n ?? "").split(".")[0]!]).map(n => n.trim().toLowerCase()).filter(n => n.length > 2 && !EVERYBODY.has(n));
+}
+/** Keep addresses, identifiers and local account names out of device names that may leave this computer. */
+export function checkedName(name: string | null, names: readonly string[]): string | null {
+  if (!name || !/^[A-Za-z0-9][A-Za-z0-9 .()+-]{0,63}$/.test(name)) return null;
+  if (/^unknown$|(?<!\d)\.|\.(?!\d)|\d+\.\d+\.\d+|\d{8}|[a-f\d]{12}|\buser(?:name)?[ -]|\bserial\b/i.test(name)) return null;
+  return names.some(n => name.toLowerCase().includes(n)) ? null : name;
+}
 
 /** Every question shares one deadline. Late replies cannot change the answer or start another read. */
 export class Reads {

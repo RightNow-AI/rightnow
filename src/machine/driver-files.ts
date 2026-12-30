@@ -27,7 +27,7 @@ export interface FilesRow {
   /** Its everyday name, and that of its own runtime. */
   says: string; runtime: string;
   /** The folder that has a folder for each GPU, and the word that tells one from anything else there. */
-  each: string; only?: Place & { is: string };
+  each: string; only?: Place & ({ is: string } | { positive: true });
   /** Of each GPU, in this order: a later one may name an earlier one. The first place that says something is taken. */
   card: Readonly<Record<string, readonly Place[]>>;
   /** Of every program that computes: a file for each GPU, with what it holds there. */
@@ -83,7 +83,10 @@ export function readRow(row: FilesRow, root = ""): FilesRead | null {
   const cards: FilesCard[] = [], programs = row.programs ? foldersIn(root + row.programs.each) : [];
   for (const name of foldersIn(root + row.each)) {
     const words: Record<string, string | null> = { each: `${row.each}/${name}` };
-    if (row.only ? wordAt(root, row.only, words) !== row.only.is : !Object.values(row.card).flat().some(p => p.file.startsWith("{each}/") && textOf(root + filled(p.file, words)!) !== null)) continue;
+    if (row.only) {
+      const value = wordAt(root, row.only, words);
+      if ("is" in row.only ? value !== row.only.is : !numberOf(value)) continue;
+    } else if (!Object.values(row.card).flat().some(p => p.file.startsWith("{each}/") && textOf(root + filled(p.file, words)!) !== null)) continue;
     for (const [word, places] of Object.entries(row.card)) words[word] = first(root, places, words);
     const holds = programs.map(p => numberOf(wordAt(root, { file: row.programs!.file }, { ...words, each: `${row.programs!.each}/${p}` })));
     cards.push({ name: oneName(words.name ?? null), target: words.target ?? null, memory: numberOf(words.memory ?? null) || null, used: numberOf(words.used ?? null), bus: words.bus?.toLowerCase() ?? null, active: holds.some(n => n !== null && n > 0) });

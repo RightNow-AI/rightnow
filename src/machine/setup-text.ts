@@ -1,7 +1,7 @@
 import { marks } from "../core/style.ts";
 import { commandLine, fitHint } from "../core/output.ts";
 import { IN_WINDOWS, macToday, nameOf, systemWord } from "../own/able.ts";
-import { DISK_GUIDE, driverNotice, gpuToolName, onMacChip, ROOT_CHECK } from "./doctor.ts";
+import { DISK_GUIDE, driverNotice, generalGpuAdvice, gpuToolName, onMacChip, ROOT_CHECK } from "./doctor.ts";
 import { LANGUAGES } from "./gpu-languages.ts";
 import { checkNote, fixWords, shownAs } from "./ready.ts";
 import { checkedName, gpuName, namesHere, version } from "./report.ts";
@@ -108,7 +108,8 @@ const modes = new Set(["SPX", "DPX", "TPX", "QPX", "CPX", "MIG"]);
 function sharedCard(c: Card, names: string[]) {
   const tool = gpuToolName(c.tool);
   return {
-    id: c.id, source: c.source, name: gpuName(c.name, c.type, names), maker: checkedName(c.maker, names),
+    id: c.id, source: c.source, name: !tool && c.name === "unknown" ? "unknown" : gpuName(c.name, c.type, names),
+    maker: c.maker && /^(?:pci:[a-f0-9]{4}|unknown)$/.test(c.maker) ? c.maker : checkedName(c.maker, names),
     pci_class: c.pci_class, vendor_id: c.vendor_id, device_id: c.device_id,
     seen: c.seen, driver_loaded: c.driver_loaded, reachable: c.reachable, runtime_works: c.runtime_works, kernel_tried: c.kernel_tried,
     driver: checkedName(c.driver, names), driver_version: version(c.driver_version), runtime_version: version(c.runtime_version),
@@ -170,7 +171,8 @@ export function setupText(look: LocalSetup, intro = "", counts = "", next = setu
     ...(!cards.length ? ["Accelerators " + (s.devices_read ? "none listed" : unknown)] : cardLines(cards)),
   ];
   if (cards.length) {
-    const test = LANGUAGES.some(row => row.on.includes(machine.os)) && cards.some(c => c.reachable !== false && c.driver_loaded !== false);
+    const test = !generalGpuAdvice(machine) && LANGUAGES.some(row => row.on.includes(machine.os))
+      && cards.some(c => c.reachable !== false && c.driver_loaded !== false);
     lines.push(test ? "Seen, not tried: rightnow gpu-test runs a small test on it." : "Seen, not tried.");
   }
   const details: string[] = [];

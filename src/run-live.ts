@@ -761,8 +761,8 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ["as of", !ended && !review && live.updated_at !== null ? utcWords(live.updated_at) : null],
     ["ends by", !ended && !review && !live.agent_work?.kit && live.ends_by !== null ? utcWords(live.ends_by) : null],
     ...(!ended && !review && live.agent_work ? agentRows(live.agent_work, live.target?.at_load ?? said.load ?? null) : []),
-    // The list stays after the end: it says what each version came to. The longer one of all that was tried takes its place.
-    ...(!review && work && !tried && !why?.why?.tried?.length ? versionRows(work, ended) : []),
+    // The list stays after the end: it says what each version came to. The longer one of all that was tried takes its place, unless this one has their speeds.
+    ...(!review && work && ((!tried && !why?.why?.tried?.length) || work.versions?.some(v => v.speed)) ? versionRows(work, ended) : []),
     ...(ended && !review && said.agentGain ? agentGainRows(said.agentGain, said.kitInputs, !!said.answersHeld) : ended && !review && said.kitInputs?.length ? [["inputs", kitInputsSaid(said.kitInputs)] as [string, string]] : []),
     ...(ended && !review && said.answersHeld ? answersHeldRows(said.answersHeld) : []),
     ...(!review && said.reached ? reachedRows(said.reached, ended) : []),

@@ -8,7 +8,8 @@ import { ANSWER_RULES } from "../src/answers.ts";
 import { KIT_PAYMENTS } from "../src/core/money.ts";
 import { HUMAN_ACTIONS, RESULT_SCHEMA, resultHeaderSchema } from "../src/core/output.ts";
 import { LOG_SOURCES, PAGE_MAX } from "../src/logs/logs.ts";
-import { CATALOG_OUTPUTS, OUTCOMES } from "../src/remote.ts";
+import type { DriverSays } from "../src/machine/doctor.ts";
+import { CATALOG_OUTPUTS, OUTCOMES, RUN_KIT_CHECKS } from "../src/remote.ts";
 import { NEED_TOLD, TOLD } from "../src/run-news.ts";
 import { OWN_RUN_ENDS, OWN_RUN_STATES } from "../src/run-own.ts";
 import { USUAL_STEPS } from "../src/run-usual.ts";
@@ -53,13 +54,19 @@ const priceHasKit = { ...yes, description: "Only present when this run's price i
 const noKit = { ...yes, description: "Only present when this build of our engine makes no kit. A new version proven faster gives the whole payment back. A run that is faster by settings alone is charged only if the person gets the settings. Never promise a kit." };
 const number = { type: "number" };
 const count = { type: "integer", minimum: 0 };
+const maker = { ...string, minLength: 1, description: "The maker as read on this computer, a PCI vendor ID or unknown." };
+const driverStates = {
+  versions_differ: true, not_running: true, no_right: true, gpu_lost: true, no_answer: true,
+  no_access: true, compute_unknown: true, no_tool: true,
+} satisfies Record<DriverSays["state"], true>;
 const gpuDriver = {
-  type: "object", additionalProperties: false, required: ["maker", "state"], properties: { maker: { type: "string", enum: ["nvidia"] }, state: { type: "string", enum: ["versions_differ", "not_running", "no_right", "gpu_lost", "no_answer"] } },
-  description: "The maker's tool is here and named no GPU: why, in a closed word. The sentence beside it has the next step for the person.",
+  type: "object", additionalProperties: false, required: ["maker", "state"],
+  properties: { maker, state: { ...string, enum: Object.keys(driverStates) } },
+  description: "What the system or driver reported. An observed device alone cannot confirm access or available capacity.",
 };
 const gpuWithoutDriver = {
   type: "object", additionalProperties: false, required: ["maker", "count"],
-  properties: { maker: { type: "string", enum: ["nvidia", "amd"] }, count: { type: "integer", minimum: 1, maximum: 1024 } },
+  properties: { maker, count: { type: "integer", minimum: 1, maximum: 1024 } },
   description: "Linux saw these devices on PCI but no GPU tool answered. Never use this count for a run.",
 };
 const list = { type: "array" };
@@ -75,7 +82,8 @@ const says = { ...object, required: ["fact", "next"], additionalProperties: fals
 const refusalWords = { says, also: { ...list, items: says, description: "Other reasons for the person, in order." }, also_left_out: count };
 const kitWaits = { ...object, required: ["for", "line"], additionalProperties: false,
   properties: { for: { enum: WAITS }, line: string }, description: "Show the person line. A newer command is still to come. Do not offer an update." };
-const orderWords = { says, kit_waits: kitWaits };
+const orderWords = { says, kit_waits: kitWaits, kit_check: { ...string, enum: RUN_KIT_CHECKS,
+  description: "The check recorded for this kit. An absent value is unknown. A warning takes priority over an earlier pass. Read the run before acting and use only the steps in next with permission." } };
 const versionReason = { ...object, required: ["why", "line"], additionalProperties: false,
   properties: { why: { enum: NO_KIT }, line: string }, description: "Why this version gave no kit. Only with cannot_ship." };
 const liveWords = { ...object, properties: { agent_work: { ...object, properties: {

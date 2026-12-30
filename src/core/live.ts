@@ -114,11 +114,13 @@ const lines: { term: LiveTerminal; says(): boolean; clear(): void; draw(): void 
 const top = (term: LiveTerminal) => lines.findLast(l => l.term === term && l.says());
 /** The questions that are open on a terminal, and what was to be printed there meanwhile. */
 const questions = new Map<LiveTerminal, { open: number; waits: (() => void)[] }>();
+/** What is printed at once goes on at once, also through a printer that lets its own lines wait: a question comes to the screen that way. */
+let atOnceNow = 0;
 
 /** A line that stays, from whoever has no moving line of its own: what moves is erased first and stands below it again. While a question is open it waits for the answer. */
 export function beside(print: () => void, term: LiveTerminal = STDERR): void {
   const asked = questions.get(term);
-  if (asked) return void asked.waits.push(print);
+  if (asked && atOnceNow === 0) return void asked.waits.push(print);
   const up = top(term);
   up?.clear();
   print();
@@ -128,7 +130,8 @@ export function beside(print: () => void, term: LiveTerminal = STDERR): void {
 export function atOnce(print: () => void, term: LiveTerminal = STDERR): void {
   const up = top(term);
   up?.clear();
-  print();
+  atOnceNow++;
+  try { print(); } finally { atOnceNow--; }
   up?.draw();
 }
 

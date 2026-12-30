@@ -43,7 +43,7 @@ They already run the model: if they want their own measurement, measure before a
 Say before you wait: it is paid and goes on without you while this computer stays on and lent, it can take some hours, only they can stop it. <<With a background task: "I tell you when GPU work begins, at a first faster version, and at the end." Without one: ||>>"I cannot speak by myself. RightNow emails you when it ends. Ask me at any time, and I look." Nothing moves: advise no Stop, it can cost them. What our records show as our failure goes back to their balance. Offline, the run can end in minutes. Say data.own_note if present. Follow the wait.<< In a new session: `rightnow run RUN --workspace-id ID --wait --until done --news-exit 0 --json`.|| {{mcp_wait}}>> By data.outcome:
 
 - gpu_started, first_faster: Say only data.say, word for word, then <<run next in the background||make the call in next>>.
-- kit_ready or verified: show the result, then part 5.
+- kit_ready or verified: show the result. Read the same run again before part 5.
 - no_gain: a result. Say data.say and data.report_note word for word, then data.next_step.
 - payment or question: do show_first. Then run human.after_they_pressed.
 - timeout: say data.cancel_note once if present, then <<repeat the same wait.||repeat the same wait within those minutes.>>
@@ -54,12 +54,12 @@ Show data.result.best as printed, the original beside optimized at the same load
 
 ## 5. The kit (steps 7 to 11)
 
-At the run's GPUs ask "May I download your kit to FOLDER, warm it up and check it on COUNT x GPU? Save your start command and pick a time. We can check answers beside your running server. Only timing needs idle GPUs." After their yes use data.kit.kit_id for KIT_ID in `rightnow deploy RUN --expect-kit KIT_ID --no-send --workspace-id ID --json`. For download only use `rightnow kit pull`. By data.state:
+At the run's GPUs ask "May I download your kit to FOLDER, warm it up and check it on COUNT x GPU? Save your start command and pick a time. We can check answers beside your running server. Only timing needs idle GPUs." After their yes use the matching step in next for data.kit.kit_id or stop. Keep <<--expect-files||expect-files>> if given. For example, `rightnow deploy RUN --expect-kit KIT_ID --no-send --workspace-id ID --json`. For download only use `rightnow kit pull`. By data.state:
 
 - verifying: wait data.poll_after_s seconds, then <<run only the line||make only the call>> in next.
 - needs_model: ask for the weights' folder, then add <<`--model MODEL_DIR`||model:MODEL_DIR>>.
 - needs_input: show data.input.says and data.input.form. Follow data.next_step.
-- ready: data.use: no server. Show the change in their code as a diff, with data.way_back. With a yes make it, run the same ten calls again, say both times and how many answers agree: their measurement, not RightNow's result. They decide if it stays. Then data.project_step. data.words: for their engine's start line. Else ask on its own: start it on its port? Only after a typed yes show the start line in data.lines. They run it, never you. Say data.address_note word for word.
+- ready: data.use: no server. Show data.before_use. Follow data.use_step. Show the change as a diff with data.way_back. With a yes make it, run the same ten calls again, say both times and how many answers agree: their measurement, not RightNow's result. They decide if it stays. Then data.project_step. data.words: for their engine's start line. Else ask on its own: start it on its port? Only after a typed yes show the start line in data.lines. They run it, never you. Say data.address_note word for word.
 - not_verified: show data.why and stop. Else read step 8.
 
 End: the run's page, the result, what changed, data.why_note, folders, what is left.

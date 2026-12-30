@@ -1,6 +1,6 @@
 import { current, kitKeyOnly, kitKeySet, type Env, type Session } from "../auth/session.ts";
 import { sleep, whenHere } from "../core/clock.ts";
-import { sameCard } from "./same-card.ts";
+import { describedCard, describedMemory, said, sameCard } from "./same-card.ts";
 import { actionAdvice, answeredNo, upgradeAdvice, proxyStep } from "../api/client.ts";
 import { measuredCopy } from "../converted-copy.ts";
 import { CliError, isWorkspaceMismatch, usage } from "../core/errors.ts";
@@ -186,25 +186,29 @@ const SM = /^sm_([0-9]{2,3})([a-z]?)$/;
 export function gpuFit(order: Pick<AnyManifest["order"], "gpu_vendor" | "gpu_name" | "gpu_count">, m: Report, kitGpu?: string | null, kitMemoryGb?: number | null, linuxAlone = true): { state: State; by: "type" | "name" } {
   // A kit that names its own systems is held to them by runsOn, and here to the card alone.
   if (linuxAlone && m.os !== "linux") return { state: "false", by: "name" };
-  if (m.other_gpus) m = gpuReport(m, order.gpu_vendor);
+  const maker = said(order.gpu_vendor), target = said(kitGpu);
+  if (m.other_gpus && maker) m = gpuReport(m, maker);
   if (!m.gpu) return { state: "unknown", by: "name" };
-  const kit = kitGpu ? SM.exec(kitGpu) : null;
+  const kit = target ? SM.exec(target) : null;
   const here = m.gpu.sm ? SM.exec(m.gpu.sm) : null;
   // Two whole words, both from a driver: the kit's from the GPU that it was measured on, and this one's.
   // A kit whose own driver said none carries a word that stands for that, and then the names decide as on a computer that says none.
-  const word = kitGpu && typeOf({ type: kitGpu }) !== null && m.gpu.type !== undefined ? typeOf(m.gpu) : null;
-  const match = kit && here ? Number(kit[1]) === Number(here[1]) : word !== null ? word === kitGpu : null;
+  const word = target && typeOf({ type: target }) !== null && m.gpu.type !== undefined ? typeOf(m.gpu) : null;
+  const match = kit && here ? Number(kit[1]) === Number(here[1]) : word !== null ? word === target : null;
   const by = match === null ? "name" : "type";
   // Even unlike cards can all report the same target. A different target rules every one of them out.
-  if (match === false || m.gpu.vendor !== order.gpu_vendor || m.gpu.count < order.gpu_count) return { state: "false", by };
+  if (match === false || (maker !== null && m.gpu.vendor !== maker) || m.gpu.count < order.gpu_count) return { state: "false", by };
   if (m.gpu.mixed || (by === "name" && m.gpu.name === "unknown")) return { state: "unknown", by };
-  if (match === null && !sameCard(m.gpu.name, order.gpu_name, m.gpu.vendor)) return { state: "false", by };
+  // With neither a type nor a name that a tool could say, the memory can still rule this GPU out, and only the kit's own check can confirm it.
+  const open = match === null && (maker === null || describedCard(order.gpu_name));
+  if (match === null && !open && !sameCard(m.gpu.name, order.gpu_name, m.gpu.vendor)) return { state: "false", by };
+  kitMemoryGb ??= describedMemory(order.gpu_name);
   if (kitMemoryGb != null) {
     const gb = m.gpu.memory_gb;
     if (gb === null || !Number.isFinite(gb) || gb <= 0) return { state: "unknown", by };
     if (Math.abs(gb - kitMemoryGb) > kitMemoryGb / 10) return { state: "false", by };
   }
-  return { state: "true", by };
+  return { state: open ? "unknown" : "true", by };
 }
 
 /**
@@ -460,7 +464,8 @@ async function onceFree(m: Report, d: KitDeps, o: { read: () => Promise<Report>;
 /** Inspect the runtime named by the opened kit. The installed version still has to match. */
 export async function kitMachine(kit: LocalKit | StepKit, d: KitDeps): Promise<Report> {
   const engine = "step" in kit ? undefined : kit.manifest.order.engine;
-  return gpuReport(await (d.machine ? d.machine(engine) : doctor(undefined, undefined, engine)), kit.manifest.order.gpu_vendor);
+  const report = await (d.machine ? d.machine(engine) : doctor(undefined, undefined, engine)), maker = said(kit.manifest.order.gpu_vendor);
+  return maker ? gpuReport(report, maker) : report;
 }
 
 /** Keep unread selection details on the terminal and all device names out of reports. */

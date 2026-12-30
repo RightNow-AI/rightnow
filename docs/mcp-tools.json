@@ -1,5 +1,5 @@
 {
-  "version": "2.6.41",
+  "version": "2.6.42",
   "default_list": [
     "rightnow_version",
     "rightnow_doctor",
@@ -1769,7 +1769,7 @@
     },
     {
       "name": "rightnow_kit_rollback",
-      "description": "Runs nothing here. Stock engine only. No kit restored or service stopped. Confirm free port and ask separately. Only after explicit approval of these exact kit and model folders, show data.line unchanged for the person's process manager. Never run it yourself. Never substitute data.engine_line. It skips the kit checks.",
+      "description": "Runs nothing here. No data.line? Show only data.next_step. Stock line? Confirm free port and ask separately. Only after explicit approval of these exact kit and model folders, show data.line unchanged for the person's process manager. Never run it yourself. Never substitute data.engine_line. It skips the kit checks.",
       "inputSchema": {
         "type": "object",
         "properties": {

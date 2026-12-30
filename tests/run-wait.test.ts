@@ -2001,23 +2001,28 @@ describe("the run as its page shows it (the detail's live view)", () => {
     }
   });
 
-  test("a verified run whose newest verify measured below, or failed, reads confirmed with its step, never verified or done", async () => {
+  test("a recorded check that needs review takes priority over a previous pass", async () => {
     const id = "run_live005";
     try {
       api.runAnswers.set(id, { state: "verified", kit_state: "ready", step: { code: "check_below", who: "customer", until_utc: null } });
       const r = await cli(["run", id, "--wait", "--until", "done", "--json"]);
       expect(r.code).toBe(0);
       // No command of the kit stands in next, so none is named.
-      expect(r.doc.data).toMatchObject({ outcome: "kit_ready", state: "confirmed", step: { code: "check_below" }, say: "Your kit is ready.",
+      expect(r.doc.data).toMatchObject({ outcome: "kit_ready", state: "confirmed", step: { code: "check_below" }, say: "Read the kit check on the run page.",
         next_step: "Tell the person data.say word for word and show them the result and data.run_url. Then stop." });
       expect(r.doc).not.toHaveProperty("next");
       const t = await runRow(["run", id]);
       expect(t.out).not.toContain("verified");
-      expect(t.out.replace(/\s+/g, " ")).toContain("your last check came out below our measure. Read its numbers on the run page");
-      // The newest verify passed: verified, as RightNow says it.
+      expect(t.out.replace(/\s+/g, " ")).toContain("read the kit check on the run page");
+      expect(t.out).not.toMatch(/below our measure|kit +ready/);
+      // A standing pass needs no warning. Without an exact kit this read offers no download.
       api.runAnswers.set(id, { state: "verified", kit_state: "ready", step: { code: "done", who: "nobody", until_utc: null } });
       const ok = await cli(["run", id, "--wait", "--until", "done", "--json"]);
       expect(ok.doc.data).toMatchObject({ outcome: "verified", state: "verified", say: "Your kit is verified." });
+      expect(ok.doc.next).toBeUndefined();
+      const history = await runRow(["run", id]);
+      expect(history.out).toContain("verified");
+      expect(history.out).not.toMatch(/previously|read the kit check|rightnow (deploy|kit pull)/i);
     } finally {
       api.runAnswers.delete(id);
     }
