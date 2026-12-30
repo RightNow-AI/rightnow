@@ -282,7 +282,7 @@ export const lengthsData = (p: StepPapers): { lengths?: Lengths & { says: string
 export const lengthWords = (p: StepPapers, inputs: readonly JudgedIn[]): string[] => { const l = p.lengths; return [...(p.sizes !== null && inputs.some(i => i.values || i.low !== undefined) ? ["So does a number outside of those we judged it with."] : []),
   ...(l ? [...everyLength(l), TOGETHER, `judged with ${said(l.different)} different lengths, drawn by lot`, ...(l.shorter > 0 ? [`${Math.ceil(Math.round(l.shorter * 1000) / 10)}% of our mix were shorter: the original answers those`] : [])] : [])]; };
 /** The names of the parts of an answer, as the original gives them. Nothing where it names none. */
-export const givesWords = (p: StepPapers): string[] => { const names = (p.outputs ?? []).flatMap(o => o.name === null ? [] : [o.name]); return names.length === 0 ? [] : [names.length > 4 ? `${names.slice(0, 4).join(", ")} and ${names.length - 4} more` : names.join(", ")]; };
+export const givesWords = (p: StepPapers): string[] => { const names = (p.outputs ?? []).flatMap(o => o.name === null ? [] : [o.name]); return names.length === 0 ? [] : ["Original fields (the kit gives a plain tuple from out[0])", names.length > 4 ? `${names.slice(0, 4).join(", ")} and ${names.length - 4} more` : names.join(", ")]; };
 export const restartWords = (r: Restart | undefined): string[] => r ? [`first answer after a start: ${said(r.kit)} s, the original's ${said(r.original)} s`] : [];
 const pythonValue = (c: Called) => typeof c.value === "boolean" ? c.value ? "True" : "False" : c.value ?? c.name;
 /** How the model is called: in the original's own words where the kit says them. */

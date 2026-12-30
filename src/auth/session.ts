@@ -1126,7 +1126,7 @@ export async function authed<T>(s: Session, c: Omit<Call, "token">, go?: () => v
     if (e.code === "insufficient_scope" && typeof e.data?.order_id === "string") throw e;
     // A token without ordering scope needs different advice from a signed-out session.
     if (s.fixed && e.code === "insufficient_scope") {
-      throw new CliError("insufficient_scope", "RIGHTNOW_TOKEN may not ask RightNow for an optimization.", "auth", "Leave this shell unchanged. Only with approval, use a separate terminal without RIGHTNOW_TOKEN for `rightnow login --request --json`. Confirm the workspace with `rightnow whoami --json` and review a fresh `rightnow check` before a new run. Never replay the old submission.",
+      throw new CliError("insufficient_scope", "RIGHTNOW_TOKEN may not ask RightNow for an optimization.", "auth", "Leave this shell unchanged. Only with approval, use a separate terminal without RIGHTNOW_TOKEN for `rightnow login --new --json`. Confirm the workspace with `rightnow whoami --json` and review a fresh `rightnow check` before a new run. A person orders on the Start page. Never replay the old submission.",
         e.data ? { data: e.data } : {});
     }
     if (s.fixed) throw fixedRefused(e.code === "token_expired" || e.code === "forbidden" ? e.code : "signed_out");

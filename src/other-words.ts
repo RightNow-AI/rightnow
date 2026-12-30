@@ -78,7 +78,7 @@ const MEANINGS: readonly Meaning[] = [
   // A run.
   command(["ls", "list", "status", "ps", "history", "job", "jobs", "queue"], "runs", true),
   command(["waitlist", "waiting"], "place", true),
-  { words: ["show", "result", "results", "report", "gain"], command: "run", lines: [{ says: "Where a run stands, and its result", run: "run RUN_ID" }], next: { words: ["run"], run: true } },
+  { words: ["show", "result", "results", "gain"], command: "run", lines: [{ says: "Where a run stands, and its result", run: "run RUN_ID" }], next: { words: ["run"], run: true } },
   { words: ["watch", "wait", "progress"], command: "run", lines: [{ says: "Follow a run to its end", run: "run RUN_ID --watch", agent: "run RUN_ID --wait --until done" }],
     next: { words: ["run"], run: true, flags: { wait: true, until: "done" } } },
   { words: ["follow", "tail", "stream"], command: "logs", lines: [{ says: "What a run does now", run: "logs RUN_ID --follow" }], next: { words: ["logs"], run: true } },
@@ -112,7 +112,7 @@ const MEANINGS: readonly Meaning[] = [
   command(["info", "system", "health", "diagnose"], "doctor", true),
   command(["benchmark", "benchmarks", "measure", "perf", "speed", "latency"], "bench"),
   { words: ["env", "environment", "variables", "vars", "settings"], lines: [{ says: "What you can set in your shell", run: "help environment" }] },
-  { words: ["changelog", "changes", "releases", "release-notes", "whatsnew", "news"], none: "There is no list of changes here.", lines: [{ says: "The version that you have", run: "version" }], next: { words: ["version"] } },
+  command(["changes", "releases", "release-notes", "whatsnew", "news"], "changelog", true),
   { words: ["self-uninstall", "leave", "offboard"], lines: [{ says: MEANT, run: "uninstall" }], command: "uninstall", next: { words: ["uninstall"], flags: { "dry-run": true } } },
 
   // Pages.

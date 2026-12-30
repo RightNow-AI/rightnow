@@ -11,6 +11,7 @@ import { ERRORS } from "../src/core/codes.ts";
 import { toError } from "../src/api/client.ts";
 import { marks } from "../src/core/style.ts";
 import { deploy as deployOn, SENDS_WHAT, type DeploySteps } from "../src/kit/deploy.ts";
+import { lostDelivery } from "../src/kit/verification-post.ts";
 import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
 import { writeHome } from "../src/kit/home.ts";
 import { gpuGuard, unreadHint } from "../src/kit/local.ts";
@@ -467,10 +468,13 @@ describe("rightnow deploy", () => {
     // Under --json: ok false, exit 8, not safe to run again unchanged.
     const doc = errorBody("deploy", e) as { ok: boolean; error: { exit: number; retry_safe: boolean } };
     expect([doc.ok, doc.error.exit, doc.error.retry_safe]).toEqual([false, 8, false]);
-    // With this machine's own type in --gpu, the same kit comes back: the line on the machine with the kit's GPU is the
-    // same, with no --gpu that names another GPU than the one it runs on.
-    const typed = (await deploy({ id: RUN, dir: kitFolder("f"), gpu: "h100", io }, s.steps).catch((x) => x)) as CliError;
-    expect([typed.code, typed.hint]).toEqual(["kit_does_not_fit", e.hint]);
+    // A different requested GPU fails the signed selection before the fit check.
+    const typed = (await deploy({ id: RUN, dir: kitFolder("f"), gpu: "another", io }, s.steps).catch((x) => x)) as CliError;
+    expect([typed.code, typed.exit, typed.next]).toEqual(["kit_not_offered", "refused", undefined]);
+    expect(typed.hint).toBe(`Nothing was started. Check the GPU type with rightnow kit check ${shellQuote(kitFolder("f"))}.`);
+    const matched = (await deploy({ id: RUN, dir: kitFolder("f"), gpu: order.gpu_name.toLowerCase().replaceAll(" ", "-"), io }, s.steps).catch((x) => x)) as CliError;
+    expect([matched.code, matched.exit]).toEqual(["kit_does_not_fit", "machine"]);
+    expect(s.calls).toEqual(["check", "check", "check"]);
   });
 
   test("a kit made for another engine: kit_does_not_fit, and the hint names the engine to install, then the same line", async () => {
@@ -550,7 +554,8 @@ describe("rightnow deploy", () => {
     const shut = toError(402, { error: { code: "payment_not_cleared", data: { kit_lock: "disputed" } } }, `/optimizations/${RUN}/kit`);
     const e = (await deploy({ id: RUN, dir, io }, steps({ pull: async () => { throw shut; } }).steps).catch((x) => x)) as CliError;
     expect(e.hint).toBe(shut.hint);
-    expect(e.message).toBe("This kit is locked because of a payment dispute.");
+    expect(e.message).toBe("This kit is on hold.");
+    expect(e.hint).toContain("Do not pay again.");
     expect(e.data).toEqual({ kit_lock: "disputed" });
     expect(e.next).toBeUndefined();
     expect(errorBody("deploy", e)).toEqual(errorBody("deploy", shut));
@@ -910,18 +915,30 @@ describe("deploy reads the kept verify whole (U2, U4, U9, row 4)", () => {
     }
   });
 
-  test("a background report without a reply offers a run read instead of another send", async () => {
+  test("a lost report on --no-send keeps its delay without offering a run read or a new verify", async () => {
+    const s = steps({ verifyLast: async () => { throw lostDelivery(RUN, 12); } });
+    const e = await deploy({ id: RUN, dir: kitFolder("lost-local"), io, noSend: true }, s.steps).catch(x => x);
+    expect(e).toBeInstanceOf(CliError);
+    const doc = errorBody("deploy", e);
+    expect(doc).toMatchObject({ ok: false, error: { code: "answer_lost", retry_safe: false, data: { post_unconfirmed: true, retry_after_s: 12 } } });
+    expect(doc.next).toBeUndefined();
+    expect(e.hint).not.toContain("rightnow run");
+    expect(s.calls).toEqual(["check"]);
+  });
+
+  test("a background report without a reply offers a run read only with --post, never another send", async () => {
     const dir = kitFolder("unconfirmed-post");
-    for (const noSend of [true, false]) for (const verdict of ["verified", "failed"]) {
+    for (const flags of [{ noSend: true }, { noSend: false }, { post: true }]) for (const verdict of ["verified", "failed"]) {
       const s = kept({ run_id: RUN, kit_dir: dir, verified_folder: "/models/m", sha256: "a".repeat(64),
         program: { verdict }, posted: false, post_unconfirmed: true, retry_after_s: 12 });
-      const r = await deploy({ id: RUN, dir, io, noSend }, s.steps);
+      const r = await deploy({ id: RUN, dir, io, ...flags }, s.steps);
       expect(r.data).toMatchObject({ state: verdict === "verified" ? "ready" : "not_verified",
         posted: false, post_unconfirmed: true, retry_after_s: 12 });
       expect(r.text).toContain("may already have received");
       expect(r.text).toContain("12 s");
       expect(r.text).not.toMatch(/--post|Nothing was sent|numbers were not sent/);
-      expect(r.next).toMatchObject([{ tool: "rightnow_run", arguments: { id: RUN } }]);
+      if (!flags.post) expect(r.next).toBeUndefined();
+      else expect(r.next).toMatchObject([{ tool: "rightnow_run", arguments: { id: RUN } }]);
     }
   });
 

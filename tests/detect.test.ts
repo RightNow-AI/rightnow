@@ -520,7 +520,7 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
     expect(tools.find((t) => t.name === "rightnow_detect")!.annotations.readOnlyHint).toBe(true);
     // It reads from the engine's address, so its words say what it never sends, and to whom: RightNow.
     const said = (tools.find((t) => t.name === "rightnow_detect") as unknown as { description: string }).description;
-    expect(said).toContain("Reads only, and sends nothing to RightNow.");
+    expect(said).toContain("Read engine and GPUs. This sends nothing to RightNow.");
     expect(said).toContain("data.served_name");
     expect(said).toContain("revision");
     expect(said).not.toMatch(/sends nothing\./);

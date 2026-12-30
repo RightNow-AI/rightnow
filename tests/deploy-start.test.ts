@@ -3,6 +3,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { readGpus } from "../src/machine/doctor.ts";
+import { reserveGpus } from "../src/kit/local.ts";
 import { agentAbove } from "../src/core/agent.ts";
 import { bool, parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
@@ -108,6 +110,13 @@ describe("after the start, while the kit deploy started still runs", () => {
     ...steps(),
     check: async () => ok({ run_id: RUN, order, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm: false, machine_gpus: machineGpus }),
     verifyLast: async () => ok({ run_id: RUN, program: { verdict: "verified" }, posted: true, verdict: "verified" }),
+  });
+
+  test("the final guard gets the maker from the signed order", async () => {
+    const seen: (string | undefined)[] = [];
+    const s = system({ guardGpus: async (_need, _again, _allow, vendor) => { seen.push(vendor); } });
+    await deploy({ id: RUN, dir: kit("second-driver"), io: shell, start: true, yes: true }, on(1), s.sys);
+    expect(seen).toEqual([order.gpu_vendor]);
   });
 
   test("a selection unconfirmed at the Serve preview withholds a deployment even after a successful read", async () => {
@@ -591,7 +600,8 @@ describe("deploy --start --yes", () => {
       const changed = steps(o);
       const live: DeploySteps = { ...st, check: async (...a) => (++n > 1 ? changed.check(...a) : st.check(...a)), verifyLast: async (...a) => (n > 1 ? changed.verifyLast(...a) : st.verifyLast(...a)) };
       const e = await refused(deploy({ id: RUN, dir: kit(`e-${Object.keys(o)[0]}`), io: shell, start: true, yes: true }, live, s.sys));
-      expect(e.code, JSON.stringify(o)).toBe("start_refused");
+      expect([e.code, e.exit], JSON.stringify(o)).toEqual(["start_refused", "refused"]);
+      expect(s.calls.reserved).toEqual([]);
       expect(s.calls.spawn).toEqual([]);
     }
   });
@@ -799,9 +809,16 @@ describe("deploy --start reads the kit's own health address and the kept verify 
         const e = await refused(start);
         expect(e).toMatchObject({ code: "start_refused", exit: "refused" });
         expect(e.hint ?? "").not.toMatch(/kit serve|--start/);
-        // One local read of the same folders. Nothing that measures, sends or starts.
-        expect(e.next).toHaveLength(1);
-        expect(e.next![0]!.arguments).toEqual({ dir, model, ...(e.next![0]!.tool === "rightnow_kit_check" ? {} : { last: true }) });
+        if (change === "run" || change === "kit") {
+          // A changed selection must not direct the caller back into this folder.
+          expect(e.next).toBeUndefined();
+          expect(e.data).toMatchObject(change === "run" ? { run: RUN, kit_run: "run_other99" } :
+            { expected_kit: "abcdef12", found_kit: "87654321", found_in: "folder" });
+        } else {
+          // One local read of the same folders. Nothing that measures, sends or starts.
+          expect(e.next).toHaveLength(1);
+          expect(e.next![0]!.arguments).toEqual({ dir, model, ...(e.next![0]!.tool === "rightnow_kit_check" ? {} : { last: true }) });
+        }
         if (["fit", "unread", "saved-unread"].includes(change)) {
           expect(e.hint).toContain(change === "fit" ? "engine differs" : "could not confirm the installed engine version");
           expect(e.hint).toContain("This kit needs vllm 0.11.0.");
@@ -1076,6 +1093,32 @@ describe("from verified to serving: root inside a container, the health address,
     const busy = system({ guardGpus: () => { throw new CliError("gpu_busy", "A GPU on this machine is in use (it may be serving), so the kit's engine was not started.", "machine", "x"); } });
     expect((await refused(start(busy.sys))).code).toBe("gpu_busy");
     expect(busy.calls.spawn).toHaveLength(0);
+  });
+
+  test("deploy starts the engine with the driver's order for a numbered GPU on a mixed machine", async () => {
+    let seen: Record<string, string> | undefined;
+    const host = await readGpus(args => ({ ok: true, out: args[1]?.startsWith("--query-gpu=") ? "A, 8192, 1, 0, GPU-a, 0, 8.6, 0000:02:00.0\nB, 8192, 1, 1, GPU-b, 0, 8.6, 0000:01:00.0" : "" }), "linux");
+    const s = system({
+      guardGpus: async () => host,
+      serveEnv: async () => ({ HOME: root, MODEL: "/models/m", CUDA_VISIBLE_DEVICES: "1" }),
+      spawnDetached: (_, o) => { seen = o.env; return 4242; },
+      answers: async () => true, sleep: async () => {},
+    });
+    await reserveGpus(host, { HOME: root, CUDA_VISIBLE_DEVICES: "1" }, () => start(s.sys));
+    expect(seen).toEqual({ HOME: root, MODEL: "/models/m", CUDA_VISIBLE_DEVICES: "1", CUDA_DEVICE_ORDER: "PCI_BUS_ID" });
+    expect(await reserveGpus(host, { HOME: root }, async () => true)).toBe(true);
+  });
+
+  test("a replacement at the same number during preparation cannot inherit the check", async () => {
+    let calls = 0;
+    const s = system({
+      guardGpus: () => readGpus(args => ({ ok: true, out: args[1]?.startsWith("--query-gpu=")
+        ? `Twin, 8192, 1, 0, GPU-${++calls}, 0, 8.6, 0000:01:00.0` : "" }), "linux"),
+      serveEnv: async () => ({ HOME: root, MODEL: "/models/m", CUDA_VISIBLE_DEVICES: "0" }),
+    });
+    expect((await refused(start(s.sys))).code).toBe("start_refused");
+    expect(s.calls.spawn).toHaveLength(0);
+    expect(calls).toBe(2);
   });
 
   test("the only GPU here serves: needs_free_gpu, the person's step to stop what serves, the same start line, and nothing is spawned or recorded", async () => {

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { RELEASE_KIT_KEYS, RELEASE_WORK_KEYS } from "../scripts/release-check.ts";
 import { binaryName, TARGETS } from "../scripts/targets.ts";
 import { SSH_SIG_FILE, sshSign } from "../scripts/ssh-signature.ts";
+import { firstRelease, RELEASE_FILE, RELEASE_SIG, releaseMessage } from "../src/core/release.ts";
 
 /** An ELF64 file with one PT_INTERP and, when `needs` is not empty, a version-needs section on libc.so.6. */
 export function fakeElf(machine: number, interp: string, needs: string[]): Buffer {
@@ -99,7 +100,7 @@ for (const [target, bytes] of Object.entries(BINARIES)) {
  * A signed release of `version` in `dir`: every platform's fake binary, the notices, SHA256SUMS and its signature, and
  * `extra` files (such as the agent guide or the bill of materials) written and listed after them.
  */
-export function fakeRelease(dir: string, version: string, extra: Readonly<Record<string, string | Uint8Array>> = {}, pins?: Record<string, string>): { installer: string } {
+export function fakeRelease(dir: string, version: string, extra: Readonly<Record<string, string | Uint8Array>> = {}, pins?: Record<string, string>, announce = false): { installer: string } {
   const key = generateKeyPairSync("ed25519");
   const pem = key.publicKey.export({ type: "spki", format: "pem" }).toString().trimEnd();
   const der = key.publicKey.export({ type: "spki", format: "der" });
@@ -114,6 +115,11 @@ export function fakeRelease(dir: string, version: string, extra: Readonly<Record
     return `${createHash("sha256").update(text).digest("hex")}  ${f}`;
   }));
   const sums = Buffer.from(lines.join("\n") + "\n");
+  if (announce) {
+    const announcement = firstRelease(version);
+    writeFileSync(join(dir, RELEASE_FILE), announcement);
+    writeFileSync(join(dir, RELEASE_SIG), sign(null, releaseMessage(announcement, sums), key.privateKey));
+  }
   writeFileSync(join(dir, "SHA256SUMS"), sums);
   writeFileSync(join(dir, "SHA256SUMS.sig"), sign(null, sums, key.privateKey));
   writeFileSync(join(dir, SSH_SIG_FILE), sshSign(sums, key.privateKey));

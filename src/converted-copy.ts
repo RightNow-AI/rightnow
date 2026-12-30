@@ -83,5 +83,5 @@ export function copyOffered(r: Result): ConvertedCopy | undefined {
 
 export const recordCopy = (commit: string) => `Record the call again with the converted copy's commit ${commit}.`;
 /** That recording, in the place of the one of the other commit. It carries both commits, or the check after it would leave out that the model is a copy. */
-export const recordCopyStep = (model: string, copy: CopyCommits, path: string, whose: "theirs" | "example"): Next =>
-  nextStep(["models"], { name: "model", value: `${model}@${copy.copy_commit}` }, { new: path, program: whose, force: true, "converted-copy-of": copy.model_commit });
+export const recordCopyStep = (model: string, copy: CopyCommits, path: string, whose: "theirs" | "example", choices?: string): Next =>
+  nextStep(["models"], { name: "model", value: `${model}@${copy.copy_commit}` }, { new: path, program: whose, force: true, "converted-copy-of": copy.model_commit, "check-with": choices });

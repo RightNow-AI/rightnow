@@ -88,7 +88,7 @@ const times = (screen: string, line: string): number => screen.split(line).lengt
 const stop = (args: string[], extra: Record<string, string> = {}) => inTerminal(["stop", ...args], "y\r", extra);
 
 /** The one hint of a refused end, a stop's and a withdraw's alike: it names no command line. */
-const END_HINT = "Nothing was sent. Only the person ends a run, on its run page. Before it is paid, they can also withdraw it there.";
+const END_HINT = "No change was requested. Only the person ends a run, on its run page. Before it is paid, they can also withdraw it there.";
 
 /** What an MCP host gets for a tool call, the way the server runs one. */
 async function overMcp(words: string[]): Promise<{ isError: boolean; structuredContent: Doc }> {
@@ -124,7 +124,7 @@ describe("rightnow stop", () => {
     expect(r.screen).not.toContain("[y/N]");
     expect(r.doc.ok).toBe(false);
     expect(r.doc.error?.code).toBe("end_needs_person");
-    expect(r.doc.error?.message).toBe("A run is stopped on its run page only, so nothing was sent.");
+    expect(r.doc.error?.message).toBe("A run is stopped on its run page only. No stop request was sent.");
     expect(r.doc.error?.hint).toBe(END_HINT);
     expect(r.doc.human).toMatchObject({ action: "end_run", run: ID, link: PAGE });
     expect(r.doc.human?.say).toContain("Press Stop run on the run's page");
@@ -135,7 +135,7 @@ describe("rightnow stop", () => {
     const t = await stop([ID]);
     expect(t.code).toBe(3);
     expect(t.screen).not.toContain("[y/N]");
-    expect(t.screen).toContain("A run is stopped on its run page only, so nothing was sent.");
+    expect(t.screen.replace(/\s+/g, " ")).toContain("A run is stopped on its run page only. No stop request was sent.");
     expect(t.screen.replace(/\s+/g, " ")).toContain("To end it now, press Stop run. This cannot be undone.");
     expect(t.screen).not.toMatch(/withdraw/i);
     expect(times(t.screen, PAGE)).toBeGreaterThanOrEqual(1);
@@ -241,6 +241,30 @@ describe("rightnow stop", () => {
     }
   }, 120_000);
 
+  test("withdraw names the checked workspace and unpaid run before asking, or gives the page if the read fails", async () => {
+    forAct("withdraw");
+    api.seen.length = 0;
+    try {
+      for (const slug of ["studio", undefined]) {
+        api.meSlug = slug;
+        const { screen } = await inTerminal(["withdraw", ID], "n\r");
+        expect(screen).toContain("[y/N]");
+        const before = screen.split("[y/N]")[0]!;
+        expect(before).toContain(slug ? "Workspace: studio" : "API workspace ID: ws_test01");
+        expect(before).toContain("Nothing was paid or started.");
+      }
+      expect(sent()).toEqual([]);
+    } finally { api.meSlug = undefined; }
+    const front = await endFront("unreadable");
+    try {
+      const r = await inTerminal(["withdraw", ID], "y\r", { RIGHTNOW_API_URL: front.url });
+      expect(r.code).toBe(3);
+      expect(r.screen).toContain(PAGE);
+      expect(r.screen).not.toMatch(/\[y\/N\]|Nothing was paid/);
+      expect(front.posts()).toBe(0);
+    } finally { front.stop(); }
+  }, 60_000);
+
   test("--json in a terminal never asks: withdraw and stop show no question, hand over the run page, and send nothing", async () => {
     // withdraw reads the order before its question: this one waits on its payment, so without --json the question comes.
     // --json means a program reads the answer: a question there reads as a hang, and a program in a pseudo-terminal
@@ -283,14 +307,14 @@ describe("rightnow stop", () => {
       const text = await cli({ RIGHTNOW_TOKEN: TOKEN }, [act, ID]);
       expect(text.code, act).toBe(3);
       expect(text.out, act).toBe("");
-      expect(text.err, act).toContain("Nothing was sent.");
+      expect(text.err, act).toContain("No change was requested.");
       expect(text.err, act).toContain(PAGE);
       // On Windows a pipe is what Git Bash's own window gives a person: a withdraw tells them where the question can be
       // asked. A stop asks no question anywhere, so it reads the code's own sentence, as every refusal elsewhere does.
       // Neither names a command line.
       const said = text.err.replace(/\s+/g, " ");
       if (process.platform === "win32" && act === "withdraw") expect(said, act).toContain("Git Bash's own window gives rightnow no terminal to ask you in: use Windows Terminal, or end the run on its page.");
-      else expect(said, act).toContain("Nothing was sent. End the run yourself on its page, if you want it ended. Before it is paid, you can also withdraw it by answering y in your own terminal.");
+      else expect(said, act).toContain("No change was requested. End the run yourself on its page, if you want it ended. Before it is paid, you can also withdraw it by answering y in your own terminal.");
       // Neither reads as the other act.
       expect(said, act).not.toContain("Stop the run yourself");
       for (const line of ["rightnow stop", "rightnow withdraw", "--yes"]) expect(text.err, `${act}: ${line}`).not.toContain(line);
@@ -326,7 +350,7 @@ describe("rightnow stop", () => {
     api.seen.length = 0;
     const person = await inTerminal(["withdraw", ID], "y\r", { TERM_PROGRAM: "vscode" });
     expect(person.code).toBe(3);
-    expect(person.screen.replace(/\s+/g, " ")).toContain("Nothing was sent. This terminal is inside an editor or a coding agent, so it does not end a run.");
+    expect(person.screen.replace(/\s+/g, " ")).toContain("No change was requested. This terminal is inside an editor or a coding agent, so it does not end a run.");
     expect(person.screen.replace(/\s+/g, " ")).toContain("To prevent it from starting, press Withdraw. This cannot be undone.");
     expect(person.screen).toContain(PAGE);
     expect(person.screen).not.toContain("your own terminal");
@@ -341,7 +365,7 @@ describe("rightnow stop", () => {
     forAct("stop");
     const stopped = await inTerminal(["stop", ID], "y\r", { TERM_PROGRAM: "vscode" });
     expect(stopped.code).toBe(3);
-    expect(stopped.screen).toContain("A run is stopped on its run page only, so nothing was sent.");
+    expect(stopped.screen.replace(/\s+/g, " ")).toContain("A run is stopped on its run page only. No stop request was sent.");
     expect(stopped.screen).toContain(PAGE);
     expect(stopped.screen).not.toContain("[y/N]");
     expect(sent()).toEqual([]);
@@ -614,8 +638,8 @@ describe("a sign-in that may not stop or withdraw (S3)", () => {
  * then the connection ends. `empty`: a 200 with no body, as a middlebox makes. `proxy503`: a proxy's own 503 page after
  * it passed the request on.
  */
-async function endFront(how: "cut" | "empty" | "proxy503", workspaceId: string | null = "ws_test01", known = true): Promise<{ url: string; posts: () => number; stop: () => void }> {
-  let posts = 0;
+async function endFront(how: "cut" | "empty" | "proxy503" | "unreadable", workspaceId: string | null = "ws_test01", known = true, afterYes = workspaceId): Promise<{ url: string; posts: () => number; stop: () => void }> {
+  let posts = 0, identities = 0;
   const open = new Set<Socket>();
   const server = createServer((s) => {
     open.add(s);
@@ -627,12 +651,16 @@ async function endFront(how: "cut" | "empty" | "proxy503", workspaceId: string |
       head += d.toString("latin1");
       if (!head.includes("\r\n\r\n")) return;
       if (head.startsWith("GET /me ")) {
-        const me = JSON.stringify({ workspace: { id: workspaceId, name: "Test", slug: "sample" }, scope: "optimizations optimizations:request" });
+        const me = JSON.stringify({ workspace: { id: identities++ ? afterYes : workspaceId, name: "Test", slug: "sample" }, scope: "optimizations optimizations:request" });
         s.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${me.length}\r\nConnection: close\r\n\r\n${me}`);
         return;
       }
       // The read a withdraw's question makes first: the run waits for its payment, unless this RightNow knows no such run.
       if (known && head.startsWith(`GET /optimizations/${ID} `)) {
+        if (how === "unreadable") {
+          s.end("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+          return;
+        }
         const run = JSON.stringify({ id: ID, state: "waiting", waiting_on: "payment" });
         s.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${run.length}\r\nConnection: close\r\n\r\n${run}`);
         return;
@@ -693,13 +721,23 @@ describe("a withdraw whose answer did not come back whole", () => {
         expect(r.code).toBe(4);
         expect(r.screen).toContain("sign-in changed");
         expect(r.screen.includes("[y/N]")).toBe(boundary === action);
-        const steps = ["/me", detail, "/optimizations", action];
+        const steps = ["/me", detail, "/optimizations", "/me", action];
         expect(seen).toEqual(steps.slice(0, steps.indexOf(boundary) + 1));
       } finally {
         local.stop(true);
       }
     }
   }, 60_000);
+
+  test("a changed workspace at the final yes sends no withdrawal", async () => {
+    const front = await endFront("empty", "ws_original", true, "ws_other");
+    try {
+      const r = await inTerminal(["withdraw", ID, "--workspace-id", "ws_original"], "y\r", { RIGHTNOW_API_URL: front.url });
+      expect(r.screen).toContain("[y/N]");
+      expect(r.code).toBe(4);
+      expect(front.posts()).toBe(0);
+    } finally { front.stop(); }
+  });
 
   test("a terminal withdrawal checks the original API ID even for the same workspace slug", async () => {
     for (const observed of ["ws_other", null, "invalid id", "ws_original"]) {

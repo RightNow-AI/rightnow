@@ -33,10 +33,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.39'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.39
+#   $env:RIGHTNOW_VERSION = '2.6.41'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.41
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.39" or "v2.6.39".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.41" or "v2.6.41".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -162,7 +162,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$MAX_SMALL = 1MB
 	$MAX_BINARY = 512MB
 	# The free space an install takes, in MB, for the one sentence that says a disk is full. The release names no
-	# sizes, so this is a constant: the Windows build of 2.6.39 is 88 MB, plus a little room to grow (install.sh: NEEDED_MB).
+	# sizes, so the estimate allows 88 MB for the Windows build plus a little room to grow (install.sh: NEEDED_MB).
 	$NEEDED_MB = 95
 	# The same with the packed program lying beside the opened one for a moment.
 	$PACKED_NEEDED_MB = 140
@@ -173,7 +173,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.39'
+	$MIN_RELEASE = '2.6.41'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -726,12 +726,19 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		$info.RedirectStandardInput = $true
 		$info.CreateNoWindow = $true
 		$bunKept = @{}
-		foreach ($bunName in @('BUN_OPTIONS', 'BUN_BE_BUN')) {
+		foreach ($bunName in @('BUN_OPTIONS', 'BUN_BE_BUN', 'RIGHTNOW_INSTALL_COPY')) {
 			$bunValue = [Environment]::GetEnvironmentVariable($bunName, 'Process')
 			if ($null -ne $bunValue) { $bunKept[$bunName] = $bunValue; [Environment]::SetEnvironmentVariable($bunName, $null, 'Process') }
 		}
-		try { $process = [System.Diagnostics.Process]::Start($info) }
-		finally { foreach ($bunName in @($bunKept.Keys)) { [Environment]::SetEnvironmentVariable($bunName, $bunKept[$bunName], 'Process') } }
+		try {
+			if (-not $Mirror -and $signatureChecked -and -not $Version) {
+				[Environment]::SetEnvironmentVariable('RIGHTNOW_INSTALL_COPY', "windows-x64:$expected", 'Process')
+			}
+			$process = [System.Diagnostics.Process]::Start($info)
+		} finally {
+			[Environment]::SetEnvironmentVariable('RIGHTNOW_INSTALL_COPY', $null, 'Process')
+			foreach ($bunName in @($bunKept.Keys)) { [Environment]::SetEnvironmentVariable($bunName, $bunKept[$bunName], 'Process') }
+		}
 		try {
 			$process.StandardInput.Close()
 			$errTask = $process.StandardError.ReadToEndAsync()
@@ -751,6 +758,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# --------------------------------------------------------------- the run
 
 	$staged = ''
+	$installNote = ''
 	$previous = ''
 	$packed = ''
 	$stagedNotices = ''
@@ -860,14 +868,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.39'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.41'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,20})?$') {
 				# What came is never shown: it is not signed, and it can be a page of something in between.
 				if (-not $Version) { Fail 'could not work out the newest release. Nothing has been installed.' @($BLOCKED_HINT, $OTHER_WAY_HINT) }
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.39.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.41.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -1010,6 +1018,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 
 		# Run the staged copy before it takes the real name: a binary that
 		# cannot run here must not replace one that can.
+		if (-not (Test-Path -LiteralPath "$staged.install")) { $installNote = "$staged.install" }
 		$run = Invoke-Version $staged (-not $sourceIsRelease)
 		if ($run[0] -ne 0) {
 			Fail 'the downloaded binary passed its checksum but will not run here.' @([string]$run[1], 'Nothing has been replaced. It needs 64-bit Windows 10 or 11.')
@@ -1077,6 +1086,13 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		}
 
 		# ------------------------------------------------------ into place
+		$marker = Join-Path $InstallDir '.rightnow-install.json'
+		$renewal = Join-Path $InstallDir '.rightnow-renew'
+		if ([IO.File]::Exists($marker) -and [IO.Directory]::Exists($renewal)) {
+			if (Get-ChildItem -LiteralPath $renewal -Force -ErrorAction Stop | Where-Object { $_.Name -match '^(run|start)-' } | Select-Object -First 1) {
+				Fail 'Updates are paused until the run ends and its kit is here.'
+			}
+		}
 		if ($stagedNotices) {
 			if (-not $noticesDestination) { Fail 'Both notices files belong to other programs.' @('Choose another install folder.') }
 			if (Test-Path -LiteralPath $noticesDestination) {
@@ -1301,6 +1317,13 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			}
 		}
 		Set-Variable -Name rightnowInstallAt -Value $destination -Scope 1
+		if ($sourceIsRelease -and $signatureChecked -and -not $Version -and $installNote -and [IO.File]::Exists($installNote)) {
+			try {
+				if ([IO.Directory]::Exists($marker)) { throw 'Automatic updates are off for this copy.' }
+				Move-IntoPlace $installNote $marker
+				Say '  RightNow updates itself after at least 24 hours. To turn it off, run rightnow upgrade --auto off.'
+			} catch { Say '  Automatic updates are off for this copy.' }
+		}
 		Say ''
 		Say $(if ($rightnowSignIn) { "  Signing in:  $rn login" } else { "  Next, type:  $rn" })
 		if (-not $firstOther -and ($pathAdded -or ($onUserPath -and $rn -ne 'rightnow'))) { Say '  In a new terminal, rightnow is enough.' }
@@ -1329,6 +1352,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			Remove-Item -LiteralPath $noticesBackup -Force -ErrorAction SilentlyContinue
 		}
 		if ($staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
+		if ($installNote) { Remove-Item -LiteralPath $installNote -Force -ErrorAction SilentlyContinue }
 		if ($packed) { Remove-Item -LiteralPath $packed -Force -ErrorAction SilentlyContinue }
 		if ($stagedNotices) { Remove-Item -LiteralPath $stagedNotices -Force -ErrorAction SilentlyContinue }
 		if ($tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }

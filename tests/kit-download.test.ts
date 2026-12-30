@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { call } from "../src/api/client.ts";
@@ -469,6 +469,64 @@ describe("a download host busy for a moment", () => {
     }
   });
 
+  test("signed storage's Retry-After holds the next Range request, then the same download finishes", async () => {
+    for (const status of [429, 503]) {
+      const id = `run_dlwait${status}`, k = makeKit(id, stdFiles()), lines: string[] = [];
+      const times: number[] = [];
+      const h = host((req, n) => {
+        times.push(performance.now());
+        if (!n) return new Response(k.archive.subarray(0, 8192), { status: 206, headers: { "Content-Range": `bytes 0-8191/${k.archive.length}` } });
+        if (n === 1) return new Response(null, { status, headers: { "Retry-After": "1" } });
+        return storage(k.archive, req);
+      });
+      try {
+        api.kits.set(id, { ...k, url: h.url });
+        const progress = downloadEvents({ json: false, out() {}, err: s => lines.push(s) });
+        expect((await pullKit({ session, id, dir: out(id), keys, backoffMs: 1, progress })).files).toBe(5);
+        expect(h.seen.map(s => s.range)).toEqual(["bytes=0-", "bytes=8192-", "bytes=8192-"]);
+        expect(times[2]! - times[1]!).toBeGreaterThanOrEqual(1_000);
+        expect(lines.join("\n")).toMatch(/Waiting until .*Z to resume the kit download where it stopped/);
+      } finally { h.stop(); }
+    }
+  }, 10_000);
+
+  test("Ctrl-C during a two minute storage wait keeps the prefix and makes no early request", async () => {
+    const id = "run_dlwaitstop", k = makeKit(id, stdFiles()), stop = new AbortController();
+    const h = host((req, n) => n === 0 ? new Response(k.archive.subarray(0, 8192), { status: 206, headers: { "Content-Range": `bytes 0-8191/${k.archive.length}` } })
+      : n === 1 ? new Response(null, { status: 429, headers: { "Retry-After": "120" } }) : storage(k.archive, req));
+    const events: AgentEvent[] = [];
+    const progress = downloadEvents({ json: true, out() {}, err() {}, onEvent(e) {
+      if (e.event === "download_wait") { events.push(e); setTimeout(() => stop.abort(), 25); }
+    } });
+    try {
+      api.kits.set(id, { ...k, url: h.url });
+      const opts = { session, id, dir: out(id), keys, backoffMs: 1 };
+      const before = Date.now(), guard = AbortSignal.timeout(4_000);
+      const e = await pullErr({ ...opts, progress, signal: AbortSignal.any([stop.signal, guard]) });
+      expect(e.code).toBe("kit_pull_stopped");
+      expect(guard.aborted).toBe(false);
+      expect(e.hint).toContain("8 kB of the download is kept. Run the same command to resume.");
+      expect(Date.parse(String(events[0]?.until_utc))).toBeGreaterThanOrEqual(before + 120_000);
+      const messages: any[] = [];
+      progressSender("t", m => messages.push(m))(events[0]!);
+      expect(messages[0].params.message).toContain(String(events[0]!.until_utc));
+      expect(h.seen).toHaveLength(2);
+      expect((await pullKit(opts)).files).toBe(5);
+      expect(h.seen[2]!.range).toBe("bytes=8192-");
+    } finally { h.stop(); }
+  });
+
+  test("a wait past the download budget ends with the wait intact", async () => {
+    const id = "run_dllongwait";
+    const h = host(() => new Response(null, { status: 503, headers: { "Retry-After": "3600" } }));
+    try {
+      api.kits.set(id, { ...makeKit(id, stdFiles()), url: h.url });
+      const e = await pullErr({ session, id, dir: out(id), keys, backoffMs: 1 });
+      expect(e.data?.retry_after_s).toBe(3600);
+      expect(h.seen).toHaveLength(1);
+    } finally { h.stop(); }
+  });
+
   test("a host whose every answer is a busy web page is tried each time, then named as answering with a web page", async () => {
     const id = "run_dlbusyall";
     const h = host(() => new Response("<html><body>Service unavailable</body></html>", { status: 503, headers: { "Content-Type": "text/html" } }));
@@ -508,44 +566,60 @@ describe("a host that does not bring the download", () => {
     }
   }, 30_000);
 
-  test("one that sends a few bytes now and then is dropped by the progress floor, each stall said, and the pull ends", async () => {
-    const id = "run_dldrip01";
-    const k = makeKit(id, stdFiles());
-    const timers = new Set<ReturnType<typeof setInterval>>();
-    const h = host(() => {
-      let at = 0;
-      const body = new ReadableStream({
-        start: (c) => {
-          const t = setInterval(() => {
-            try {
-              c.enqueue(k.archive.subarray(at, at + 16));
-              at += 16;
-            } catch {
-              clearInterval(t);
-            }
-          }, 20);
-          timers.add(t);
-        },
-        cancel: () => {},
-      });
-      return new Response(body, { headers: { "Content-Length": String(k.archive.length) } });
-    });
+  test("a slow line keeps one download alive across several idle windows", async () => {
+    const id = "run_dldrip01", k = makeKit(id, stdFiles());
     let stalls = 0;
     const progress = Object.assign(() => {}, { stalled: () => stalls++ });
+    const h = host(() => {
+      let at = 0;
+      return new Response(new ReadableStream({
+        async pull(c) {
+          await Bun.sleep(200);
+          if (at < 16) { c.enqueue(k.archive.subarray(at, at + 1)); at++; }
+          else { c.enqueue(k.archive.subarray(at)); c.close(); }
+        },
+      }), { headers: { "Content-Length": String(k.archive.length) } });
+    });
     try {
       api.kits.set(id, { ...k, url: h.url });
-      const t = Date.now();
-      const e = await pullErr({ session, id, dir: out("drip"), keys, idleMs: 300, backoffMs: 1, progress });
+      expect((await pullKit({ session, id, dir: out("drip"), keys, idleMs: 1_000, windowBytes: 1, backoffMs: 1, progress })).files).toBe(5);
+      expect([h.seen.length, stalls]).toEqual([1, 0]);
+    } finally { h.stop(); }
+  }, 10_000);
+
+  test("a host that sends a byte now and then holds nobody for ever: each try ends, and what came stays", async () => {
+    const id = "run_dldrip02", k = makeKit(id, stdFiles());
+    let stalls = 0;
+    const progress = Object.assign(() => {}, { stalled: () => stalls++ });
+    const h = host(req => {
+      let at = Number(/^bytes=(\d+)-/.exec(req.headers.get("range") ?? "")?.[1] ?? 0);
+      const from = at;
+      return new Response(new ReadableStream({ async pull(c) { await Bun.sleep(50); c.enqueue(k.archive.subarray(at, ++at)); } }),
+        { status: 206, headers: { "Content-Range": `bytes ${from}-${k.archive.length - 1}/${k.archive.length}` } });
+    });
+    try {
+      api.kits.set(id, { ...k, url: h.url });
+      const e = await pullErr({ session, id, dir: out(id), keys, idleMs: 300, windowBytes: 64, backoffMs: 1, progress });
       expect(e.code).toBe("kit_download_incomplete");
-      // Five tries, each dropped once its window brought less than the floor, and a stall said before each try again.
-      expect(h.seen.length).toBe(5);
-      expect(stalls).toBe(4);
-      expect(Date.now() - t).toBeLessThan(15_000);
-    } finally {
-      for (const t of timers) clearInterval(t);
-      h.stop();
-    }
-  }, 30_000);
+      expect([h.seen.length, stalls]).toEqual([5, 4]);
+      expect(Number(/^bytes=(\d+)-/.exec(h.seen[4]!.range!)![1])).toBeGreaterThan(0);
+    } finally { h.stop(); }
+  }, 10_000);
+
+  test("silence resumes, and a shorter repeat of the whole file cannot erase the saved bytes", async () => {
+    const id = "run_dlrepeat", k = makeKit(id, stdFiles());
+    let stalls = 0;
+    const progress = Object.assign(() => {}, { stalled: () => stalls++ });
+    const h = host((req, n) => n < 2
+      ? new Response(thenHang(k.archive.subarray(0, n ? 1024 : 8192)), { headers: { "Content-Length": String(k.archive.length) } })
+      : storage(k.archive, req));
+    try {
+      api.kits.set(id, { ...k, url: h.url });
+      expect((await pullKit({ session, id, dir: out(id), keys, idleMs: 300, backoffMs: 1, progress })).files).toBe(5);
+      expect(h.seen.map(s => s.range)).toEqual(["bytes=0-", "bytes=8192-", "bytes=8192-"]);
+      expect(stalls).toBe(2);
+    } finally { h.stop(); }
+  });
 });
 
 describe("the room a kit needs", () => {
@@ -581,6 +655,26 @@ describe("the room a kit needs", () => {
     expect((await pullKit({ session, id, dir: out("room1"), keys, freeBytes: () => 10 * k.archive.length })).files).toBe(5);
   });
 
+  test("a resumed pull clears the stale unpack under lock and reserves only the missing bytes plus the full kit", async () => {
+    const id = "run_dlroom03", k = makeKit(id, stdFiles()), dir = out("room3");
+    api.kits.set(id, k);
+    const m = JSON.parse(k.manifest) as Manifest, prefix = join(dir, ".kit-" + m.kit_id);
+    const partial = prefix + "." + m.archive.sha256.slice(0, 16) + ".tar.partial", bytes = 1000;
+    const kitBytes = m.files.reduce((sum, f) => sum + f.bytes, 0), rest = m.archive.bytes - bytes;
+    mkdirSync(prefix + ".tmp", { recursive: true });
+    writeFileSync(partial, k.archive.subarray(0, bytes), { mode: 0o600 });
+    const hits = api.archiveHits;
+    const e = await pullErr({ session, id, dir, keys, shared: true, freeBytes: () => {
+      expect(existsSync(prefix + ".pull.lock")).toBeTrue();
+      expect(existsSync(prefix + ".tmp")).toBeFalse();
+      return rest + kitBytes - 1;
+    } });
+    expect(e.data).toEqual({ reason: "disk_full" });
+    expect(e.hint).toContain(`${Math.round(rest / 1e3)} kB to download and ${Math.round(kitBytes / 1e3)} kB to unpack`);
+    expect([api.archiveHits, statSync(partial).size, existsSync(prefix + ".pull.lock")]).toEqual([hits, bytes, false]);
+    expect((await pullKit({ session, id, dir, keys, shared: true, freeBytes: () => rest + kitBytes })).files).toBe(5);
+  });
+
   test("a disk that fills up as the kit is unpacked keeps the checked download, says the room the kit needs, and the next pull downloads nothing again", async () => {
     const id = "run_dlroom02";
     const k = makeKit(id, stdFiles());
@@ -596,6 +690,14 @@ describe("the room a kit needs", () => {
     expect(e.hint).toBe(`The checked download is kept, so the next pull downloads nothing again. Free ${Math.round(kitBytes / 1e3)} kB in ${out("room2")} to unpack it, then run the same command again.`);
     expect(api.reports.length).toBe(reports);
     const hits = api.archiveHits;
+    const stop = new AbortController();
+    const stopped = await pullErr({ session, id, dir: out("room2"), keys, signal: stop.signal, unpackWrite(fd, bytes) {
+      stop.abort();
+      return writeSync(fd, bytes);
+    } });
+    expect(stopped.code).toBe("kit_pull_stopped");
+    expect(existsSync(join(out("room2"), "kit-kit_" + id))).toBe(false);
+    expect(api.archiveHits).toBe(hits);
     const pulled = await pullKit({ session, id, dir: out("room2"), keys });
     expect([pulled.already, pulled.files]).toEqual([false, 5]);
     expect(api.archiveHits).toBe(hits);

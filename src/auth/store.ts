@@ -782,7 +782,8 @@ const NO_FILE_REFUSAL_MS = 2_000;
 const lockBusy = (): CliError =>
   new CliError("network", "The sign-in's lock file is held, and it was not let go in time.", "network",
     "Nothing was sent or deleted. Another rightnow command on this machine may still be saving the sign-in: run the same command again in a minute.");
-const TMP = /^(?:credentials|pending-sign-in|start-page|approved-files)\.json\.([0-9]+)\.tmp$/;
+const PAGE = /^start-page-([0-9a-f]{32})\.json$/;
+const TMP = /^(?:credentials|pending-sign-in|start-page(?:-[0-9a-f]{32})?|approved-files)\.json\.([0-9]+)\.tmp$/;
 
 /**
  * A poll of a device code in flight on this machine (login.ts poll): `poll-<16 hex of the code's hash>.<pid>.<8 hex>.mark`,
@@ -796,16 +797,16 @@ const PREPARATIONS = "prepare";
  * A folder that only this user can open, made at `dir` or standing there already. False: something else stands there, and it
  * is left as it is.
  */
-function privatePlace(dir: string): boolean {
+export function privatePlace(dir: string, legacy?: (name: string) => boolean): boolean {
   const made = mkdirSync(dir, { recursive: true, mode: 0o700 }) !== undefined;
   const st = lstatSync(dir);
   if (!st.isDirectory()) return false;
   if (process.platform !== "win32") return st.uid === process.getuid?.() && (st.mode & 0o077) === 0;
   if (!made) {
     if (ownerOnlyProfilePath(dir, true, !activeProfile())) return true;
-    // One that another call made a moment ago, or whose call ended before it was private, holds nothing yet.
+    // Only an empty folder or one holding just our old note may have its permissions changed.
     const sid = currentUserSid(), owner = folderOwner(dir);
-    if (sid === null || owner === null || (!userNames(sid).has(owner) && !MACHINE_OWNERS.has(owner)) || readdirSync(dir).length > 0) return false;
+    if (sid === null || owner === null || (!userNames(sid).has(owner) && !MACHINE_OWNERS.has(owner)) || readdirSync(dir).some(name => !legacy?.(name))) return false;
   }
   return ownerOnlyFolder(dir);
 }
@@ -857,7 +858,7 @@ function sweepStale(dir: string): void {
 }
 
 /** Whether this is the name of a file that the sign-in keeps in its folder. */
-const ownRecord = (name: string): boolean => OWN_FILES.has(name) || TMP.test(name) || POLL_MARK.test(name);
+const ownRecord = (name: string): boolean => OWN_FILES.has(name) || PAGE.test(name) || TMP.test(name) || POLL_MARK.test(name);
 /** The list of Start pages, half written. */
 const PAGES_TMP = /^start-pages\.json\.\d+\.tmp$/;
 
@@ -1096,6 +1097,7 @@ function defaultRecord(name: string, body: Buffer): boolean {
   let record;
   try { record = JSON.parse(body.toString()); } catch { return false; }
   if (name === "start-page.json") return typeof record?.key === "string" && Array.isArray(record.wait?.argv);
+  if (PAGE.test(name)) return name === `start-page-${record?.attempt}.json` && typeof record.link === "string" && typeof record.until_ms === "number";
   if (name === "start-pages.json") return Array.isArray(record) && record.length > 0 &&
     record.every(r => typeof r?.attempt === "string" && typeof r.link === "string");
   if (name === "approved-files.json") return Array.isArray(record) && record.length > 0 &&
@@ -1171,7 +1173,7 @@ function moveOldRecords(env: Env, dir: string, logout = false): void {
  * record, the private one wins. Retire the old one before any clear can expose it again. */
 function moveDefaultRecords(base: string, dir: string): void {
   const already = existsSync(join(dir, "credentials.json"));
-  for (const name of RECORDS) {
+  for (const name of [...RECORDS, ...pageNames(base)]) {
     const from = join(base, name), to = join(dir, name);
     try {
       const st = lstatSync(from, { throwIfNoEntry: false });
@@ -1406,6 +1408,9 @@ const pendingPath = (env: Env) => recordPath(env, "pending-sign-in.json");
 const startPath = (env: Env) => recordPath(env, "start-page.json");
 /** The Start pages that this sign-in prepared for a coding agent (open-pages.ts). They go with the sign-in too. */
 const pagesPath = (env: Env) => recordPath(env, "start-pages.json");
+function pageNames(dir: string): string[] {
+  try { return readdirSync(dir).filter(name => PAGE.test(name)); } catch { return []; }
+}
 const approvedPath = (env: Env) => recordPath(env, "approved-files.json");
 
 /**
@@ -1771,7 +1776,8 @@ export const store = {
     // A folder in the place of one is no file of theirs, and stops the sign-out as ever.
     const shared = named(env) && !activeProfile(), whose = (path: string) => recordIn(dirname(path), basename(path), shared), file = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
     if (!shared || !file(pendingPath(env)) || whose(pendingPath(env)) !== "other") removeRecord(pendingPath(env), had ? "The saved sign-in was deleted." : "Nothing was deleted.");
-    for (const page of [startPath(env), pagesPath(env), approvedPath(env)]) if (existsSync(page) && (!shared || !file(page) || whose(page) === "ours")) removeRecord(page, "The saved sign-in was deleted.");
+    const dir = configDir(env);
+    for (const page of [startPath(env), pagesPath(env), approvedPath(env), ...pageNames(dir).map(name => join(dir, name))]) if (existsSync(page) && (!shared || !file(page) || whose(page) === "ours")) removeRecord(page, "The saved sign-in was deleted.");
     sweepStale(configDir(env));
   },
   /**
@@ -2186,8 +2192,30 @@ export const store = {
   clearPending(env: Env = process.env): void {
     removeRecord(pendingPath(env));
   },
-  readPages: (env: Env = process.env): unknown => nothingHere(env) ? null : readPrivate<unknown>(pagesPath(env)),
-  writePages: (pages: readonly object[], env: Env = process.env): void => writePrivate(pagesPath(env), pages, env),
+  /** One immutable record per Start attempt, with the same private writes as the old list. */
+  pageFiles(env: Env) {
+    const old = pagesPath(env), dir = dirname(old);
+    const path = (attempt?: string) => {
+      if (attempt === undefined) return old;
+      const name = `start-page-${attempt}.json`;
+      if (!PAGE.test(name)) throw new Error("Invalid Start attempt.");
+      return join(dir, name);
+    };
+    return {
+      attempts: () => pageNames(dir).map(name => PAGE.exec(name)![1]!),
+      read(attempt?: string): unknown {
+        const file = path(attempt), st = lstatSync(file, { throwIfNoEntry: false });
+        return st?.isFile() && st.nlink === 1 && st.size <= RECORD_MAX_BYTES ? readPrivate<unknown>(file) : null;
+      },
+      save(page: { attempt: string }) {
+        return savePrivate(path(page.attempt), JSON.stringify(page), named(env), true);
+      },
+      drop(attempt?: string) {
+        const file = path(attempt);
+        if (recordIn(dir, basename(file), true) === "ours") rmSync(file);
+      },
+    };
+  },
   readApproved(env: Env): unknown {
     const path = approvedPath(env);
     if (!existsSync(path) || !ownerOnlyProfilePath(dirname(path), true) || !ownerOnlyProfilePath(path, false) || statSync(path).size > 16_384) return null;

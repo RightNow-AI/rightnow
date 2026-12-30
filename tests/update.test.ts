@@ -969,7 +969,7 @@ describe("rightnow update", () => {
       };
       for (const [changed, reason, message] of [[{ driver: "2.0" }, "driver_changed", "GPU driver changed"],
         [{ runtime: "9.0" }, "runtime_changed", "GPU runtime changed"],
-        [{ memory_gb: gpu.memory_gb + 1 }, "gpu_changed", "GPUs changed"],
+        [{ memory_gb: gpu.memory_gb! + 1 }, "gpu_changed", "GPUs changed"],
         [{ count: gpu.count + 1 }, "gpu_changed", "GPUs changed"]] as const) {
         const machine = { ...B200, gpu: { ...gpu, ...changed } };
         const r = await check(machine);

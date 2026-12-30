@@ -33,9 +33,9 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.39 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.41 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.39" or "v2.6.39".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.41" or "v2.6.41".
 #                                          Default: the newest release, which
 #                                          must meet MIN_RELEASE. A pin below
 #                                          that minimum also requires
@@ -131,10 +131,10 @@ OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/op
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 # only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
-MIN_RELEASE="2.6.39"
+MIN_RELEASE="2.6.41"
 # The free space an install takes, in MB, for the one sentence that says a disk
-# is full. The release names no sizes, so this is a constant: the largest build
-# of 2.6.39 is 88 MB, plus a little room to grow.
+# is full. The release names no sizes, so the estimate allows 88 MB for the
+# largest build plus a little room to grow.
 NEEDED_MB=95
 # The same with the packed program lying beside the opened one for a moment.
 PACKED_NEEDED_MB=140
@@ -151,6 +151,7 @@ server_answer=""
 # Empty until the signature check was readied (prepare_signature_check).
 signature_checker=""
 download_headers=""
+install_clock=""
 staged_path=""
 previous_path=""
 older_kept=""
@@ -262,9 +263,17 @@ may_take() {
 	[ -z "$exe_suffix" ] && is_older_rightnow "$1"
 }
 
+stop_install_clock() {
+	[ -n "$install_clock" ] || return 0
+	kill "$install_clock" 2>/dev/null || :
+	wait "$install_clock" 2>/dev/null || :
+	install_clock=""
+}
+
 cleanup() {
 	trap '' INT TERM HUP
 	set +e
+	stop_install_clock
 	# Restore the program before a failed removal can leave its name empty.
 	if [ -n "$previous_path" ] && [ -e "$previous_path" ] && [ ! -e "$destination" ]; then
 		mv -f "$previous_path" "$destination" 2>/dev/null ||
@@ -304,6 +313,7 @@ cleanup() {
 	fi
 	if [ -n "$packed_path" ]; then rm -f "$packed_path"; fi
 	if [ -n "$staged_dir" ] && [ -d "$staged_dir" ]; then
+		rm -f "$staged_dir/$BINARY_NAME$exe_suffix.install"
 		rmdir "$staged_dir" 2>/dev/null ||
 			printf 'rightnow install: could not remove the staging folder %s\n' "$staged_dir" >&2
 	fi
@@ -317,7 +327,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.39" or "v2.6.39". Default: newest.
+  --version VALUE       Release to install, "2.6.41" or "v2.6.41". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin, or
                         $HOME/.local/share/rightnow-cli/bin where another
                         program named rightnow is in the first.
@@ -326,6 +336,7 @@ Installs the rightnow CLI.
                         It must run on this machine for the --version check.
   --login               Then sign in, with the program just installed. A person
                         presses Authorize in the browser.
+  --connect             Then run rightnow connect. It asks before lending.
   -h, --help            This text.
 
 On Windows, run it in Git Bash (it comes with Git for Windows), MSYS2 or Cygwin,
@@ -368,6 +379,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 
 # Compared against the literal 1 as well: nobody is sent to a sign-in by accident.
 sign_in=no
+connect_after=no
 if [ "${RIGHTNOW_LOGIN:-}" = 1 ]; then sign_in=yes; fi
 
 # Flags win over the environment: they are the more recent, more deliberate
@@ -375,7 +387,7 @@ if [ "${RIGHTNOW_LOGIN:-}" = 1 ]; then sign_in=yes; fi
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.39."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.41."
 		version_req="$2"
 		shift
 		;;
@@ -399,6 +411,7 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--target=*) forced_target="${1#--target=}" ;;
 	--login) sign_in=yes ;;
+	--connect) connect_after=yes ;;
 	-h | --help)
 		usage
 		exit 0
@@ -793,6 +806,28 @@ die_for_transfer() {
 # could not be written, 18 the line broke off or stood still after its first
 # bytes, anything else no answer. A half file never stays.
 download() {
+	# curl draws its own line at a terminal. A pipe can otherwise hear nothing
+	# for minutes. The signed list names no size, so report actual bytes only.
+	if [ "$connect_after" != yes ] || [ "$3" != progress ] || { [ "$live" = yes ] && [ -t 2 ]; }; then
+		download_file "$@"
+		return $?
+	fi
+	case "$1" in file:///*) download_file "$@"; return $? ;; esac
+	(
+		trap - EXIT INT TERM HUP
+		while sleep 8 >/dev/null 2>&1 && kill -0 "$$" 2>/dev/null && [ -d "$staged_dir" ]; do
+			size=0
+			if [ -f "$2" ]; then size="$(wc -c <"$2" | tr -d ' ')" || size=0; fi
+			printf '  Downloading rightnow, %s bytes so far.\n' "$size" >&2
+		done
+	) </dev/null &
+	install_clock=$!
+	if download_file "$@"; then transfer_status=0; else transfer_status=$?; fi
+	stop_install_clock
+	return "$transfer_status"
+}
+
+download_file() {
 	server_answer=""
 	case "$1" in
 	file:///*)
@@ -1324,7 +1359,7 @@ verify_release_signature() {
 if [ -n "$base_url" ]; then
 	version_pin="${version_req#v}"
 	if [ -n "$version_req" ]; then
-		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.39"
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.41"
 		require_mirror_floor "$version_pin"
 	fi
 	case "$base_url" in
@@ -1349,7 +1384,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.39" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.41" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -1505,7 +1540,11 @@ can_open_packed() {
 }
 
 # The one line of the download. It names the build, so a log says which one this machine got.
-say_dim "  Downloading ${artifact}"
+if [ "$connect_after" = yes ]; then
+	say_dim "  Downloading ${artifact}, 0 s so far."
+else
+	say_dim "  Downloading ${artifact}"
+fi
 waiting=1
 
 # The signed list comes first here: nothing packed is opened before the release
@@ -1676,6 +1715,10 @@ if ! (
 	# Keep the default release's combined output. A mirror must report its
 	# version on stdout alone, even if it exits successfully.
 	if [ "$source_is_release" = no ]; then exec 2>"$version_error"; fi
+	unset RIGHTNOW_INSTALL_COPY
+	if [ "$source_is_release" = yes ] && [ "$signature_checked" = yes ] && [ -z "$version_req" ]; then
+		export RIGHTNOW_INSTALL_COPY="$target:$expected_sha"
+	fi
 	"$staged_path" --version </dev/null
 ) >"$version_report" 2>&1; then
 	installed_version="$(cat "$version_report"; if [ -f "$version_error" ]; then cat "$version_error"; fi)"
@@ -1767,6 +1810,11 @@ for name in "$NOTICES_NAME" "rightnow-$NOTICES_NAME"; do
 	break
 done
 
+if [ -f "$install_dir/.rightnow-install.json" ]; then
+	for held in "$install_dir"/.rightnow-renew/run-* "$install_dir"/.rightnow-renew/start-*; do
+		[ ! -e "$held" ] || die "Updates are paused until the run ends and its kit is here."
+	done
+fi
 if [ -n "$staged_notices_path" ]; then
 	[ -n "$notices_destination" ] || die "Both notices files belong to other programs." "Choose another install folder."
 	if [ -e "$notices_destination" ] || [ -L "$notices_destination" ]; then
@@ -1824,6 +1872,11 @@ if ! move_into_place "$staged_path" "$destination"; then
 	fi
 	die "could not move the new binary into ${destination}." \
 		"Nothing has been replaced. Run the same line again."
+fi
+renewal=no
+if [ "$source_is_release" = yes ] && [ "$signature_checked" = yes ] && [ -z "$version_req" ] &&
+	[ -f "$staged_path.install" ] && [ ! -L "$staged_path.install" ] && [ ! -d "$install_dir/.rightnow-install.json" ]; then
+	if mv -f "$staged_path.install" "$install_dir/.rightnow-install.json"; then renewal=yes; fi
 fi
 staged_path=""
 notices_replaced=no
@@ -2143,7 +2196,7 @@ if [ "$tell_other" = yes ] || { [ "$on_path" = no ] && [ -z "$exe_suffix" ] && [
 		name_in_new=yes
 	else
 		ask=no
-		if [ "$line_there" = no ] && [ -n "$profile_file" ] && person_here && profile_is_ours "$profile_file"; then ask=yes; fi
+		if [ "$connect_after" = no ] && [ "$line_there" = no ] && [ -n "$profile_file" ] && person_here && profile_is_ours "$profile_file"; then ask=yes; fi
 		say ""
 		if [ "$tell_other" = yes ]; then
 			say "  ${other_is} was left alone:  ${other}"
@@ -2168,14 +2221,30 @@ if [ "$tell_other" = yes ] || { [ "$on_path" = no ] && [ -z "$exe_suffix" ] && [
 	fi
 fi
 
-# The sign-in, where it was asked for: the very file that was checked and placed
+if [ "$renewal" = yes ]; then say "  RightNow updates itself after at least 24 hours. To turn it off, run rightnow upgrade --auto off."; fi
+
+# Start the very file that was checked and placed
 # above, by its full path, so another program of that name on PATH never runs in
-# its place. Its own end is this script's end.
+# its place. Its own end is this script's end. Connect handles sign-in itself.
+if [ "$connect_after" = yes ]; then
+	say ""
+	if ! person_here; then
+		say "  Nothing was offered. To connect, run this in your own terminal:"
+		say "  ${run} connect"
+		exit 0
+	fi
+	say "  Running  ${run} connect"
+	cleanup
+	trap - EXIT INT TERM HUP
+	unset BUN_OPTIONS BUN_BE_BUN RIGHTNOW_INSTALL_COPY
+	exec "$destination" connect </dev/tty
+fi
 if [ "$sign_in" = yes ]; then
 	say ""
 	say "  Signing in:  ${run} login"
 	cleanup
 	trap - EXIT INT TERM HUP
+	unset BUN_OPTIONS BUN_BE_BUN RIGHTNOW_INSTALL_COPY
 	if person_here; then exec "$destination" login </dev/tty; fi
 	exec "$destination" login </dev/null
 fi

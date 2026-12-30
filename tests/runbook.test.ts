@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { fakeApi, type Fake } from "./fake-api.ts";
+import { FAKE_CATALOG, fakeApi, type Fake } from "./fake-api.ts";
 import { servesKits } from "../src/core/agent.ts";
 import { expectPreview } from "./over-mcp.ts";
 import { personWait } from "./person-wait.ts";
@@ -43,6 +43,7 @@ async function cli(extra: Record<string, string>, args: string[]) {
 beforeAll(() => {
   dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
   api = fakeApi();
+  api.catalogAnswer = { status: 200, body: { ...FAKE_CATALOG, check_runs_on: true } };
   api.tokens.add(TOKEN);
   // The token here may order: stop and withdraw read that first (S3), as RightNow names it for a sign-in made with --request.
   api.meScope = "optimizations optimizations:request";
@@ -85,11 +86,12 @@ describe("the first real run, rehearsed against the fake API", () => {
       // 3. A token alone cannot identify the workspace. With permission, read it and repeat the check there.
       api.checkAnswer = { status: 200, body: { model: "Qwen/Qwen3-4B", gpu: "b200", count: 1, reach: "quote_at_once", why: null, declined_reason: null,
         quote: { run_cents: 100000, kit_cents: 100000, kit_less_run_cents: 0, run_minutes: 120 }, unquoted: null, gain_state: "measured", step: "pay_run" } };
-      const check = ["check", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1"];
+      const setup = ["Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1"];
+      const check = ["check", ...setup, "--ours"];
       const before = api.seen.length;
       const offline = await cli({}, [...check, "--dry-run", "--json"]);
       expect(offline.code).toBe(0);
-      expect(offline.doc.data).toMatchObject({ dry_run: true, workspace_checked: false, sent: false });
+      expect(offline.doc.data).toMatchObject({ dry_run: true, workspace_checked: false, sent: false, body: { kind: "production", runs_on: "ours" } });
       expect(offline.doc.next ?? offline.doc.human).toBeUndefined();
       expect(api.seen).toHaveLength(before);
       const first = await cli({ RIGHTNOW_TOKEN: TOKEN, CI: "" }, [...check, "--json"]);
@@ -97,7 +99,7 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(first.doc.error).toMatchObject({ code: "workspace_confirmation_required", data: {
         model_sent: false, workspace: { id: "ws_test01", slug: "studio" },
       } });
-      expectPreview(first.doc.next, { model: "Qwen/Qwen3-4B", count: 1, "workspace-id": "ws_test01" });
+      expectPreview(first.doc.next, { model: "Qwen/Qwen3-4B", count: 1, ours: true, "workspace-id": "ws_test01" });
       expect(api.seen.slice(before).map(c => c.path)).toEqual(["/me"]);
       const who = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami", "--json"]);
       expect(who.code).toBe(0);
@@ -113,8 +115,8 @@ describe("the first real run, rehearsed against the fake API", () => {
         unconfirmed_fits: [{ gpu_kind: "b200", gpu_count: 1 }],
         unquoted: null, gain_state: "measured", step: { code: "pay_run", who: "owner", until_utc: null }, at_most_cents: 100000, startable: true });
       expect(api.checks.at(-1)).toEqual(offline.doc.data?.body);
-      expect(ck.doc.next?.[0]?.argv).toEqual(["rightnow", "optimize", ...check.slice(1),
-        "--workspace-id", workspace.id, "--check-sha256", expect.stringMatching(/^[a-f0-9]{64}$/), "--json"]);
+      expect(ck.doc.next?.[0]?.argv).toEqual(["rightnow", "optimize", ...setup,
+        "--workspace-id", workspace.id, "--ours", "--check-sha256", expect.stringMatching(/^[a-f0-9]{64}$/), "--json"]);
       expect(api.orders).toHaveLength(0);
 
       // 4. The ask goes out exactly as the last answer named it, under an idempotency key, and the person is handed the pay step.

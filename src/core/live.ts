@@ -1,6 +1,6 @@
 import { agentsOwn } from "./agent.ts";
 import type { Io } from "./output.ts";
-import { colourOn, marks, paintLines } from "./style.ts";
+import { colourOn, marks, paintLines, quietOn } from "./style.ts";
 
 /**
  * The one line that moves while a person waits on a run in a terminal: a spinner frame and the time going by, drawn
@@ -83,6 +83,7 @@ const LINE = ["|", "/", "-", "\\"];
 export function motionOn(io: Io, env: Record<string, string | undefined> = process.env, term: LiveTerminal = STDERR): boolean {
   return (
     !io.json &&
+    !quietOn(env) &&
     io.tty?.err === true &&
     term.tty() &&
     env.TERM !== "dumb" &&
@@ -250,7 +251,7 @@ export function liveLine(io: Io, o: { env?: Record<string, string | undefined>; 
 /** RightNow answered that it is busy, and what was asked goes again by itself. */
 export const BUSY = "RightNow is busy, this goes on by itself";
 
-/** What Ctrl-C does at each moment of a window that lends this computer or follows a paid run (core/press.ts). The line that moves shows it whole at any width. */
+/** Moving reminders. The first press also prints the whole warning on a permanent line (core/press.ts). */
 export const CTRL_C = {
   ready: "Ctrl-C stops, nothing is ordered",
   offered: "Ctrl-C twice takes this computer back",
@@ -259,6 +260,7 @@ export const CTRL_C = {
   run: "Ctrl-C twice ends this paid run for good",
   /** For AGAIN_MS after the first press, and then the usual words come back. */
   again: "Ctrl-C again within 10 s ends it for good",
+  unused: "Ctrl-C again within 10 s for offer only",
   /** A read by itself, with no order behind it. */
   login: "Ctrl-C stops",
   /** A sign-in that waits for Authorize: the page has a life of its own, and a press on it still counts. */

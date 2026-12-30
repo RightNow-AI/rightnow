@@ -240,14 +240,14 @@ describe("only a recognized owner step can prompt the person", () => {
     api.orderAnswer = { status: 201, body: { id, state: "requested", unquoted: "engine_by_hand", gain_state: null, waiting_on: "none", run_minutes: null, step: step("sign_contract", "owner"), run_url: PAGE_WS + id } };
     const f = front(() => null, () => new Response(null, { status: 500 }));
     try {
-      const o = await cli(["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"], { RIGHTNOW_API_URL: f.url });
+      const o = await cli(["optimize", "Qwen/Qwen3-8B", "--ours", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"], { RIGHTNOW_API_URL: f.url });
       expect(o.code).toBe(7);
       expect(o.doc.human).toBeUndefined();
       expect(o.doc.data).toMatchObject({ id, review_required: true });
       expect(o.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([["rightnow", "run", id, "--status-only", "--workspace-id", "ws_test01", "--run-page-sha256", pageHash(id), "--json"]]);
       // An earlier payment step does not establish that payment is still due.
       api.orderAnswer = { status: 201, body: { id, state: "requested", unquoted: "engine_by_hand", gain_state: null, waiting_on: "payment", run_minutes: null, step: step("sign_contract", "owner"), run_url: PAGE_WS + id } };
-      const pays = await cli(["optimize", "Qwen/Qwen3-14B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"], { RIGHTNOW_API_URL: f.url });
+      const pays = await cli(["optimize", "Qwen/Qwen3-14B", "--ours", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"], { RIGHTNOW_API_URL: f.url });
       expect(pays.code).toBe(7);
       expect(pays.doc.human).toBeUndefined();
       expect(pays.doc.data).toMatchObject({ id, review_required: true });
@@ -263,7 +263,7 @@ describe("only a recognized owner step can prompt the person", () => {
     api.orderAnswer = { status: 201, body: { id, state: "requested", unquoted: "engine_by_hand", gain_state: null, waiting_on: "quote", run_minutes: null, step: step("add_funds", "owner"), run_url: PAGE_WS + id } };
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "quote", step: step("add_funds", "owner"), run_url: PAGE_WS + id });
     try {
-      const o = await cli(["optimize", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"]);
+      const o = await cli(["optimize", "Qwen/Qwen3-4B", "--ours", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"]);
       expect(o.code).toBe(0);
       const settings = waitSettings(personWait(o.doc));
       expect(o.doc.human).toMatchObject({ action: "pay", run: id, after_they_pressed: { command: `rightnow run ${id} --wait --until done --workspace-id ws_test01 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --news-exit 0 --json` } });
@@ -431,7 +431,8 @@ describe("the first read of a wait is waited out as a later read is", () => {
       const r = await cli(["run", id, "--wait", "--until", "done", "--timeout", "2", "--json"], { RIGHTNOW_API_URL: f.url });
       expect(r.code).toBe(EXIT.network);
       expect(r.doc.error.code).toBe("rate_limited");
-      expect(r.doc.error.data.retry_after_s).toBe(16);
+      // The first read uses part of the two seconds. Round any fraction left up.
+      expect([14, 15]).toContain(r.doc.error.data.retry_after_s);
       // It used the time it had, and asked once: the pause RightNow asked for is longer than the wait.
       expect(r.ms).toBeGreaterThanOrEqual(1_800);
       expect(f.runs()).toBe(1);
@@ -502,7 +503,7 @@ describe("the first read of a wait is waited out as a later read is", () => {
       const m = (await callTool(find(["run"])!.cmd, { id: "run_first04", wait: true, until: "done" }, { waitCapS: 3 })) as any;
       expect(Date.now() - started).toBeLessThan(3_000);
       expect(m.structuredContent.error.code).toBe("rate_limited");
-      expect(m.structuredContent.error.data.retry_after_s).toBe(120);
+      expect([118, 119]).toContain(m.structuredContent.error.data.retry_after_s);
     } finally {
       delete process.env.RIGHTNOW_API_URL;
       delete process.env.RIGHTNOW_TOKEN;
@@ -600,7 +601,7 @@ describe("a quote that ended before it was paid", () => {
   test("an expired quote keeps the current workspace visible without replaying a submission or replacing a sign-in", async () => {
     const id = "run_qend001";
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "none", step: step("quote_ended", "timer") });
-    const said = "It ended before it was paid, so nothing was charged. For a new run, confirm the workspace with rightnow whoami. With the owner's approval, use rightnow login --new --request for that workspace. Confirm it again and review a fresh rightnow check. Never replay the old submission.";
+    const said = "It ended before it was paid, so nothing was charged. For a new run, confirm the workspace with rightnow whoami. With the owner's approval, use rightnow login --new for that workspace. Confirm it again and review a fresh rightnow check. A person orders on the Start page. Never replay the old submission.";
     // An existing sign-in can still report the request scope. This does not
     // establish that a new request can be made with that sign-in.
     const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "cfg-qend"), RIGHTNOW_TOKEN: "" };
@@ -626,7 +627,7 @@ describe("a quote that ended before it was paid", () => {
     // The end's sentence says the way on once: no step row beside it says it again.
     expect(t.out).not.toContain("the owner authorizes a new sign-in");
     // A RIGHTNOW_TOKEN cannot sign in again in place (login refuses while it is set): no next, and the token's own way on.
-    const fixedSaid = "It ended before it was paid, so nothing was charged. This shell uses RIGHTNOW_TOKEN. For a new run, use a separate terminal without that setting. Have the owner authorize rightnow login --new --request for the original workspace. Confirm it with rightnow whoami and review a fresh rightnow check. Never replay the old submission.";
+    const fixedSaid = "It ended before it was paid, so nothing was charged. This shell uses RIGHTNOW_TOKEN. For a new run, use a separate terminal without that setting. Have the owner authorize rightnow login --new for the original workspace. Confirm it with rightnow whoami and review a fresh rightnow check. A person orders on the Start page. Never replay the old submission.";
     const fixed = await cli(["run", id, "--wait", "--until", "done", "--json"]);
     expect(fixed.doc.next).toBeUndefined();
     for (const out of [(await cli(["run", id])).out, (await cli(["run", id, "--wait", "--until", "done"])).out]) {
@@ -638,10 +639,10 @@ describe("a quote that ended before it was paid", () => {
     const oldSlug = api.meSlug;
     try {
       api.meSlug = "example";
-      const fresh = await cli(["login", "--wait", "0", "--new", "--request", "--workspace", api.meSlug, "--json"], cfg);
+      const fresh = await cli(["login", "--wait", "0", "--new", "--workspace", api.meSlug, "--json"], cfg);
       expect(fresh.doc.data).toMatchObject({ state: "pending", new_code: true });
       const wait = personWait(fresh.doc).argv;
-      expect(wait).toContain("--request");
+      expect(wait).not.toContain("--request");
       expect(wait).toContain("--wait");
       expect(wait.slice(wait.indexOf("--workspace"), wait.indexOf("--workspace") + 2)).toEqual(["--workspace", api.meSlug]);
       api.approve();
@@ -661,7 +662,7 @@ describe("a quote that ended before it was paid", () => {
 describe("a run that already exists is followed by one line", () => {
   test("a matching open run never supplies an automatic wait or a second order", async () => {
     const id = "0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e52";
-    const args = ["org/model-7B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"];
+    const args = ["org/model-7B", "--ours", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"];
     try {
       api.checkAnswer = { status: 200, body: { model: args[0], gpu: "b200", count: 1, reach: "quote_at_once", step: "pay_run", open_order_id: id } };
       const named = await cli(["check", ...args]);

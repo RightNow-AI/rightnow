@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { closeSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { processStarted } from "../auth/winsec.ts";
+import { besideRenewal } from "../renew.ts";
 import { upgradeAdvice } from "../api/client.ts";
 import { CliError, forRun, localWriteReason, writeLast } from "../core/errors.ts";
 import { homeMask, homeNames, pathArg } from "../core/files.ts";
@@ -22,8 +23,10 @@ import { RETRY_MOST_S, sleep } from "../core/clock.ts";
 import { beside, liveLine } from "../core/live.ts";
 import { clock } from "./step-time.ts";
 import { sharedGpuFile, systemHere, WSL_ROAD } from "../own/able.ts";
-import { gpuUuid, heldOnly, inventoryIncludes, selectedGpu, toolLeft, type GpuUse, type Report } from "../machine/doctor.ts";
+import { gpuIdentity, gpuNumbers, gpuUuid, heldOnly, runtimeCards, runtimeOrderRead, selectedGpu, toolLeft, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
+import { runtimeSays } from "../machine/driver-files.ts";
+import { withProfile } from "../profiles/context.ts";
 import { HOME_FILE, kitFolder, pullBeside, resolveKitDir } from "./home.ts";
 import { LOG_MAX, type KitWatch } from "./on.ts";
 import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, privateFolder, SELF, type Entry, type Owner } from "./owner.ts";
@@ -653,6 +656,12 @@ export function liveAs(pid: number, start: string | undefined): boolean {
   return now === null || now === known;
 }
 
+const FOREIGN_LOCK_MS = 120_000;
+function foreignLock(text: string): boolean {
+  const space = lockSpace(text);
+  return !!space && space !== pidSpace();
+}
+
 /**
  * Who holds a lock: "cli" when its writer still runs, the program's process group when the writer is gone but the
  * program it started still runs (a CLI killed hard cannot stop it), else null. The lock reads "pid start", and once a
@@ -660,7 +669,11 @@ export function liveAs(pid: number, start: string | undefined): boolean {
  * process holds that lock now (a container restarted with the same pids left it otherwise). A pid that now belongs to
  * a process that started at another time is not the writer, and neither is one that ended and that nobody collected.
  */
-export function lockHolder(text: string, self = process.pid, ownHeld = false): "cli" | number | null {
+export function lockHolder(text: string, self = process.pid, ownHeld = false, path?: string): "cli" | number | null {
+  if (foreignLock(text)) {
+    const st = path && lstatSync(path, { throwIfNoEntry: false });
+    return st && Date.now() - st.mtimeMs < FOREIGN_LOCK_MS ? "cli" : null;
+  }
   const [pidText, start, groupText, groupStart] = text.trim().split(" ");
   const pid = pidOf(pidText);
   if (pid === null) return null;
@@ -671,8 +684,8 @@ export function lockHolder(text: string, self = process.pid, ownHeld = false): "
 }
 
 /** Is the lock held, by its writer or by the program it started? */
-export function lockHeld(text: string, self = process.pid, ownHeld = false): boolean {
-  return lockHolder(text, self, ownHeld) !== null;
+export function lockHeld(text: string, self = process.pid, ownHeld = false, path?: string): boolean {
+  return lockHolder(text, self, ownHeld, path) !== null;
 }
 
 /**
@@ -681,10 +694,10 @@ export function lockHeld(text: string, self = process.pid, ownHeld = false): boo
  * renamed over the lock, so no reader sees half of it.
  */
 function lockGroup(paths: readonly string[], child: number): void {
-  const text = `${process.pid} ${processStart(process.pid) ?? "-"} ${child} ${processStart(child) ?? "-"}`;
+  const text = ownerLine(child);
   for (const path of paths) {
     try {
-      replaceKitFile(path, text);
+      replaceKitFile(path, text, 0o600, () => ownLock(readFileSync(path, "utf8"), text));
     } catch {
       // the lock stays as it was: it still names this CLI while it runs
     }
@@ -699,14 +712,12 @@ export function verifyRunning(kit: { manifest: { kit_id: string } }, env: Env = 
   return activeLock(join(verifyWork(kit.manifest.kit_id, env), LOCK));
 }
 
-function activeLock(path: string): boolean {
-  let text: string;
+export function activeLock(path: string): boolean {
   try {
-    text = readFileSync(path, "utf8");
+    return lockHeld(readFileSync(path, "utf8"), process.pid, heldHere.has(heldKey(path)), path);
   } catch {
     return false;
   }
-  return lockHeld(text, process.pid, heldHere.has(heldKey(path)));
 }
 
 /** Is a verify result kept for this kit: in its work folder, or in the kit folder for a kit made before 2026-12-04? */
@@ -1791,7 +1802,7 @@ export async function withRunPullLock<T>(dir: string, id: string, fn: () => Prom
 /** This is a local copy, never proof of current access or the latest version.
  * Only the signed list identifies the run. Do not hash unrelated runs' payloads.
  * A failed read or ambiguous selection needs the usual server answer. */
-export async function localKitForRun(dir: string, id: string, keys = KIT_KEYS, signal?: AbortSignal): Promise<LocalKit | null> {
+export async function localKitForRun(dir: string, id: string, keys = KIT_KEYS, signal?: AbortSignal): Promise<LocalKit | StepKit | null> {
   try {
     const root = realpathSync(dir);
     let match: string | undefined;
@@ -1810,7 +1821,7 @@ export async function localKitForRun(dir: string, id: string, keys = KIT_KEYS, s
       match = candidate;
     }
     if (!match || signal?.aborted) return null;
-    const kit = await openKit(match, keys);
+    const opened = await openAnyKit(match, keys), kit = opened.step ? opened.step : opened.kit;
     return kit.dir === match && kit.manifest.run_id === id && basename(match) === "kit-" + kit.manifest.kit_id ? kit : null;
   } catch {
     return null;
@@ -1995,12 +2006,14 @@ const TAKEOVER_STALE_MS = 5_000;
 function ownLock(text: string, line: string): boolean {
   const [pid, start] = text.trim().split(" ");
   const [myPid, myStart] = line.split(" ");
-  return pid === myPid && (start ?? "-") === (myStart ?? "-");
+  return pid === myPid && (start ?? "-") === (myStart ?? "-") && lockSpace(text) === lockSpace(line);
 }
 
-function ownerLine(): string {
-  const start = processStart(process.pid);
-  return start ? `${process.pid} ${start}` : String(process.pid);
+const lockSpace = (text: string) => / ns=([a-f0-9]{16})$/.exec(text.trim())?.[1];
+function ownerLine(child?: number): string {
+  const start = processStart(process.pid), space = pidSpace();
+  const group = child ? ` ${child} ${processStart(child) ?? "-"}` : "";
+  return `${process.pid} ${start ?? "-"}${group}${space ? " ns=" + space : ""}`;
 }
 
 /** Same owner and stale-claim checks for a step and a synchronous record write. */
@@ -2015,13 +2028,25 @@ function lockOnce(path: string, line: string, key: string, busy: () => CliError)
     if ((e as { code?: string }).code === "ENOENT" || passingRefusal(e)) return "again";
     throw e;
   }
-  const holder = lockHolder(text, process.pid, heldHere.has(key));
+  const holder = lockHolder(text, process.pid, heldHere.has(key), path);
   if (holder === "cli") throw busy();
   // Never stopped here: its pid may be reused by the time anyone acts, so the person stops it.
   const left = (group: number) => new CliError("kit_busy", `A program of this kit from an earlier run is still running (process group ${group}).`, "refused", `Stop it with \`kill -TERM -${group}\`, then run this again.`, { data: { process_group: group } });
   if (holder !== null) throw left(holder);
   if (lockBeingMade(path, text)) throw busy();
-  return dropStale(path, text) ? "gone" : "again";
+  return dropStale(path, text, foreignLock(text) ? FOREIGN_LOCK_MS : undefined) ? "gone" : "again";
+}
+
+// lockGroup replaces the file. Reopen it on each pulse and touch only the descriptor we checked.
+function renewLock(path: string, line: string): void {
+  try {
+    const fd = openSync(path, "r+");
+    try {
+      if (!fstatSync(fd).isFile() || !ownLock(readFileSync(fd, "utf8"), line)) return;
+      const now = new Date();
+      futimesSync(fd, now, now);
+    } finally { closeSync(fd); }
+  } catch { /* A passing failure has three more pulses before expiry. */ }
 }
 
 /** Hold the claim while fn runs. Briefly retry passing filesystem refusals. */
@@ -2040,9 +2065,11 @@ export async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: ()
     if (made !== "gone") await Bun.sleep(25);
   }
   heldHere.add(key);
+  const pulse = lockSpace(line) ? setInterval(() => renewLock(path, line), 30_000) : undefined;
   try {
     return await fn();
   } finally {
+    if (pulse) clearInterval(pulse);
     await letGo(path, line, lost);
     heldHere.delete(key);
   }
@@ -2192,62 +2219,187 @@ export async function gpuStep<T>(fn: () => Promise<T>): Promise<T> {
   try { return await fn(); } finally { gpuSteps--; }
 }
 
-/**
- * The cards a list of visible devices gives a step, read against the GPUs read here: an index names the card of that
- * index, a GPU- name the one card whose UUID it is or begins (as CUDA reads one). `unknown`: a name matched no card, or
- * more than one. Keep even the upper bound on that selection distinct from the size of the whole host.
- */
-function chosenCards(listed: string, gpus: readonly GpuUse[]) {
-  const cards = new Set<GpuUse>();
-  const unknown = new Set<string>();
+/** A numeric selection must use the driver's ordering even on identical cards. */
+export const BY_BUS: Readonly<Record<string, readonly [string, string]>> = { CUDA_VISIBLE_DEVICES: ["CUDA_DEVICE_ORDER", "PCI_BUS_ID"] };
+export const gpuVariable = (vendor?: string) => runtimeSays(vendor ?? "") === "ROCm" ? "HIP_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
+
+// A device without a usage row keeps its driver number or the exact name supplied by the person.
+// Only the cards with readings participate in the busy and memory checks.
+type Device = GpuUse | number | string;
+const isCard = (device: Device): device is GpuUse => typeof device === "object";
+const deviceIndex = (device: Device) => isCard(device) ? device.index : typeof device === "number" ? device : undefined;
+
+function chosenCards(listed: string, gpus: readonly GpuUse[], positions: ReadonlyMap<number, Device> | null, mask = false) {
+  const devices = new Set<Device>();
+  let numbered = false, invalid = false;
   for (const raw of listed.split(",")) {
     const want = raw.trim();
-    if (want === "-1") break;
-    if (want === "") continue;
-    const found = /^[0-9]+$/.test(want)
-      ? gpus.filter((g) => g.index === Number(want))
-      : /^GPU-/i.test(want)
-        ? gpus.filter((g) => gpuUuid(g)?.toLowerCase().startsWith(want.toLowerCase()) === true)
-        : [];
-    if (found.length === 1) cards.add(found[0]!);
-    else unknown.add(/^[0-9]+$/.test(want) ? want.replace(/^0+(?=\d)/, "") : want.toLowerCase());
+    if (want === "-1" && (!mask || listed === "-1")) break;
+    if (!want) {
+      if (mask && listed !== "") invalid = true;
+      continue;
+    }
+    let device: Device = want;
+    if (/^[0-9]+$/.test(want)) {
+      numbered = true;
+      const n = Number(want);
+      // A number missing from the usage rows is unread. Inside a mask it must name an actual position.
+      if (!Number.isSafeInteger(n) || !positions || (mask && (raw !== String(n) || (positions.size && !positions.has(n))))) invalid = true;
+      device = positions?.get(n) ?? n;
+    } else if (/^GPU-/i.test(want)) {
+      const found = gpus.filter(g => gpuUuid(g)?.toLowerCase().startsWith(want.toLowerCase()));
+      if (found.length === 1) device = found[0]!;
+      else if (mask) invalid = true;
+      else device = want.toLowerCase();
+    } else if (mask && /^-\d+$/.test(want)) invalid = true;
+    if (mask && devices.has(device)) invalid = true;
+    devices.add(device);
   }
-  return { cards: [...cards], unknown: unknown.size };
-}
-
-// ROCr first restricts the physical devices. HIP and its CUDA alias then
-// address positions in that ordered list, not the original GPU indices.
-function deviceOrdinals(value: string): number[] | null {
-  if (value === "" || value === "-1") return [];
-  const parts = value.split(",");
-  if (!parts.every(s => /^(?:0|[1-9][0-9]*)$/.test(s))) return null;
-  const numbers = parts.map(Number);
-  return numbers.every(Number.isSafeInteger) && new Set(numbers).size === numbers.length ? numbers : null;
+  return { devices: [...devices], numbered, invalid };
 }
 
 /** An unread utilization check can be waived. A selection too small to run the kit cannot. */
 export function visibleCards(machine: Pick<Report, "gpu" | "gpus">, env: Env) {
-  const name = machine.gpu?.vendor === "amd" ? "HIP_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
+  const name = gpuVariable(machine.gpu?.vendor), way = BY_BUS[name];
   const listed = env[name] ?? (name === "HIP_VISIBLE_DEVICES" ? env.CUDA_VISIBLE_DEVICES : undefined);
-  const gpus = machine.gpus ?? [];
-  if (name === "HIP_VISIBLE_DEVICES" && env.ROCR_VISIBLE_DEVICES !== undefined) {
-    const ids = deviceOrdinals(env.ROCR_VISIBLE_DEVICES);
-    const positions = listed === undefined ? ids?.map((_, i) => i) : deviceOrdinals(listed);
-    const unclear = { name, chosen: null, unmapped: true, scope: null };
-    if (!ids || !positions || positions.some(i => i >= ids.length)) return unclear;
-    if (!machine.gpus) {
-      if (machine.gpu && inventoryIncludes(machine.gpu, ids) === false) return unclear;
-      // A valid selection sets an upper bound even without utilization.
-      // Keep usage unknown so only an explicit decision can allow the step.
-      return { name, chosen: { cards: [], unknown: positions.length }, unmapped: false, scope: null };
-    }
-    const byId = new Map(gpus.map(card => [card.index, card]));
-    if (byId.size !== gpus.length || ids.some(i => !byId.has(i))) return unclear;
-    const scope = ids.map(i => byId.get(i)!);
-    const cards = positions.map(i => scope[i]!);
-    return { name, chosen: { cards, unknown: 0 }, unmapped: false, scope };
+  const gpus = machine.gpus ?? [], byIndex = !way || env[way[0]] === undefined || env[way[0]] === way[1];
+  const indexes = !machine.gpus && machine.gpu ? gpuNumbers(machine.gpu) : undefined;
+  const positions = !byIndex ? null : machine.gpus ? runtimeCards(gpus, !!way)
+    : new Map(indexes?.every(Number.isSafeInteger) ? indexes.map(n => [n, n] as const) : []);
+  // ROCr restricts the physical devices first. HIP then counts within that list.
+  const mask = name === "HIP_VISIBLE_DEVICES" && env.ROCR_VISIBLE_DEVICES !== undefined
+    ? chosenCards(env.ROCR_VISIBLE_DEVICES, gpus, positions, true) : null;
+  const scope = mask?.devices.every(isCard) ? mask.devices : null;
+  const inner = mask && new Map(mask.devices.map((g, i) => [i, g]));
+  const pick = listed === undefined ? mask : chosenCards(listed, scope ?? gpus, inner ?? positions, !!mask);
+  const devices = pick?.devices ?? null, cards = devices?.filter(isCard) ?? [];
+  const invalid = !!(mask?.invalid || pick?.invalid || (inner && !inner.size && devices?.length));
+  const chosen = devices && { cards, unknown: devices.length - cards.length };
+  const order = way && invalid ? null : pick?.numbered ? way : undefined;
+  const byNumber = pick?.numbered || mask?.numbered;
+  const notice = invalid ? null
+    : devices?.some(d => typeof d === "string") ? "The driver could not match every GPU name. The kit keeps the names you gave."
+    : gpus.length > 1 && (devices ?? gpus).some(d => !isCard(d) || !gpuIdentity(d)) ? "A GPU identity could not be read. RightNow uses its driver number."
+    : byNumber && !runtimeOrderRead(gpus, !!way) ? "The GPU order could not be read. RightNow uses the driver's numbers." : null;
+  return { name, chosen, unmapped: !way && invalid, scope, order, devices, notice };
+}
+
+function unknownOrder(need?: number): CliError {
+  const [key, value] = BY_BUS.CUDA_VISIBLE_DEVICES!;
+  return new CliError("gpu_unread", "The selected GPU numbers could not be matched to the GPUs read on this machine.", "machine",
+    `Nothing was started. Set ${key}=${value} or select the GPUs by UUID.`, need === undefined ? {} : { data: { needs: need } });
+}
+
+/** Resolve this before kitDevices narrows a mixed host to the selected cards. Keep the caller's environment intact. */
+export function gpuEnv<E extends Env>(machine: Pick<Report, "gpu" | "gpus">, env: E): E {
+  const { order } = visibleCards(machine, env);
+  if (order === null) throw unknownOrder();
+  return order && env[order[0]] === undefined ? { ...env, [order[0]]: order[1] } : env;
+}
+
+type Inventory = Pick<Report, "gpu" | "gpus">;
+export function visibleNumbers(host: Inventory, env: Env): number[] | undefined {
+  const { devices, unmapped, order } = visibleCards(host, env);
+  if (order === null || unmapped || !devices?.length) return;
+  const numbers = devices.map(deviceIndex);
+  return numbers.every(n => n !== undefined) ? numbers : undefined;
+}
+
+const digestId = (id: string) => createHash("sha256").update(id).digest("hex");
+// Keep the source of a local digest. A UUID and a bus address cannot contradict one another.
+export function gpuKeys(cards: readonly Device[]): string[] | null {
+  if (!cards.length) return null;
+  return cards.map(g => {
+    if (typeof g === "string") return "name-" + digestId(g);
+    const id = isCard(g) && gpuIdentity(g);
+    if (!id) return "index-" + digestId(String(typeof g === "number" ? g : g.index));
+    return (id.startsWith("gpu-") ? "" : "bus-") + digestId(id);
+  });
+}
+
+// Compare what both readings actually identify. An unread UUID, bus or utilization is no evidence of a swap.
+export function selectionChanged(a: Inventory, b: Inventory, env: Env): boolean {
+  const selected = (host: Inventory) => visibleCards(host, env).devices ?? host.gpus?.slice().sort((x, y) => x.index - y.index);
+  const before = selected(a), now = selected(b);
+  if (!before?.length || !now?.length) return false;
+  if (before.length !== now.length) return true;
+  return before.some((device, i) => {
+    const other = now[i]!;
+    if (typeof device === "string" || typeof other === "string") return false;
+    if (typeof device === "number" || typeof other === "number") return false;
+    const left = isCard(device) && gpuIdentity(device), right = isCard(other) && gpuIdentity(other);
+    if (left && right && left.startsWith("gpu-") === right.startsWith("gpu-")) return left !== right;
+    return deviceIndex(device) !== deviceIndex(other);
+  });
+}
+
+const reservations = new AsyncLocalStorage<string[]>();
+export function gpuProgram(pid: number): void {
+  const paths = reservations.getStore();
+  if (paths) lockGroup(paths, pid);
+}
+
+/** Prefer the same private root across profiles. A container may only have its configured cache. */
+function machineCache(env: Env, fallback: boolean): Env {
+  if (fallback) return { XDG_CACHE_HOME: env.XDG_CACHE_HOME ?? process.env.XDG_CACHE_HOME,
+    LOCALAPPDATA: env.LOCALAPPDATA ?? process.env.LOCALAPPDATA };
+  let base = env.HOME;
+  if (!base || !isAbsolute(base)) {
+    try { base = homedir(); } catch { return machineCache(env, true); }
+    if (!base || !isAbsolute(base)) return machineCache(env, true);
   }
-  return { name, chosen: listed === undefined ? null : chosenCards(listed, gpus), unmapped: false, scope: null };
+  const home = join(base, ".cache");
+  return { XDG_CACHE_HOME: home, LOCALAPPDATA: home };
+}
+
+export function machineWork(id: string, env: Env, create: boolean, fallback = false): string {
+  return withProfile(undefined, () => (create ? ensureVerifyWork : verifyWork)(id, machineCache(env, fallback)));
+}
+
+export function machineFolders(id: string, env: Env): string[] {
+  const folders = new Set<string>();
+  withProfile(undefined, () => {
+    for (const fallback of [false, true]) {
+      const cache = machineCache(env, fallback);
+      if (verifyWorkPrivate(id, cache)) folders.add(verifyWork(id, cache));
+    }
+  });
+  return [...folders];
+}
+
+/** Only measurements compete. No failure after entering run can cause it to run twice. */
+export async function reserveGpus<T>(machine: Inventory, env: Env, run: () => Promise<T>): Promise<T> {
+  const { devices, unmapped, order } = visibleCards(machine, env);
+  if (unmapped || order === null) throw unknownOrder();
+  const cards = devices ?? machine.gpus ?? (machine.gpu && gpuNumbers(machine.gpu)) ?? [];
+  const driver = digestId(machine.gpu?.vendor ?? "");
+  const old = (n: number) => driver + "-" + n;
+  const keys = gpuKeys(cards);
+  const ids = [...new Set(keys?.map((key, i) => {
+    const g = cards[i]!;
+    return typeof g === "string" || (isCard(g) && gpuIdentity(g)) ? key : old(deviceIndex(g)!);
+  }) ?? [old(0)])].sort();
+  const names = new Set([...ids, ...cards.flatMap(g => typeof g === "string" ? [] : [old(deviceIndex(g)!)])]);
+  const busy = () => new CliError("gpu_busy", "Another kit program on this computer uses a selected GPU.", "machine", "Wait until it ends, or stop it if it is a server of yours. Then try again.");
+  for (const folder of machineFolders(".gpus", env)) {
+    for (const name of names) if (activeLock(join(folder, name + ".lock"))) throw busy();
+  }
+  let entered = false;
+  const acquire = (fallback: boolean) => {
+    const folder = machineWork(".gpus", env, true, fallback);
+    const paths = ids.map(id => join(folder, id + ".lock"));
+    const take = (i: number): Promise<T> => {
+      if (i < paths.length) return lockAt(paths[i]!, () => take(i + 1), busy);
+      entered = true;
+      return reservations.run(paths, run);
+    };
+    return take(0);
+  };
+  try { return await acquire(false); }
+  catch (e) {
+    if (entered || (e instanceof CliError && e.code !== "kit_work_unsafe")) throw e;
+    return acquire(true);
+  }
 }
 
 function invalidGpuSelection(need: number): CliError {
@@ -2260,15 +2412,16 @@ function invalidGpuSelection(need: number): CliError {
  * Keep the full usage inventory for the busy check and never copy a UUID. */
 export function kitDevices(machine: Report, env: Env, serveNeed?: number): Report {
   if (!machine.gpu) return machine;
-  const { chosen, unmapped } = visibleCards(machine, env);
+  const { chosen, unmapped, order } = visibleCards(machine, env);
+  if (order === null && serveNeed !== undefined) throw unknownOrder(serveNeed);
   if (unmapped && serveNeed !== undefined) throw invalidGpuSelection(serveNeed);
   if (!chosen) return machine;
-  const indexes = chosen.cards.map(c => c.index);
-  const gpu = chosen.unknown ? null : selectedGpu(machine.gpu, indexes);
+  const indexes = visibleNumbers(machine, env);
+  const gpu = indexes ? selectedGpu(machine.gpu, indexes) : null;
   if (gpu) return { ...machine, gpu };
   // A partial read cannot resolve a mixed set. Even if utilization is
   // unavailable, the selection still bounds the number of visible cards.
-  const count = Math.min(machine.gpu.count, indexes.length + chosen.unknown);
+  const count = Math.min(machine.gpu.count, chosen.cards.length + chosen.unknown);
   return count === machine.gpu.count ? machine : { ...machine, gpu: { ...machine.gpu, count } };
 }
 
@@ -2305,12 +2458,13 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus" | "gpu_tool">, nee
     throw new CliError("gpu_busy", "Another kit step this rightnow process started is using the GPUs, so the kit's engine was not started.", "machine", "Wait for that step to end, then run this again. One kit step runs on the GPUs at a time.", { data: { needs: need } });
   }
   backgroundGuard(need);
-  const { name, chosen, unmapped, scope } = visibleCards(machine, env);
+  const { name, chosen, unmapped, scope, order } = visibleCards(machine, env);
   if (unmapped) throw invalidGpuSelection(need);
   if (chosen && chosen.cards.length + chosen.unknown < need) {
     throw new CliError("kit_does_not_fit", `The kit needs ${minimumGpus(need)}. ${name} selects too few distinct GPUs.`, "machine",
       `Nothing was started. Select ${minimumGpus(need)} for the kit, then try again.`, { data: { needs: need } });
   }
+  if (order === null) throw unknownOrder(need);
   // `shared`: a look beside the person's own server. That one is on these GPUs, and the check itself looks for the room.
   if (shared) return;
   const gpus = scope ?? machine.gpus;
@@ -2332,15 +2486,17 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus" | "gpu_tool">, nee
   if (free.length < need && held.every(heldOnly) && !(WSL_ROAD.open && systemHere().inWindows)) {
     if (allowUnread) return;
     const most = held.reduce((a, b) => (b.memory_used_mib > a.memory_used_mib ? b : a));
-    throw new CliError("gpu_unread", `GPU ${most.index} already holds ${(most.memory_used_mib / 1024).toFixed(1)} GB, and nothing says what holds it. A screen does that, and so does an engine in a container.`, "machine", unreadHint(again), { data: { free_gpus: free, busy_gpus: busy, needs: need } });
+    throw new CliError("gpu_unread", !most.memory_used_mib ? "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them." : `GPU ${most.index} already holds ${(most.memory_used_mib / 1024).toFixed(1)} GB, and nothing says what holds it. A screen does that, and so does an engine in a container.`, "machine", unreadHint(again), { data: { free_gpus: free, busy_gpus: busy, needs: need } });
   }
   // Report physical IDs consistently, but suggest only positions a new HIP
   // selection can use inside the original ROCR mask.
-  const available = scope ? scope.flatMap((g, i) => g.busy ? [] : [i]) : free;
+  const ordered = runtimeCards(machine.gpus ?? [], !!BY_BUS[name]);
+  const available = scope ? scope.flatMap((g, i) => g.busy ? [] : [i])
+    : [...(ordered ?? [])].flatMap(([n, g]) => g.busy ? [] : [n]).sort((a, b) => a - b);
   const gpuWord = (n: number) => `${n} free GPU${n === 1 ? "" : "s"}`;
-  const hint = sharedGpuFile() ? "Wait until all GPUs are free, then run the kit again." :
+  const hint = sharedGpuFile() || !ordered ? "Wait until all GPUs are free, then run the kit again." :
     free.length >= need
-      ? `Run it on free GPUs: ${name}=${available.slice(0, need).join(",")} ${nextLine(again, true)}`
+      ? `Run it on free GPUs: ${BY_BUS[name] ? BY_BUS[name]!.join("=") + " " : scope ? `ROCR_VISIBLE_DEVICES=${scope.map(g => [...ordered].find(([, card]) => card === g)![0]).join(",")} ` : ""}${name}=${available.slice(0, need).join(",")} ${nextLine(again, true)}`
       : `The kit needs ${gpuWord(need)} and ${free.length} ${free.length === 1 ? "is" : "are"} free. Run it when enough are free, or on another computer with the same GPUs. What runs there may serve people: ask the person before anything stops.`;
   throw new CliError("gpu_busy", "A GPU on this machine is in use (it may be serving), so the kit's engine was not started.", "machine", hint, { data: { free_gpus: free, busy_gpus: busy, needs: need } });
 }
@@ -2810,7 +2966,8 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       closeSync(fd);
       throw e;
     }
-    if (child.pid) lockGroup([join(kit.dir, LOCK), ...(root === null ? [] : [join(root, LOCK)])], child.pid);
+    if (child.pid) lockGroup([join(kit.dir, LOCK), ...(root === null ? [] : [join(root, LOCK), ...(reservations.getStore() ?? [])])], child.pid);
+    if (child.pid) besideRenewal(copy => copy.kit(child.pid!, processStart(child.pid!)));
     const line = name === "verify" && !o.io.json ? liveLine(o.io, { env: o.env, ...o.live }) : null;
     const began = performance.now(), elapsed = () => clock((performance.now() - began) / 1000);
     line?.set(sign => `${sign} Checking the kit   ${elapsed()}`);

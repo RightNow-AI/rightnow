@@ -1678,7 +1678,7 @@ describe("a sign-in file that does not read, or a keychain this session cannot r
     expect(await store.write(pairIn("ws_test01", "lockedcli"), env, vault)).toBe("keychain");
     // RIGHTNOW_KEYCHAIN=off: this session has no keychain to read, as over SSH.
     const off = { ...env, RIGHTNOW_KEYCHAIN: "off" };
-    for (const args of [["whoami"], ["catalog"], ["optimize", "org/model", "--gpu", "b200", "--count", "1"]]) {
+    for (const args of [["whoami"], ["catalog"], ["optimize", "org/model", "--gpu", "b200", "--count", "1", "--ours"]]) {
       const read = JSON.parse((await cli(off, ...args, "--json")).out.trim()) as { error?: { code?: string; hint?: string }; human?: unknown; next?: unknown };
       expect(read.error?.code).toBe("keychain_unread");
       expect(read.human).toBeUndefined();

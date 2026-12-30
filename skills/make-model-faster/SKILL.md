@@ -59,7 +59,8 @@ RightNow AI optimizes any AI model on any chip, down to the GPU kernel, measures
    rightnow guide --own --json
    ```
 
-   Use it when the model runs on the user's own GPUs. For a run on RightNow's GPUs: `rightnow guide --json`.
+   Use it when the model runs on the user's own GPUs.
+8. Before a kit goes into the user's program, look whether that program changes weights in memory, for example by merging an adapter. The kit uses the weights of the model files it was made for, and it doesn't see such a change. Let the user's own model answer those calls.
 
 The whole path for an agent: https://www.rightnowai.co/docs/optimizations/agent.md
 

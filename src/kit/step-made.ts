@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { homeFolder } from "../core/files.ts";
-import { shellQuote } from "../core/output.ts";
+import { commandLine } from "../core/output.ts";
 import { isOwnPython, ownPythonRoot, withOwnPython } from "../own/road.ts";
 import { readHome } from "./home.ts";
 import { DETACH_RECORD, openStep, readDetached, verifyOrigin, type StepKit } from "./local.ts";
@@ -173,7 +173,7 @@ export async function madePython(kit: StepKit, env: Env): Promise<string | null>
   return has !== null && [runtime, ...runtime.packages].every(p => plain(has.found[p.name]?.version) === plain(p.version)) && lackedOf(listed, has).length === 0 ? keepPython(kit, env, python) : null;
 }
 /** The one line of that Python for the person's own program. A kit with a server of its own is started by kit serve, which finds it. */
-const startOf = (kit: StepKit, python: string): string | null => kit.step.serve ? null : `${shellQuote(python)} your_program.py`;
+const startOf = (kit: StepKit, python: string): string | null => kit.step.serve ? null : commandLine([python, "your_program.py"]);
 /** What is said of it, for a person and for an agent. */
 export const madeSays = (kit: StepKit): string[] => typeof OWN_ROAD_LEFT_OUT === "undefined" ? ["The Python that rightnow connect made here has all that this kit needs.",
   `Its check${kit.step.serve ? " and its server use" : " uses"} that one by ${kit.step.serve ? "themselves" : "itself"}, so nothing has to be installed.`] : [];

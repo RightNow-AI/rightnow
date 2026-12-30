@@ -687,9 +687,9 @@ describe("whoami's scopes", () => {
       const r = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami", "--json"]);
       expect(r.code).toBe(0);
       expect(r.doc.data).toMatchObject({ scope: "optimizations optimizations:request", scopes: ["optimizations", "optimizations:request"], can_request: true });
-      // A person reads whether it can order, in their own words: the scope words stay in data for an agent.
+      // The scope stays in data. The person orders on the Start page.
       const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami"]);
-      expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   yes\nNew run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
+      expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  a new run   A person orders on the Start page\nNew run: rightnow check ORG/NAME --gpu KIND --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
     } finally {
       api.meScope = "optimizations";
     }
@@ -698,10 +698,9 @@ describe("whoami's scopes", () => {
   test("a token that only deploys says can_request false, and a person is never sent to a login the token refuses", async () => {
     const r = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami", "--json"]);
     expect(r.doc.data).toMatchObject({ scope: "optimizations", scopes: ["optimizations"], can_request: false });
-    // login refuses while RIGHTNOW_TOKEN is set, so the token keeps the runs. A saved sign-in that cannot order is
-    // pointed at login --request (agent-api.test.ts).
+    // The fixed token keeps the runs. New orders go to the Start page.
     const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami"]);
-    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   no. A person orders on the Start page\nNew run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
+    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  a new run   A person orders on the Start page\nNew run: rightnow check ORG/NAME --gpu KIND --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
     expect(plain.out).not.toContain("rightnow login");
   });
 

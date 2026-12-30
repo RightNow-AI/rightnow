@@ -1,4 +1,6 @@
+import { bool, str, type Parsed } from "./core/args.ts";
 import { usage } from "./core/errors.ts";
+import { copyParsed } from "./profiles/profiles.ts";
 import { offeredOther, ownGuide, ownLine, ownSpan } from "./own/road.ts";
 export { endLending, lendingLines, lendsHere, lendsOne, ownStops } from "./own/road.ts";
 import { readPlaces, type Place } from "./one-job.ts";
@@ -11,6 +13,17 @@ export interface Spot { kind: "production" | "personal"; runs_on: "ours" | "thei
   /** Only between these times of that computer's own clock, as 20:00-06:00. No ask holds it: it stands in the next lines, in the line that lends the computer, and in the Start page's address. */
   between?: string }
 export const OURS: Spot = { kind: "production", runs_on: "ours" };
+
+/** Keep a spelled boolean like --personal=false from becoming two argv words,
+ * an MCP string or a request to inspect a computer that was not selected. */
+export function placeSwitches(p: Parsed, entries: Iterable<readonly [string, string | true]> = p.flags): Parsed["flags"] {
+  const flags = new Map(entries), selected = copyParsed(p, { flags });
+  for (const key of ["personal", "own", "ours"]) {
+    if (bool(selected, key)) flags.set(key, true);
+    else flags.delete(key);
+  }
+  return flags;
+}
 
 /** This release can lend a computer to a run. Without that, no page of a run on the person's own GPUs is ever linked. */
 export const ownRoadHere = (): boolean => ownLine() !== null;
@@ -32,13 +45,25 @@ export const stopFirst = (gpus: string | undefined): string | null => (gpus !== 
 export const linkHours = (between: string): string => between.replaceAll(":", "");
 /** What an agent reads where the GPU type of that computer is on no list. */
 export const unlistedGuide = (): string => ownGuide().card;
-/** The place that somebody asked for: a personal run is always on the person's own GPUs. */
-export function spotOf(o: { own?: unknown; personal?: unknown; between?: unknown }): Spot {
-  const spot: Spot = o.personal === true ? { kind: "personal", runs_on: "theirs" } : o.own === true ? { kind: "production", runs_on: "theirs" } : OURS;
-  if (o.between === undefined) return spot;
-  if (spot.runs_on === "ours") throw usage("--between is for a run on your own GPUs.", "Add --own for your company's GPUs or --personal for your own computer, or leave --between out. Nothing was sent.");
-  return { ...spot, between: ownSpan(String(o.between)) };
+export const OURS_HELP = "RightNow GPUs, subject to availability.";
+
+/** One part of --gpu that means this very computer, with a count behind it or none. */
+export const isHere = (part: string): boolean => part.split(":")[0]!.trim().toLowerCase() === "here";
+
+/** An omitted place on a new request is the customer's computer, including a rental. */
+export function spotOf(o: { own?: unknown; ours?: unknown; personal?: unknown; between?: unknown; gpu?: unknown }): Spot {
+  if (o.ours === true) {
+    const other = o.personal === true ? "--personal" : o.own === true ? "--own" : o.between !== undefined ? "--between"
+      : typeof o.gpu === "string" && o.gpu.split(",").some(isHere) ? "--gpu here" : null;
+    if (other) throw usage(`--ours and ${other} cannot be used together.`, "Choose one. Nothing was sent.");
+    return OURS;
+  }
+  return { kind: o.personal === true ? "personal" : "production", runs_on: "theirs",
+    ...(o.between !== undefined && { between: ownSpan(String(o.between)) }) };
 }
+export const typedSpot = (p: Parsed): Spot => spotOf({ own: bool(p, "own"), ours: bool(p, "ours"), personal: bool(p, "personal"), between: str(p, "between"), gpu: str(p, "gpu") });
+/** A prepared line before the change used no place flag for hosted runs. New continuations always name one. */
+export const unplaced = (p: Parsed): boolean => !["own", "ours", "personal", "between"].some(name => p.flags.has(name)) && !str(p, "gpu")?.split(",").some(isHere);
 /** An ask or an answer that says nothing of a place, or says this one. Another one is never taken for it. */
 export const saysSpot = (value: { kind?: unknown; runs_on?: unknown }, spot: Spot): boolean =>
   (value.kind === undefined || value.kind === spot.kind) && (value.runs_on === undefined || value.runs_on === spot.runs_on);
@@ -46,9 +71,8 @@ export const saysSpot = (value: { kind?: unknown; runs_on?: unknown }, spot: Spo
 export const openOnTheirs = (places: readonly Place[] | null): Place | null =>
   (ownRoadHere() ? places?.find(p => p.where === "theirs" && p.open) ?? null : null);
 
-/** What an ask says of the place. An ask for GPUs that RightNow rents says nothing, as ever. */
-export const spotBody = (spot: Spot): { kind?: Spot["kind"]; runs_on?: Spot["runs_on"] } =>
-  spot.runs_on === "ours" ? {} : { kind: spot.kind, ...(ownRoadHere() && { runs_on: spot.runs_on }) };
+/** The preview and its approval always name the place. Only the wire format depends on the server. */
+export const spotBody = ({ kind, runs_on }: Spot) => ({ kind, runs_on });
 /**
  * What really leaves. A RightNow that does not say that a check takes the place is told nothing of it and still names the
  * total of every place. That a run is for the person's own use is said as before.
@@ -57,6 +81,17 @@ export function asTaken(body: Record<string, unknown>, takes: boolean): Record<s
   if (takes || body.runs_on === undefined) return body;
   const { runs_on: _place, kind, ...rest } = body;
   return kind === "personal" ? { ...rest, kind } : rest;
+}
+
+/** A check can also return a list of other setups inside each row. Keep those on the same GPUs. */
+export function theirRows(rows: readonly Place[] | null): Place[] | undefined {
+  return rows?.filter(row => row.where === "theirs").map(row => {
+    const fact = row.fact;
+    if (!fact?.ways) return row;
+    const ways = fact.ways.filter(w => w.runs_on === "theirs");
+    if (!ways.length && fact.word === "needs_gpus") return { where: row.where, open: false, why: row.why ?? ("unknown" as const) };
+    return { ...row, fact: { ...fact, ways } };
+  });
 }
 
 /** What an answer says of a Start on GPUs that RightNow rents. None of it is ever read as a word about the person's own. */
@@ -70,11 +105,11 @@ const OF_THE_PERSON = ["payer_only", "payment_disputed", "faults_today", "limit_
  */
 export function onTheirSpot(raw: Record<string, unknown>, takes: boolean): Record<string, unknown> {
   const { kind: _kind, runs_on: _place, ...said } = raw;
-  const theirRows = (rows: unknown) => (Array.isArray(rows) ? rows.filter(row => (row as { where?: unknown } | null)?.where === "theirs") : rows), places = theirRows(raw.places);
+  const places = theirRows(readPlaces(raw.places));
   // Of several GPU types each one holds its places itself.
-  if (Array.isArray(raw.candidates)) said.candidates = raw.candidates.map(one => (one && typeof one === "object" && "places" in one ? { ...one, places: theirRows(one.places) } : one));
+  if (Array.isArray(raw.candidates)) said.candidates = raw.candidates.map(one => (one && typeof one === "object" && "places" in one ? { ...one, places: theirRows(readPlaces(one.places)) } : one));
   if (takes) return { ...said, places };
-  const there = openOnTheirs(readPlaces(raw.places));
+  const there = openOnTheirs(places ?? null);
   const rest = Object.fromEntries(Object.entries(said).filter(([name]) => !(OF_OURS as readonly string[]).includes(name) && (!name.startsWith("answers_") || name === "answers_with")));
   if (!there) return { ...rest, places, start_open: false, start_url: undefined };
   const own = OF_THE_PERSON.find(word => raw.start_stop === word), day = own === "payer_only" ? {} : Object.fromEntries(["retry_at", "pass_by", "pay_cents"].filter(name => raw[name] !== undefined).map(name => [name, raw[name]]));

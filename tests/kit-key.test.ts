@@ -180,7 +180,7 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
   });
 
   test("everything else is refused here, with nothing sent", async () => {
-    for (const args of [["runs"], ["run", RUN], ["optimize", "org/model", "--gpu", "b200", "--count", "1"], ["logs", RUN]]) {
+    for (const args of [["runs"], ["run", RUN], ["optimize", "org/model", "--gpu", "b200", "--count", "1", "--ours"], ["logs", RUN]]) {
       const r = await cli([...args, "--json"]);
       expect([args[0], r.doc.error?.code, r.code]).toEqual([args[0], "kit_key_only", 3]);
       expect(reached).toEqual([]);

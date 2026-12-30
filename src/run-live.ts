@@ -11,7 +11,7 @@ import { asideSays, examSays } from "./original-settings.ts";
 import { reachedRows, type Reached } from "./focus.ts";
 import { kitInputsSaid, type KitInput } from "./kit-inputs.ts";
 import { triesSaid } from "./run-tries.ts";
-import { agentGainRows, agentLasts, agentNow, agentRows, nothingTried, readAgentWork, SAME, UNPACKED_LINE, UNTRIED, versionRows, withoutExam, withoutOriginal, type AgentGain, type AgentWork, type EndWords } from "./run-agent.ts";
+import { assessment, agentGainRows, agentLasts, agentNow, agentRows, endOnPage, nothingTried, readAgentWork, SAME, UNTRIED, versionRows, withoutExam, withoutOriginal, type AgentGain, type AgentWork, type EndWords } from "./run-agent.ts";
 import { readUsual, type UsualMinutes } from "./run-usual.ts";
 import { lineSays, readLine, type RunLine } from "./run-line.ts";
 import { answersHeldRows, type AnswersHeld } from "./answers.ts";
@@ -355,7 +355,7 @@ export function stagePhrase(stage: string): string | null {
 /** The short result shown beside the run details. */
 const RESULT_HEAD: Readonly<Record<LiveResult, string>> = {
   gain_confirmed: "Gain confirmed",
-  // This also covers a run where no optimization was tested.
+  // A run with no tests has its own heading above this fallback.
   no_gain: "No faster version found",
   ended_ours: "Stopped on our side",
   stopped: "Stopped",
@@ -640,8 +640,8 @@ export function quietNote(live: RunLive | null | undefined, events: readonly Run
 }
 
 /** Behind the end's own word. A list of single tries counts itself. A zero is said only where the whole record agrees, and "Nothing tested" says it already. */
-const triesBeside = (live: RunLive, said: LiveSay): string =>
-  said.tries === undefined || live.tries.length > 0 || said.agentEnd?.line === UNTRIED.line || (said.tries === 0 && ((said.endName === "nothing_tested" && (said.title ?? END_NAMES.nothing_tested) === END_NAMES.nothing_tested) || !nothingTried(live))) ? "" : `, ${triesSaid(said.tries)}`;
+const triesBeside = (live: RunLive, said: LiveSay, heading: string | null): string =>
+  said.tries === undefined || live.tries.length > 0 || said.agentEnd?.untried || (said.tries === 0 && (heading === END_NAMES.nothing_tested || !nothingTried(live))) ? "" : `, ${triesSaid(said.tries)}`;
 
 /** Everything that was held is back. Where nothing could be charged for, it says that too. */
 export function wholeBack(live: RunLive): string | null {
@@ -660,9 +660,14 @@ export const untriedEnd = (live: RunLive | null | undefined, why: string | null 
 const leftFaster = (live: RunLive, work: AgentWork): boolean => !checksUsed(work) &&
   (work.why?.tried?.some(x => x.result === "faster") === true || live.tried?.rows.some(x => x.why === "out_of_time") === true);
 /** Work that was never tried, or that left a faster try unchecked, cannot have run out of what promised more. Where a faster version got no kit, that is the reason. */
-const workSaid = (live: RunLive, work: AgentWork, end?: EndWords | null): AgentWork => (live.result === "no_gain" && work.why?.stopped === "done" && (nothingTried(live) || leftFaster(live, work) || end?.line.startsWith(UNPACKED_LINE)) ? { ...work, why: { ...work.why, stopped: undefined } } : work);
+const workSaid = (live: RunLive, work: AgentWork, end?: EndWords | null): AgentWork => (live.result === "no_gain" && work.why?.stopped === "done" && (nothingTried(live) || leftFaster(live, work) || end?.unpacked) ? { ...work, why: { ...work.why, stopped: undefined } } : work);
 /** The reason of a run without a gain. */
-const whyNone = (live: RunLive, said: LiveSay): string => said.agentEnd?.line ?? (untriedEnd(live, live.no_gain_why) ? UNTRIED.line : null) ?? noGainWords(live.no_gain_why, live.no_faster_version, live.end_why === "our_fault");
+const whyNone = (live: RunLive, said: LiveSay): string => {
+  if (said.agentEnd) return said.agentEnd.line;
+  const result = assessment({ state: "no_gain", live, end_name: said.endName, tries: said.tries });
+  if (result.untested && !live.no_gain_why) return result.zero ? UNTRIED.line : endOnPage();
+  return noGainWords(live.no_gain_why, result.compared && live.no_faster_version, live.end_why === "our_fault");
+};
 /** Where a run's own speeds were measured, said once beside them. A gain says it already, with what it was measured beside. */
 const whereMeasured = (why: AgentWhy | undefined, said: LiveSay): string[] => said.theirClock && !said.agentGain && why && (why.original || why.best || why.settings_times !== undefined || why.tried?.some(x => x.times !== undefined)) ? ["Measured on your machine."] : [];
 const settingsOf = ({ agent_work: work, result }: RunLive, said: LiveSay): string[] => {
@@ -739,16 +744,17 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   // Only the stopped attempt's own provisional time survives, never a percentage.
   const time = live.result === "stopped" && !rated && live.best?.best_ms_per_token != null && live.best.gain_pct === null
     ? msWords(live.best.best_ms_per_token) + " ms per token " + atLoad(live.best.at_load) + ", not confirmed" : null;
-  const untested = !review && ended && live.result === "no_gain" && live.no_gain_why === "nothing_judged";
+  const untested = !review && ended && live.result === "no_gain" && assessment({ state: "no_gain", live, tries: said.tries, end_name: said.endName }).untested;
   // A gain is named by the graded result alone, never by this word beside another result.
   const name = said.endName !== undefined && (said.endName !== "gain" || live.result === "gain_confirmed") ? END_NAMES[said.endName] : null;
+  const heading = live.result === null ? null : (live.result === "gain_confirmed" ? null : said.title ?? said.agentEnd?.head) ?? (untested ? END_NAMES.nothing_tested : name ?? RESULT_HEAD[live.result]);
   // What a charge without a gain was for stands on its own row, the same for every such end.
   const chargeSaid = !review && ended && settled && !said.costConflict && m.charged_cents! > 0 && live.result !== null && live.result !== "gain_confirmed";
   const heard = heardLines(live, said);
   const pairs: [string, string | null][] = [
     said.review ? ["result", null] : ungraded ? ["result", "This run finished. The result is unconfirmed here."]
-      : ended && said.headingShown && live.result !== null ? ["result", triesBeside(live, said).slice(2) || null]
-      : ended ? ["result", live.result !== null ? ((live.result === "gain_confirmed" ? null : said.title ?? said.agentEnd?.head) ?? name ?? (untested ? END_NAMES.nothing_tested : RESULT_HEAD[live.result])) + triesBeside(live, said)
+      : ended && said.headingShown && live.result !== null ? ["result", triesBeside(live, said, heading).slice(2) || null]
+      : ended ? ["result", heading !== null ? heading + triesBeside(live, said, heading)
       : settling ? "Settling" : "Not reported"] : [said.snapshot ? "snapshot" : "now", said.packedStop ? null : said.kitWaits ? liveNow(live, said.kitWaits) : said.still ?? heard.now ?? liveNow(live)],
     // When RightNow wrote this view, while the run goes on: a view read once (logs reads it before the log, and a follow
     // does not read it again) never passes for what the run does later.
@@ -814,7 +820,7 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ...(fullReturn && !none && day ? [day] : []),
     // Said only beside a stock figure the read holds: a run can end before stock was measured.
     ...((untested || cut || spent) && (rated ?? live.best)?.stock_ms_per_token ? ["The stock measurement is yours to keep."] : []),
-    ...(said.ownPaused || said.agentEnd?.face ? [] : untested ? ["To go further, start a run with another model or other GPUs."] : cut ? [SAME] : []),
+    ...(said.ownPaused || said.agentEnd?.face ? [] : cut ? [SAME] : []),
   ];
   const shown = live.tries.slice(-TRIES_SHOWN);
   const earlier = live.tries.length - shown.length;

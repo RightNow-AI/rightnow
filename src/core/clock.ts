@@ -16,8 +16,6 @@ export interface WaitClock {
 
 /** The longest wait that RightNow's Retry-After is told as: a day, said whole. */
 export const RETRY_MOST_S = 86_400;
-/** The longest a watch or a follow sleeps on such a wait before it looks again. */
-export const RETRY_SLEEP_S = 3600;
 
 /**
  * The draw that spreads the pauses between tries (0 to 1; api/client.ts spreadMs), so many machines that meet one outage do

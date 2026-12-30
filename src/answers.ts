@@ -21,7 +21,7 @@ export const answersName = (r: AnswerRule): string => WORDS[r].name;
 export const answersWith = (r: AnswerRule): string => `With ${WORDS[r].answers}`;
 /** What a coding agent does with a choice. Nothing where there is one rule alone. `carried`: the next command holds --answers already, with that rule where it is known. An order without --answers opens its Start page as answersFor says. */
 export const askRule = (offered: readonly AnswerRule[], stands: AnswerRule, recommended?: AnswerRule, carried: AnswerRule | boolean = false): { next_step?: string } => (offered.length < 2 ? {} : {
-  next_step: `Ask the person which rule they want for the answers${recommended ? `, and recommend ${recommended}, also for "I don't know"` : ""}. Then ${carried ? "put their word behind --answers in" : "add --answers with their word to"} the next command${typeof carried === "string" ? `, which carries ${carried}` : ""}. Without it the Start page opens with ${recommended ?? stands}.` });
+  next_step: `Ask the person which rule they want for the answers${recommended ? `, and say RightNow recommends --answers ${recommended}` : ""}. Then ${carried ? "put their word behind --answers in" : "add --answers with their word to"} the next command${typeof carried === "string" ? `, which carries ${carried}` : ""}. Without it the Start page opens with ${stands}.` });
 /** The rules that a word of the catalog stands for. Its older word covers both that are not identical. */
 export const rulesOf = (word: AnswerRule | "near_identical"): readonly AnswerRule[] => (word === "near_identical" ? ["as_accurate", "written"] : [word]);
 /** The same word in whole sentences, for whoever reads the catalog's answer. */
@@ -32,13 +32,14 @@ export function ruleSays(word: AnswerRule | "near_identical"): string {
 
 /** What a check says of it, or null: nothing to choose, or a rule that stands and is not among the offered ones. */
 export function readAnswers(b: Record<string, unknown>): AnswersOffer | null {
-  if (!Array.isArray(b.answers_offered)) return null;
+  if (!Array.isArray(b.answers_offered)) {
+    const stands = ANSWER_RULES.find(r => r === b.answers_default);
+    return stands ? { stands, offered: [stands] } : null;
+  }
   const offered = ANSWER_RULES.filter(r => (b.answers_offered as unknown[]).includes(r)), named = (word: unknown) => offered.find(r => r === word);
-  // A press that names no rule is held to identical answers, and refused where they are not offered: so an offered one stands there, whatever else was sent.
-  const stands = !offered.includes("identical") ? named(b.answers_recommended) ?? named(b.answers_default) ?? offered[0] : b.answers_default == null ? offered[0] : named(b.answers_default);
-  // A default other than identical is the page's recommendation too. The two words never come together.
-  const recommended = named(b.answers_recommended) ?? (stands !== "identical" ? stands : undefined);
-  return stands && offered.some(r => r !== "identical") ? { stands, ...(recommended && { recommended }), offered, ...askRule(offered, stands, recommended) } : null;
+  const stands = named(b.answers_default) ?? named("identical") ?? offered[0];
+  const recommended = named(b.answers_recommended);
+  return stands ? { stands, ...(recommended && { recommended }), offered, ...askRule(offered, stands, recommended) } : null;
 }
 
 /**
@@ -68,19 +69,19 @@ export const answersHeldRows = (h: AnswersHeld): [string, string][] => fitHint(a
 
 /**
  * The rule that everything prepared here carries: the ready line, the Start page's link and the card. It is the person's own
- * word where this setup takes it. Where they named none it is the one that RightNow recommends, else the one that stands. The
+ * word where this setup takes it. Where they named none it is the rule that stands. The
  * two that are not identical are one choice to a person, and which of them a setup takes is RightNow's to say. Null: the wish
  * is not offered here.
  */
 export function answersFor(offer: AnswersOffer, wish?: AnswerRule): AnswerRule | null {
-  if (wish === undefined || offer.offered.includes(wish)) return wish ?? offer.recommended ?? offer.stands;
+  if (wish === undefined || offer.offered.includes(wish)) return wish ?? offer.stands;
   return wish === "identical" ? null : offer.offered.find(r => r !== "identical") ?? null;
 }
 
 /** Said before anybody opens the page: which rule the ready line and its link carry, what it means, why that one, and that the page changes it. */
 export function answersSay(offer: AnswersOffer, stands: AnswerRule): string {
-  const other = offer.offered.find(r => (stands === "identical") !== (r === "identical"));
-  const mark = (r: AnswerRule) => (r === offer.recommended && offer.offered.includes("identical") ? ", recommended" : "");
+  const other = offer.recommended && offer.recommended !== stands ? offer.recommended : offer.offered.find(r => (stands === "identical") !== (r === "identical"));
+  const mark = (r: AnswerRule) => (r === offer.recommended ? `, recommended (--answers ${r})` : "");
   return `Answers: ${WORDS[stands].name}${mark(stands)}. ${WORDS[stands].help}${offer.why ? ` ${offer.why}` : ""}${other ? ` The Start page also offers ${WORDS[other].name}${mark(other)}: ${WORDS[other].help}` : ""}`;
 }
 

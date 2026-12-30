@@ -8,7 +8,7 @@ import { marks, rows as styleRows } from "../core/style.ts";
 import { uniqueNames } from "./contract.ts";
 import type { StepKit } from "./local.ts";
 import { gradeWords } from "./step.ts";
-import { ORIGINAL_ONLY, recordedCall, ownSha, silentSays, startCheck, UNKNOWN, unread, WORDS, type CheckOptions, type StepAnswer } from "./step-check.ts";
+import { cleanEnd, ORIGINAL_ONLY, OWN_RESULT as KEPT, keepMismatch, recordedCall, ownSha, silentSays, startCheck, UNKNOWN, unread, WORDS, type CheckOptions, type StepAnswer } from "./step-check.ts";
 import { machineAt, type StepMachine } from "./step-report.ts";
 import { ownLimitS, timeOf } from "./step-time.ts";
 
@@ -19,7 +19,7 @@ import { ownLimitS, timeOf } from "./step-time.ts";
  * times for each example and no room for a word of it. What it says stands beside the kit's own check and never in its place.
  */
 export const REQUESTS_SCHEMA = "rightnow-step-requests.v1";
-const CHECK = "check.json", KEPT = "step-requests.json", KEPT_SCHEMA = "rightnow-own-examples.v1";
+const CHECK = "check.json", KEPT_SCHEMA = "rightnow-own-examples.v1";
 /** Where such a check ran, kept beside its counts. */
 const OWN_ON = "step-requests-on.json";
 /** Where a line asks for the folder. The folder itself is named in no line that this CLI writes. */
@@ -233,13 +233,17 @@ export interface OwnKept { word: string; seconds: number; examples: number; judg
 export interface OwnRun extends OwnKept { numbers?: Partial<Record<State, number[]>>; table_at?: { path: string; rows: number; names: boolean } | null; table_failed?: boolean; names?: boolean; hidden?: number }
 
 function keep(work: string, own: string, k: OwnKept): void {
-  writeFileSync(join(work, KEPT), JSON.stringify({ schema: KEPT_SCHEMA, manifest_sha256: own, ...k }), { mode: 0o600 });
+  writeFileSync(join(work, KEPT), JSON.stringify({ schema: KEPT_SCHEMA, manifest_sha256: own, ...k, ...(k.word === "held" && { clean_exit: true }) }), { mode: 0o600 });
 }
-export const forgetOwn = (work: string): void => { for (const f of [KEPT, OWN_ON]) rmSync(join(work, f), { force: true }); };
+export function forgetOwn(kit: StepKit, work: string, env: CheckOptions["env"]): void {
+  if (keptOwn(kit, work)?.word === "different_answers") keepMismatch(kit, env);
+  for (const f of [KEPT, OWN_ON]) rmSync(join(work, f), { force: true });
+}
 /** The counts of the last check with examples of the person's own, for this very kit. Null where there are none that can be read. */
 export function keptOwn(kit: StepKit, work: string): OwnKept | null {
   try {
-    const o = JSON.parse(readFileSync(join(work, KEPT), "utf8")) as OwnKept & { schema: unknown; manifest_sha256: unknown };
+    const o = JSON.parse(readFileSync(join(work, KEPT), "utf8")) as OwnKept & { schema: unknown; manifest_sha256: unknown; clean_exit?: unknown };
+    if (o.word === "held" && !cleanEnd(o)) return null;
     const n = (v: unknown, most = 1e15): boolean => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= most;
     if (o.schema !== KEPT_SCHEMA || o.manifest_sha256 !== ownSha(kit) || !(knownWord(o.word) || o.word === "unknown") || typeof o.table !== "boolean" || ![o.seconds, o.examples, o.judges, o.different, o.ended_ms].every(v => n(v)) || !STATES.every(s => n(o.counts[s], 10_000))) return null;
     const s = o.speed;
@@ -315,9 +319,11 @@ export async function runOwn(kit: StepKit, model: string, x: Examples, o: Omit<C
   const own = ownSha(kit), n = x.examples.length;
   return (await startCheck(kit, model, { ...o, more: [...(o.more ?? []), "--requests", x.folder] }, {
     name: "step-requests-answer.json", words: [], ...ownTime(kit, x), own: { most: answerMost(n) },
-    before(work) { forgetOwn(work); writeFileSync(join(work, OWN_ON), JSON.stringify(w.on), { mode: 0o600 }); },
-    read(text, work) {
+    before(work) { forgetOwn(kit, work, o.env); writeFileSync(join(work, OWN_ON), JSON.stringify(w.on), { mode: 0o600 }); },
+    read(text, work, requireZero) {
       const read = readOwn(text, own, kit.step.answers.grade, x.form, x), a: OwnAnswer = sameFiles(x) ? read : { word: "changed_examples", seconds: read.seconds, different: 0, rows: [], speed: null };
+      if (a.word === "held") requireZero();
+      if (a.word === "different_answers") keepMismatch(kit, o.env);
       const numbers: Partial<Record<State, number[]>> = {}, counts = Object.fromEntries(STATES.map(s => [s, 0])) as Record<State, number>;
       a.rows.forEach(([s], i) => { counts[s]++; if (s !== "inside" && s !== "not_asked" && (numbers[s] ??= []).length < MOST_NUMBERS) numbers[s]!.push(i + 1); });
       const wanted = w.table !== null && a.rows.length > 0, written = wanted && writeTable(w.table!, tableText(a.rows, w.names ? x.examples : null));

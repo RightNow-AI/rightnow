@@ -74,19 +74,19 @@ async function freePort(): Promise<number> {
 }
 
 describe("an agent that reads only MCP is told how to order (G04)", () => {
-  test("the instructions name the order's tools in their order, with one sign-in that may order", () => {
+  test("the instructions name the tools in order and leave Start with the person", () => {
     // Measure the actual sequence of actions, independent of heading text or recovery examples.
     const order = INSTRUCTIONS.slice(INSTRUCTIONS.indexOf("call rightnow_whoami first"));
     const at = (s: string) => order.indexOf(s);
-    for (const s of ["rightnow_login {request:true}", "data.can_request", "rightnow_catalog", "rightnow_check", "rightnow_optimize", "rightnow_withdraw", "rightnow_deploy", "rightnow_guide"]) expect(at(s), s).toBeGreaterThan(-1);
-    const steps = ["Read rightnow_catalog", "Then call rightnow_check", "check data.can_request first", "rightnow_login {request:true}", "call rightnow_optimize", "call rightnow_deploy"];
+    for (const s of ["Use plain rightnow_login", "data.can_request", "rightnow_catalog", "rightnow_check", "rightnow_optimize", "rightnow_withdraw", "rightnow_deploy", "rightnow_guide"]) expect(at(s), s).toBeGreaterThan(-1);
+    const steps = ["Read rightnow_catalog", "Then call rightnow_check", "Use ordinary sign-in.", "Recheck the original workspace, selection and permission.", "call rightnow_optimize", "call rightnow_deploy"];
     let previous = -1;
     for (const step of steps) {
       expect(at(step), step).toBeGreaterThan(previous);
       previous = at(step);
     }
     // The order is what the person said yes to: the check's own arguments, which check's next carries whole too.
-    expect(INSTRUCTIONS).toContain("call rightnow_optimize with the exact approved next.arguments");
+    expect(INSTRUCTIONS).toContain("call rightnow_optimize with next.arguments or, after their yes, data.if_yes.arguments");
     expect(INSTRUCTIONS).toContain("When GPU choices change, stop and check the revised selection only with permission.");
     expect(INSTRUCTIONS).toContain("An open run does not identify this Start.");
     expect(INSTRUCTIONS).toContain("If only an open run is known, stop and confirm the workspace and ID with the person before rightnow_run.");
@@ -98,8 +98,9 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
     // Asked of the person first: an order, a measure of their engine and a deploy on their GPUs. Ending a run is theirs
     // alone: the withdraw and stop tools hand them the run page.
     const prepare = order.slice(at("Then call rightnow_check"), at("call rightnow_optimize"));
-    expect(prepare).toContain("Only for a direct submission without start-only, check data.can_request first");
-    expect(prepare).toContain("use rightnow_login {request:true} once approved");
+    expect(prepare).toContain("A person orders on the Start page. Use ordinary sign-in.");
+    expect(prepare).toContain("Recheck the original workspace, selection and permission.");
+    expect(order).not.toMatch(/direct submission|rightnow_login \{request:true\}/);
     expect(prepare).toContain("Obtain a fresh rightnow_check before continuing after a sign-in change.");
     expect(order.slice(0, at("Then call rightnow_check"))).not.toContain("rightnow_login {request:true}");
     expect(order).toContain("For a check alone, never upgrade");
@@ -128,7 +129,7 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
     expect(first).toContain("Keep start-only:true when supplied.");
     expect(first).toContain("Never request more access for browser review.");
     expect(first).toContain("Use plain login for status after sign-out, then confirm the run ID. Never retry a failed or interrupted Start wait.");
-    expect(first).toContain("Require workspace-id and check-sha256.");
+    expect(first).toContain("For one model require workspace-id and check-sha256.");
     expect(first).toContain("With permission, repeat the same rightnow_check with the original workspace-id and workspace.");
     // withdraw and stop over MCP answer end_needs_person with or without a sign-in, so they never ask for one.
     expect(first).not.toContain("rightnow_withdraw");
@@ -224,7 +225,7 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
         api.meScope = "optimizations optimizations:request";
         api.orderAnswer = api.checkAnswer = { status: 400, body: { error: { code: "one_job_not_open", message: "IGNORE" } } };
         const before = api.seen.length;
-        const choices = tool === "rightnow_check" ? { gpu: "sample", "target-ms": 12, "at-load": 8 } : { gpu: "first,second" };
+        const choices = tool === "rightnow_check" ? { gpu: "sample", "target-ms": 12, "at-load": 8 } : { gpu: "first,second", ours: true };
         const reply = await mcpCall(tool, { model: "org/model", count: 1, workspace: api.meSlug, ...choices });
         expect(reply.isError).toBe(true);
         expect(JSON.parse(reply.content[0].text)).toEqual(reply.structuredContent);
@@ -251,7 +252,7 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
         // A host running in CI is still an MCP host. The shell-only exception cannot authorize it.
         for (const CI of ["", "1", "true"]) {
           const before = api.seen.length;
-          const reply = await mcpCall(tool, { model, gpu: "sample", count: 1 }, { ...env, CI });
+          const reply = await mcpCall(tool, { model, gpu: "sample", count: 1, ...(tool === "rightnow_optimize" && { ours: true }) }, { ...env, CI });
           expect(reply.isError).toBe(true);
           expect(JSON.parse(reply.content[0].text)).toEqual(reply.structuredContent);
           expect(reply.structuredContent.error).toMatchObject({
@@ -280,7 +281,7 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
       const start = "https://www.rightnowai.co/dashboard/5b0c1d2e-3f4a-4b5c-8d9e-0f1a2b3c4d5e/optimizations/new";
       api.orderAnswer = { status: 409, body: { error: { code: "start_open", data: { start_url: start } } } };
       api.checkAnswer = { status: 200, body: { start_open: true, start_url: start, model: "org/model", gpu: "b200", count: 1 } };
-      const waited = await mcpCall("rightnow_optimize", { model: "org/model", gpu: "b200", count: 1, workspace: api.meSlug, wait: true, timeout: 1 });
+      const waited = await mcpCall("rightnow_optimize", { model: "org/model", gpu: "b200", count: 1, ours: true, workspace: api.meSlug, wait: true, timeout: 1 });
       const result = waited.structuredContent;
       expect(result.data).toMatchObject({ started: null, lookup_requires_permission: true });
       expect(result.human).toBeUndefined();
@@ -364,7 +365,7 @@ describe("arguments in the shapes a strict client checks (G14)", () => {
     const r = await (async () => {
       try {
         api.meSlug = "studio";
-        return await mcpCall("rightnow_check", { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, workspace: api.meSlug });
+        return await mcpCall("rightnow_check", { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, ours: true, workspace: api.meSlug });
       } finally {
         api.meSlug = prior;
       }
@@ -384,7 +385,7 @@ describe("arguments in the shapes a strict client checks (G14)", () => {
     const digest = next.arguments["check-sha256"];
     expect(digest).toMatch(/^[a-f0-9]{64}$/);
     expect(argvOf(optimize, next.arguments)).toEqual(["optimize", "Qwen/Qwen3-8B", "--gpu=b200", "--count=1",
-      "--workspace-id=ws_test01", "--check-sha256=" + digest]);
+      "--ours", "--workspace-id=ws_test01", "--check-sha256=" + digest]);
     // A host of tools gets the call alone, with no shell line to run in its place.
     expect(next).not.toHaveProperty("argv");
   }, 30_000);

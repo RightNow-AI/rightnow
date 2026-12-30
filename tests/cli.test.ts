@@ -1,6 +1,6 @@
 import { ownRunsOpen } from "../src/own/ship.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DEFAULT_API, installExample } from "../src/api/client.ts";
 import { store } from "../src/auth/store.ts";
@@ -34,6 +34,30 @@ function run(...args: string[]) {
 }
 
 describe("the command line", () => {
+  test("changelog reads the ten newest notes offline and --since excludes the named release", () => {
+    const folder = join(import.meta.dir, "../release-notes");
+    const versions = readdirSync(folder).filter(f => /^\d+\.\d+\.\d+\.md$/.test(f)).map(f => f.slice(0, -3))
+      .sort((a, b) => b.localeCompare(a, "en", { numeric: true })).slice(0, 10);
+    const result = run("changelog", "--json");
+    expect([result.code, result.err]).toEqual([0, ""]);
+    const notes: { version: string; says: string }[] = JSON.parse(result.out).data.releases;
+    expect(notes.map(n => n.version)).toEqual(versions);
+    expect(Buffer.byteLength(result.out)).toBeLessThan(8_000);
+    for (const { version, says } of notes) {
+      expect(says).not.toBe("");
+      expect(readFileSync(join(folder, version + ".md"), "utf8").replaceAll("`", "").replace(/\s+/g, " ")).toContain(says);
+    }
+    const since = ["changelog", "--since", versions[1]!];
+    expect(JSON.parse(run(...since, "--json").out).data.releases).toEqual(notes.slice(0, 1));
+    expect(run(...since, "--human").out.trim()).toBe(`rightnow ${versions[0]}\n${notes[0]!.says}`);
+    expect(JSON.parse(run("changelog", "--since", versions[0]!, "--json").out).data.releases).toEqual([]);
+    for (const input of [[], ["2.6"], ["2.6.1-extra"], ["private_value"]]) {
+      const bad = run("changelog", "--since", ...input, "--json");
+      expect(bad.code).toBe(2);
+      expect(bad.out + bad.err).not.toContain("private_value");
+    }
+  });
+
   test("kit pull help separates the access host from the download host", () => {
     const r = run("help", "kit", "pull", "--all", "--human");
     expect(r.code).toBe(0);
@@ -99,24 +123,25 @@ describe("the command line", () => {
     const lines = r.out.trimEnd().split("\n");
     // Usage first, the one line under it, no version line above it and no footer under the options.
     // Reuse the current sign-in when possible. Explain the scope needed before signing in.
-    expect(lines.slice(0, 18)).toEqual([
+    expect(lines.slice(0, 19)).toEqual([
       "Usage: rightnow [OPTIONS] COMMAND [ARGS]...",
       "",
       "  RightNow generates kernels for your model and your GPU.",
       "  What wins is yours to keep.",
       "  Multiple installs? Use this CLI's full path in place of rightnow.",
+      "  Prepare:  rightnow prepare MODEL --gpu here",
       "  Set up:  rightnow setup",
       "  Agent:   rightnow guide",
       "  Today:   rightnow catalog",
       "  Sign in: rightnow login",
-      "  Check:   rightnow check ORG/NAME --gpu KIND --count N",
+      "  Check:   rightnow check ORG/NAME --gpu KIND",
       "           Sends your model ID and settings to RightNow. Creates no order.",
-      "  For this computer use --gpu here. Then run the line it prints. The workspace",
-      "  owner presses Start in the browser.",
+      "  Runs use your GPUs. On that computer use --gpu here. The workspace owner",
+      "  presses Start in the browser.",
       "  Guide:   rightnow guide --help",
       "  Plan:    rightnow guide --plan",
       "  Account: rightnow whoami",
-      "  Preview: rightnow check --dry-run ORG/NAME --gpu KIND --count N",
+      "  Preview: rightnow check --dry-run ORG/NAME --gpu KIND",
       "           Keep --dry-run to preview offline. Nothing is sent.",
     ]);
     // What the first screen no longer explains stands on the page of its command.
@@ -132,33 +157,31 @@ describe("the command line", () => {
       return lines.slice(at + 1, end === -1 ? undefined : end).map((l) => l.trim().split(/\s{2,}/)[0]);
     };
     // The check comes before the ask it checks. Its line names At most and the reason, never a fit check as a gate.
-    expect(group("Commands:")).toEqual(["check", "prepare", "optimize", "catalog", "deploy"]);
+    expect(group("Commands:")).toEqual(["prepare", "check", "optimize", "catalog"]);
     const commandWidth = Math.max(...lines.slice(lines.indexOf("Commands:") + 1, lines.indexOf("Environment:"))
       .filter((line) => line.startsWith("  ")).map((line) => line.trim().split(/\s{2,}/)[0]!.length));
     expect(lines).toContain("  " + "check".padEnd(commandWidth + 2) + "Check if a run can start and see At most.");
     expect(r.out).not.toMatch(/fit check|orders nothing/i);
     expect(lines).toContain("  " + "setup".padEnd(commandWidth + 2) + "Set up coding agents on this computer, and sign in.");
-    expect(said("setup", "agent")).toContain("Claude Code setup checks your sign-in with RightNow, even in a dry run.");
+    expect(said("setup", "agent")).toContain("Claude Code setup checks your sign-in with RightNow. Previews skip this check.");
     expect(said("doctor")).toContain("Checks stay local unless you use --network.");
     expect(said("doctor")).toContain("Use alone to list blocked service addresses. Sends no machine details.");
     expect(said("detect")).toContain("Queries the engine. Sends nothing to RightNow.");
     expect(said("detect")).toContain("Variable holding the key. Sends its value only to --url.");
     expect(group("Runs:")).toEqual(["runs", "run", "logs", "withdraw", "place", "stop", ...(ownRunsOpen() ? ["connect"] : [])]);
-    expect(group("Kits:")).toEqual(["kit", "update"]);
-    expect(group("Onboarding:")).toEqual(["setup"]);
-    expect(group("Measure:")).toEqual(["doctor", "bench"]);
-    expect(group("Configuration:")).toEqual(["login", "whoami", "logout", "guide", "mcp"]);
-    // What the page of one command and the page of the environment say stands here once more, so this page leaves out nothing.
-    expect(group("Also:").filter(name => /^[a-z]/.test(name!))).toEqual(expect.arrayContaining(["gpu-test", "detect", "brief", "shape", "models", "trace", "profile", "completion", "version"]));
+    expect(group("Kits:")).toEqual(["deploy", "kit", "update"]);
+    expect(group("Measure:")).toEqual(["doctor", "gpu-test", "detect", "brief", "shape", "models", "bench", "trace"]);
+    expect(group("Configuration:")).toEqual(["setup", "uninstall", "login", "whoami", "logout", "profile", "guide", "completion", "mcp", "version", "upgrade", "changelog", "report"]);
     const variables = run("help", "environment").out.trimEnd().split("\n");
     expect(r.out).toContain(variables.slice(variables.indexOf("Environment:")).join("\n"));
     expect(lines.slice(lines.indexOf("More:"), lines.indexOf("Options:") - 1)).toEqual(["More:", "  Help on one: rightnow COMMAND --help"]);
     // --human is the way back to text in a coding agent's shell.
     expect(lines.slice(lines.indexOf("Options:"))).toEqual([
       "Options:",
-      "  --json      One JSON document on stdout, for agents.",
-      "  --human     Text for a person, even in a coding agent's shell.",
-      "  -h, --help  Show this message and exit.",
+      "  --json       One JSON document on stdout, for agents.",
+      "  --human      Text for a person, even in a coding agent's shell.",
+      "  -q, --quiet  Show changes without motion or colour.",
+      "  -h, --help   Show this message and exit.",
     ]);
     // What a person can set in the shell has a page of its own, and the first screen names it.
     expect(run("help", "environment").out.trimEnd().split("\n")).toEqual([
@@ -168,6 +191,7 @@ describe("the command line", () => {
       "",
       "Environment:",
       "  NO_COLOR=1                No colour.",
+      "  RIGHTNOW_QUIET=1          No motion or colour, like --quiet.",
       "  RIGHTNOW_NO_BROWSER=1     Use a device code for sign-in.",
       "  RIGHTNOW_CONFIG_DIR=PATH  The sign-in's folder (full path), one per workspace.",
       "  RIGHTNOW_PROFILE=NAME     Keep this local profile for model checks and runs.",
@@ -188,9 +212,9 @@ describe("the command line", () => {
     const listed = HELP_GROUPS.flatMap((g) => g.items.map(([name]) => name));
     expect(new Set(listed).size).toBe(listed.length);
     for (const w of new Set(COMMANDS.map((c) => c.words[0]!))) { expect(listed, w).toContain(w); expect(r.out).toMatch(new RegExp(`^  (?:.*, )?${w}(?:,|  |$)`, "m")); }
-    // --json keeps its shape: every command in the catalog's order.
+    // --json keeps its shape and begins with the agent's first command.
     const doc = JSON.parse(run("--help", "--json").out);
-    expect(doc.data.commands[0].words).not.toEqual(["doctor"]);
+    expect(doc.data.commands[0].words).toEqual(["prepare"]);
   });
 
   test("operator help keeps environment names readable at narrow widths and out of JSON", () => {
@@ -287,7 +311,7 @@ describe("the command line", () => {
         expect(JSON.parse(alone.out)).toEqual(JSON.parse(named.out));
       }
       const doc = JSON.parse((await cli("setup", "--target", "claude", "--dry-run", "--json")).out);
-      expect(doc).toMatchObject({ ok: true, command: "setup agent", data: { target: "claude", signed_in: true, workspace: "Test Workspace" } });
+      expect(doc).toMatchObject({ ok: true, command: "setup agent", data: { target: "claude", dry_run: true, signed_in: null, workspace: null } });
       // Run as a coding agent's shell tool runs it (stdin a pipe, no terminal): refused, and no skill is written.
       const piped = await cli("setup", "--target", "claude", "--json");
       expect(piped.code).toBe(3);
@@ -318,7 +342,7 @@ describe("the command line", () => {
       "                             Use separately from --wait, --until and --timeout.",
       "                             Ctrl-C stops updates, leaving the run active.",
       "  -w, --wait                 Print the run when it changes.",
-      "  --until done               With --wait, follow until completion, Start,",
+      "  --until done               Wait until completion, Start,",
       "                             payment or timeout.",
       "  --timeout SECONDS          Default 10 minutes per change or 24 hours with",
       "                             --until done in your terminal.",
@@ -336,9 +360,9 @@ describe("the command line", () => {
       "                             With --workspace, both must match.",
       "Resume:",
       "  --save-resume NAME         Save this read for 30 days or until sign-out.",
-      "                             Keep both workspace values and all checks.",
+      "                             Keep the workspace ID and all checks.",
       "                             Use your own terminal without --wait or --watch.",
-      "  --resume NAME              Read the saved run once from the same profile.",
+      "  --resume NAME              Read a saved run. Add --watch or --open.",
       "                             Use this instead of a run ID in your own terminal.",
       "  --agent-config             With --resume, print one MCP entry for status.",
       "                             Keep it private. It includes the run ID, workspace",
@@ -365,7 +389,7 @@ describe("the command line", () => {
       "                             of a run that goes on.",
       "  --all                      Leave nothing out of a long JSON answer.",
       "Output and profile:",
-      "  --profile PROFILE          Match the name set in RIGHTNOW_PROFILE.",
+      "  --profile PROFILE          Use this profile over RIGHTNOW_PROFILE.",
       "  --json                     One JSON document on stdout, for agents.",
       "  -h, --help                 Show this message and exit.",
       "",
@@ -393,20 +417,20 @@ describe("the command line", () => {
     expect(update).toContain("  For Python, upgrade rightnow-cli with the same tool and environment.");
     const heading = `  For a standalone copy, run this${inShell ? ` in ${inShell}` : ""}.`;
     expect(update.slice(update.indexOf(heading), update.indexOf(heading) + 2)).toEqual([heading, `  ${installer}`]);
-    // An order needs --count unless --gpu here reads it or each entry carries its own: its Usage line names it, and so does its help under --count.
+    // A single named type defaults to one. The local count comes from the machine.
     for (const word of ["optimize", "check"]) {
       const lines = run("help", word, "--all").out.split("\n");
-      expect(lines[0], word).toBe(`Usage: rightnow ${word} [OPTIONS] MODEL --gpu KIND --count N`);
+      expect(lines[0], word).toBe(`Usage: rightnow ${word} [OPTIONS] MODEL --gpu KIND`);
       // On the machine with the GPUs, here reads this machine's own.
       expect(lines.find((l) => l.startsWith("  --gpu KIND ")), word).toContain("or here for this machine's");
       const gpu = lines.join(" ").replace(/\s+/g, " ");
       expect(gpu, word).toContain("--gpu here reads this machine's GPU type and count.");
       expect(gpu, word).toContain("For an unlisted GPU a check also sends maker, name, type, memory, free memory and free disk.");
       const at = lines.findIndex((l) => l.startsWith("  --count N "));
-      const column = lines[at]!.indexOf("GPUs per type.");
+      const column = lines[at]!.indexOf("One GPU by default");
       expect(lines.slice(at, at + 2).map((l) => l.slice(column)), word).toEqual([
-        "GPUs per type. Required unless you use here",
-        "or give each count, as in --gpu KIND:1,OTHER:2.",
+        "One GPU by default. With here, read the local count.",
+        "For several types use --count, or KIND:N for each.",
       ]);
       expect(lines[at + 1]!.slice(0, column).trim(), word).toBe("");
     }
@@ -432,11 +456,11 @@ describe("the command line", () => {
       for (const l of lines) {
         // Keep the full approved scope on one copyable line, even if the terminal soft-wraps it.
         if ((name === "check" || name === "optimize") && l === lines.at(-1)) {
-          expect(l).toBe("  rightnow check --workspace-id ID ORG/NAME --gpu KIND --count N");
+          expect(l).toBe("  rightnow check --workspace-id ID ORG/NAME --gpu KIND");
         } else expect(l.length, `${name}: ${l}`).toBeLessThanOrEqual(80);
         expect(l, name).not.toMatch(/[;–—`]|\bdata\.|\bhuman\.|\bthe person\b/u);
         if (l.trim() === "rightnow whoami --json") {
-          expect(["check", "optimize", "run", "runs", "logs", "stop", "withdraw", "place", "kit pull", "kit pack", "deploy", "profile save"]).toContain(name);
+          expect(["check", "prepare", "optimize", "run", "runs", "logs", "stop", "withdraw", "place", "kit pull", "kit pack", "deploy", "profile save"]).toContain(name);
           expect(lines.some((row) => row.trimStart().startsWith("--workspace-id ID ")), name).toBe(true);
         } else if (name === "withdraw" && l.includes("--json") && l !== json) {
           expect(l).toContain("Agents, pipes and --json only return the run page.");

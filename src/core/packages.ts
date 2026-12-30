@@ -21,6 +21,7 @@ export const NPM_IN_WSL = "In Linux inside Windows (WSL), use the Linux line abo
  * Where another program has that name there, the installer leaves it alone, puts ours elsewhere and names the path.
  */
 export const LENT_GET = "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh", LENT_AT = "~/.local/bin/rightnow", LENT_ELSE = "If the installer names another path, type that one.";
+export const LENT_CONNECT = `${LENT_GET} -s -- --connect`;
 /** What is typed on that computer, in this order: rightnow may not be there yet, so the line that gets it stands first. */
 export const linesThere = (...words: readonly string[]): readonly [string, string] => [LENT_GET, [LENT_AT, ...words].join(" ")];
 /** The line that gets a model onto the computer where it is typed: one spelling, at the exact commit where one is fixed. */

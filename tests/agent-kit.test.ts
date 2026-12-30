@@ -13,7 +13,7 @@ import { ERRORS } from "../src/core/codes.ts";
 import { marks } from "../src/core/style.ts";
 import * as local from "../src/kit/local.ts";
 import { DETACH_OUT, DETACH_RECORD, gpuGuard, LOCK, logTail, maskSecrets, modelFolder, openKit, processStart, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
-import { doctor, gradeOf, readAmd, readGpus, readNvidia, runLocal, smOf } from "../src/machine/doctor.ts";
+import { busAddresses, doctor as inspectMachine, gradeOf, readAmd, readGpus as inspectGpus, readNvidia, runLocal, smOf, type Run } from "../src/machine/doctor.ts";
 import { gpuHere, readCatalog } from "../src/remote.ts";
 import { parse } from "../src/core/args.ts";
 import { RECORD_COMMAND } from "../src/trace/record.ts";
@@ -42,6 +42,11 @@ function capture(json: boolean, onEvent?: (e: AgentEvent) => void): Io & { outs:
   const errs: string[] = [];
   return { out: (s) => outs.push(s), err: (s) => errs.push(s), json, outs, errs, ...(onEvent ? { onEvent } : {}) };
 }
+
+// The simulated drivers and service manager belong to one Linux machine on every test host.
+const platform = "linux";
+const doctor = (run: Run, booted = () => false) => inspectMachine(run, booted, undefined, platform, null, undefined, {});
+const readGpus = (run: Run) => inspectGpus(run, platform, null, undefined, false, false);
 
 /**
  * nvidia-smi as a fake that answers as the real one does: `--query-gpu` gives each field asked, in the order asked, one
@@ -1107,6 +1112,26 @@ describe("a GPU in use is told from a free one before warm or verify", () => {
     expect(refused(() => gpuGuard(m, 2, { CUDA_VISIBLE_DEVICES: "1" }, again))?.code).toBe("kit_does_not_fit");
   });
 
+  test("a numbered selection needs bus order even on identical idle GPUs", async () => {
+    const alike = await doctor(nvidia), name = alike.gpu!.name;
+    const mixed = await doctor(nvidiaSmi([nvGpu(name, 0, { mib: 24576 }), nvGpu(name, 1, { mib: 49152 })]));
+    const env = { CUDA_VISIBLE_DEVICES: "1" }, fastest = { ...env, CUDA_DEVICE_ORDER: "FASTEST_FIRST" };
+    const byBus = { ...env, CUDA_DEVICE_ORDER: "PCI_BUS_ID" };
+    expect(refused(() => gpuGuard(mixed, 1, fastest, again))?.code).toBe("gpu_unread");
+    expect(refused(() => gpuGuard(mixed, 1, byBus, again))).toBeNull();
+    expect(refused(() => gpuGuard(alike, 1, fastest, again))?.code).toBe("gpu_unread");
+    expect(refused(() => local.gpuEnv(alike, fastest))?.code).toBe("gpu_unread");
+    expect(refused(() => gpuGuard(alike, 1, env, again))).toBeNull();
+    expect(local.gpuEnv(alike, env)).toEqual(byBus);
+    const byName = { CUDA_VISIBLE_DEVICES: "GPU-1" };
+    expect(local.gpuEnv(mixed, byName)).toEqual(byName);
+    const k = await openKit(await kit("run_busorder"), keys);
+    for (const step of ["serve", "warm", "verify", "rollback"] as const) {
+      expect(local.stepEnv(local.gpuEnv(mixed, env), k, step, model)).toMatchObject(byBus);
+    }
+    expect(env).not.toHaveProperty("CUDA_DEVICE_ORDER");
+  });
+
   test("gpu_unread is a machine refusal a person reads in plain words", () => {
     expect(ERRORS.gpu_unread.exit).toBe("machine");
     expect(ERRORS.gpu_unread.say).toBe("This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them. Check nvidia-smi, amd-smi or rocm-smi. Pass --allow-unread-gpus only when no engine or server runs on them.");
@@ -1836,7 +1861,7 @@ describe("a long step says it runs, can be stopped from outside, and a failure c
     api.kits.set(run, makeKit(run, [{ path: "manifest.json", data: uk(run) }]));
     const e = await failure(pullKit({ session, id: run, dir: join(root, run), keys, signal: AbortSignal.abort() }));
     expect(e?.code).toBe("kit_pull_stopped");
-    expect(e?.hint).toBe("Run the same command again. It resumes where it stopped.");
+    expect(e?.hint).toBe("Any bytes already downloaded are kept. Run the same command to resume.");
   });
 
   test("trace record says where it listens as an event, and a stop from outside ends the recording", async () => {
@@ -2013,13 +2038,25 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
       asked.push(argv.join(" "));
       return smi(argv);
     };
-    const withCap = noting(nvidiaSmi([nvGpu("NVIDIA B200 SXM6 180GB", 0, { cap: "10.0" })]));
-    expect(await readNvidia(withCap)).toMatchObject({ name: "NVIDIA B200 SXM6 180GB", count: 1, sm: "sm_100", runtime: "13.0" });
+    // A complete answer includes the bus address and saves a second question when the card is lent.
+    const withCap = noting(nvidiaSmi([{ ...nvGpu("NVIDIA B200 SXM6 180GB", 0, { cap: "10.0" }), "pci.bus_id": "0000:01:00.0" }]));
+    const gpu = await readNvidia(withCap);
+    expect(gpu).toMatchObject({ name: "NVIDIA B200 SXM6 180GB", count: 1, sm: "sm_100", runtime: "13.0" });
+    expect(await busAddresses(gpu, [0], withCap)).toEqual(["0000:01:00.0"]);
+    expect(JSON.stringify(gpu)).not.toContain("01:00.0");
     expect(asked.filter((a) => a.includes("--query-gpu"))).toHaveLength(1);
+    asked.length = 0;
+    const noCap = noting(nvidiaSmi([{ ...nvGpu("Fixture", 0), "pci.bus_id": "0000:02:00.0" }]));
+    const withoutCap = await readNvidia(noCap);
+    expect(withoutCap).toMatchObject({ name: "Fixture", count: 1, sm: null });
+    expect(await busAddresses(withoutCap, [0], noCap)).toEqual(["0000:02:00.0"]);
+    expect(asked.filter(a => a.includes("--query-gpu"))).toHaveLength(2);
     asked.length = 0;
     const oldDriver = noting(nvidiaSmi([nvGpu("NVIDIA B200", 0, { driver: "535.10.01" })]));
     expect(await readNvidia(oldDriver)).toMatchObject({ name: "NVIDIA B200", count: 1, driver: "535.10.01", sm: null });
     expect(asked.filter((a) => a.includes("--query-gpu"))).toEqual([
+      "nvidia-smi --query-gpu=name,memory.total,driver_version,index,uuid,memory.used,compute_cap,pci.bus_id --format=csv,noheader,nounits",
+      "nvidia-smi --query-gpu=name,memory.total,driver_version,index,uuid,memory.used,pci.bus_id --format=csv,noheader,nounits",
       "nvidia-smi --query-gpu=name,memory.total,driver_version,index,uuid,memory.used,compute_cap --format=csv,noheader,nounits",
       "nvidia-smi --query-gpu=name,memory.total,driver_version,index,uuid,memory.used --format=csv,noheader,nounits",
     ]);
@@ -2045,7 +2082,9 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
 
   test("doctor asks nvidia-smi what each GPU is and how much of it is in use in one --query-gpu read", async () => {
     const asked: string[] = [];
-    const smi = nvidiaSmi([nvGpu("NVIDIA B200", 0, { cap: "10.0", uuid: "GPU-a", used: 40000 }), nvGpu("NVIDIA B200", 1, { cap: "10.0", uuid: "GPU-b" })], { apps: "GPU-a, 1234\n" });
+    // The one-read driver answers the bus field too.
+    const smi = nvidiaSmi([{ ...nvGpu("NVIDIA B200", 0, { cap: "10.0", uuid: "GPU-a", used: 40000 }), "pci.bus_id": "0000:01:00.0" },
+      { ...nvGpu("NVIDIA B200", 1, { cap: "10.0", uuid: "GPU-b" }), "pci.bus_id": "0000:02:00.0" }], { apps: "GPU-a, 1234\n" });
     const r = await doctor((argv) => {
       asked.push(argv.join(" "));
       return smi(argv);
@@ -2054,7 +2093,7 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
     expect(r.gpus).toEqual([{ index: 0, memory_used_mib: 40000, busy: true }, { index: 1, memory_used_mib: 0, busy: false }]);
     // The one word that an older driver does not know is asked by itself, on Linux alone: it refuses a whole query for it.
     const mode = (a: string) => a.includes("addressing_mode"), smiCalls = asked.filter((a) => a.startsWith("nvidia-smi") && !mode(a));
-    expect(asked.filter(mode)).toHaveLength(process.platform === "linux" ? 1 : 0);
+    expect(asked.filter(mode)).toHaveLength(1);
     expect(smiCalls.filter((a) => a.includes("--query-gpu"))).toHaveLength(1);
     // That read, the header with the CUDA version, and the compute processes: nothing is asked twice.
     expect(smiCalls).toHaveLength(3);
@@ -2091,7 +2130,7 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
     });
     expect(g.gpu).toMatchObject({ name: "NVIDIA B200", sm: "sm_100" });
     expect(g.gpus).toEqual([{ index: 0, memory_used_mib: 0, busy: false }]);
-    expect([...new Set(asked)]).toEqual(["nvidia-smi"]);
+    expect([...new Set(asked)]).toEqual(["nvidia-smi", "amd-smi", "rocm-smi", "cat"]);
   });
 
   test("--gpu here: this machine's GPU is matched to RightNow's catalog by the words of its name, never a list of cards", () => {
@@ -2290,7 +2329,7 @@ describe("doctor's words say what the kit needs, and no more", () => {
     expect(container.value).toBeNull();
     expect(container.why).toContain("installed");
     const host = (await doctor(installed, () => true)).checks.find((c) => c.id === "systemd")!;
-    expect(host.state).toBe(process.platform === "linux" ? "true" : "false");
+    expect(host.state).toBe("true");
     for (const systemd of [container, host]) {
       expect(systemd.why).toContain("data.line");
       expect(systemd.why).toContain("rightnow kit serve KIT_DIR --model MODEL_DIR --json");

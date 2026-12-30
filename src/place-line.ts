@@ -214,20 +214,18 @@ async function offerOf(p: Parsed, io: Io): Promise<Next | null> {
  * answer stays as it was, to the letter. Whoever is not signed in is asked nothing, and a preview sends nothing.
  */
 export function offersPlace(run: Command["run"]): Command["run"] {
-  const theirs = (p: Parsed): boolean => !p.flags.has("dry-run") && (p.flags.has("own") || p.flags.has("personal"));
   return async (p, io) => {
-    // `--gpu here` is their own GPU as well. Read before the run, which puts the name of this computer's GPU in its place.
-    const here = !p.flags.has("dry-run") && p.flags.get("gpu") === "here" && ownRoadHere();
+    const theirs = !p.flags.has("dry-run") && !bool(p, "ours") && !p.flags.has("start-attempt");
     let r: Result;
     try { r = await run(p, io); }
     catch (e) {
-      const step = e instanceof CliError && FULL.has(e.code) && (here || theirs(p)) ? await offerOf(p, io) : null;
+      const step = e instanceof CliError && !e.data?.if_yes && FULL.has(e.code) && theirs ? await offerOf(p, io) : null;
       if (!step || !(e instanceof CliError)) throw e;
       const person = "person" in e && typeof e.person === "string" ? e.person : ERRORS[e.code].say;
       throw Object.assign(new CliError(e.code, e.message, e.exit, [e.hint, OFFER].filter(Boolean).join(" "), { retry: e.retry, data: e.data, human: e.human, next: [...(e.next ?? []), step] }), { person: `${person}\nNext: ${nextLine(step)}` });
     }
     const data = r.data as { start_stop?: unknown; signed_in?: unknown; next_step?: unknown } | null;
-    const step = data && typeof data.start_stop === "string" && FULL.has(data.start_stop) && data.signed_in !== false && (here || theirs(p)) ? await offerOf(p, io) : null;
+    const step = data && typeof data.start_stop === "string" && FULL.has(data.start_stop) && data.signed_in !== false && !r.ifYes && theirs ? await offerOf(p, io) : null;
     if (!step) return r;
     return { ...r, data: { ...data, next_step: [data!.next_step, OFFER].filter(Boolean).join(" ") }, text: `${r.text ?? ""}\nNext: ${nextLine(step)}`, next: [...(r.next ?? []), step] };
   };

@@ -8,7 +8,7 @@ import { CliError, usage } from "../core/errors.ts";
 import { outsideProject } from "../core/programs.ts";
 import { commandLine, event, fmt, nextLine, nextStep, type Io, type Next, type Result } from "../core/output.ts";
 import { marks, rows } from "../core/style.ts";
-import { markGone, processMark, visibleCards } from "../kit/local.ts";
+import { BY_BUS, gpuEnv, markGone, processMark, visibleCards } from "../kit/local.ts";
 import { STEP_MARK, stepMark, StepProcesses } from "../kit/started.ts";
 import { readAddressing, readBeside, readGpus, runNamed, unreadAdvice, unreadData, type GpuUse, type Run } from "./doctor.ts";
 import { toolsOfMac } from "./mac-tools.ts";
@@ -44,7 +44,8 @@ export const PASSED: readonly string[] = [
 /** Where the test's programs put what they would keep: in the test's own folder, which is taken away. */
 const KEPT_HERE = ["TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME", "CUDA_CACHE_PATH", "TRITON_CACHE_DIR", "ACPP_APPDB_DIR"] as const;
 /** The GPUs in the order the GPU's own tool counts them, no memory taken ahead, and no usage report to a maker. */
-const FIXED = { CUDA_DEVICE_ORDER: "PCI_BUS_ID", XLA_PYTHON_CLIENT_PREALLOCATE: "false", PYTHONDONTWRITEBYTECODE: "1", DO_NOT_TRACK: "1" } as const;
+const [order, byBus] = BY_BUS.CUDA_VISIBLE_DEVICES!;
+const FIXED = { [order]: byBus, XLA_PYTHON_CLIENT_PREALLOCATE: "false", PYTHONDONTWRITEBYTECODE: "1", DO_NOT_TRACK: "1" } as const;
 
 /** The person's own folders and the system's, which stay as they are said. */
 const KEPT_AS_SAID: ReadonlySet<string> = new Set(["HOME", "XDG_RUNTIME_DIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SystemRoot", "WINDIR", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]);
@@ -313,7 +314,7 @@ interface Site { gpu: Awaited<ReturnType<typeof readGpus>>["gpu"]; /** Where non
 async function readSite(run: Run, env: Env, platform: string): Promise<Site> {
   const [machine, addressing] = await Promise.all([readGpus(run, platform, undefined, undefined, true), readAddressing(run, platform)]), beside = await readBeside(machine.gpu, run);
   if (machine.gpu?.vendor === "nvidia" && addressing) machine.gpu.addressing_mode = addressing;
-  const all = [...machine.gpus ?? []].sort((a, b) => a.index - b.index), { name, chosen, unmapped } = visibleCards(machine, env);
+  const all = [...machine.gpus ?? []].sort((a, b) => a.index - b.index), { name, chosen, unmapped } = visibleCards(machine, gpuEnv(machine, env));
   // Its memory can be read where its use was not. -1: this shell chose one that was not read.
   const first = all[0]?.index ?? Math.min(...beside.keys()), index = unmapped ? -1 : chosen ? chosen.cards[0]?.index ?? -1 : first;
   const card: GpuUse | undefined = all.find(g => g.index === index), own = beside.get(index);

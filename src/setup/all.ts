@@ -1,9 +1,10 @@
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
+import { VERSION } from "../core/version.ts";
 import { bool, only, type Parsed } from "../core/args.ts";
 import { agentHost } from "../core/agent.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { heldToNpm } from "../core/npm-program.ts";
-import { commandLine, humanWaitLine, lineShell, mcpEntry, nextLine, nextStep, type Io, type McpMode, type Result } from "../core/output.ts";
+import { commandLine, humanWaitLine, lineShell, mcpEntry, nextLine, nextStep, ownLine, type Io, type McpMode, type Result } from "../core/output.ts";
 import { colourOn, marks, paintLines, rows } from "../core/style.ts";
 import { answeredYes, type Keyboard } from "../core/yes.ts";
 import { personHere } from "../profiles/profiles.ts";
@@ -38,6 +39,7 @@ interface Line {
   /** Our entry as it stands or would stand there. */
   entry?: string;
   old?: EntryPlan["old"];
+  version?: string | null;
 }
 interface Piece { line: Line; does: (() => Why | null) | null }
 
@@ -70,14 +72,15 @@ const says = (l: Line): string => DID[l.state] ?? (l.state === "kept" ? `left as
   : l.state === "already" ? "is in place" : l.state === "absent" ? "nothing of ours is there" : (l.agent === SKILL ? SKILL_CHANGE : CHANGE)[l.change!]);
 
 /** The skill, planned without a change: its own step (placeSkill) decides what is ours, and its refusals are one more file that was left. */
-function skillPiece(sys: SetupSystem, remove: boolean): Piece {
+function skillPiece(sys: SetupSystem, remove: boolean, show: boolean): Piece {
   const path = join(skillDir(sys), "SKILL.md"), there = sys.kind(path) !== null;
   const line = (state: Line["state"], more: Partial<Line> = {}): Line => ({ agent: SKILL, path, state, ...more });
   const step = (mode: "plan" | "add" | "remove"): Line => {
     try {
       const r = placeSkill(sys, mode);
-      if (r.state === "kept_theirs" || r.state === "kept_changed") return line("kept", { why: r.from !== null && skillNewer(r.from) ? "newer" : "own_entry" });
-      return line(r.state, { change: remove ? "delete" : there ? "renew" : "create" });
+      const stamp = show ? { version: r.from } : {};
+      if (r.state === "kept_theirs" || r.state === "kept_changed") return line("kept", { ...stamp, why: r.from !== null && skillNewer(r.from) ? "newer" : "own_entry" });
+      return line(r.state, { ...stamp, change: remove ? "delete" : there ? "renew" : "create" });
     } catch (e) {
       if (!(e instanceof CliError) || e.code !== "skill_blocked") throw e;
       return line("kept", { why: e.data?.reason === "not_writable" ? "not_writable" : "not_a_file" });
@@ -116,20 +119,41 @@ export async function setupAll(p: Parsed, io: Io, deps: AllDeps = {}): Promise<R
 }
 
 async function configureAll(p: Parsed, io: Io, deps: AllDeps): Promise<Result> {
-  only(p, ["dry-run", "remove"]);
+  const show = bool(p, "show");
+  if (p.flags.has("show") && !show) throw usage("Use --show without a value.");
+  only(p, show ? ["show"] : ["dry-run", "remove"]);
   // What a coding agent reads changes only by the person's own hand: never from a tool call.
   if (io.entry !== "shell") throw usage("rightnow setup changes what your coding agents read, so it runs only in your own shell.", "Ask the person to run rightnow setup in their terminal.");
   const sys = deps.sys ?? REAL_SETUP, m = marks(), remove = bool(p, "remove"), dry = bool(p, "dry-run");
-  const person = !dry && !io.json && (deps.person ?? personHere(io, sys.env));
+  const person = !show && !dry && !io.json && (deps.person ?? personHere(io, sys.env));
   const here = AGENT_FILES.filter(a => a.command !== null && (remove || agentHere(a, sys))), hosts = hostsFound(sys);
   // The entry names our own program, and after npm on Windows npm's starter looks at that one first.
-  if (!remove) await (deps.held ?? heldToNpm)(entryBin(sys), sys.platform);
+  if (!remove && !show) await (deps.held ?? heldToNpm)(entryBin(sys), sys.platform);
   const entry = mcpEntry(entryBin(sys), sys.platform), want = entry.mcpServers.rightnow;
   const found = [...(hosts.includes(SKILL) ? [SKILL] : []), ...AGENT_FILES.filter(a => agentHere(a, sys)).map(a => a.name)];
-  const pieces = [...(remove || hosts.includes(SKILL) ? [skillPiece(sys, remove)] : []), ...here.map(a => filePiece(planEntry(a, sys, remove ? null : want), sys.platform))]
+  const pieces = [...(remove || hosts.includes(SKILL) ? [skillPiece(sys, remove, show)] : []), ...here.map(a => filePiece(planEntry(a, sys, remove ? null : want), sys.platform))]
     .filter(x => !remove || x.line.state !== "absent");
   if (![want.command, ...pieces.map(x => x.line.path)].every(displayablePath)) throw usage("A path here cannot be shown safely.", "Use a path without control characters.");
   const open = pieces.filter(x => x.does !== null), all = pieces.map(x => x.line);
+
+  if (show) {
+    // A tools entry has no stamp. Only a direct reference to this executable identifies its version.
+    const agents = all.map(({ agent, path, state, change, why, version, old }) => {
+      const kind = agent === SKILL ? "guide" : "tools";
+      const installed = state === "already" || change === "renew" || version || old ? true
+        : state === "planned" ? false : null;
+      if (kind === "tools" && state === "already" && isAbsolute(want.command) && want.command === entryBin(sys)) version = VERSION;
+      return { agent, path, state, change, why, kind, installed, version: version ?? null };
+    });
+    const lines = agents.map(l => {
+      const have = l.installed === false ? "missing" : l.installed === null ? "unconfirmed" : l.version ?? "version unknown";
+      const next = l.state === "already" ? "no change" : l.state === "kept" ? says(l)
+        : l.change === "renew" ? "would update" : "would add";
+      return `${l.agent}  ${l.kind}  ${have}  ${next}\n  ${l.path}`;
+    });
+    return { command: "setup agent", data: { target: null, dry_run: true, signed_in: null, setup_version: VERSION, agents, found },
+      text: [`RightNow setup ${VERSION}`, ...(lines.length ? lines : ["No coding agents found."]), "Nothing was changed."].join("\n") };
+  }
 
   const back = nextLine(nextStep(["setup"], null, { remove: true }));
   const block = JSON.stringify(entry, null, 2).split("\n").map(l => "  " + l);
@@ -140,6 +164,7 @@ async function configureAll(p: Parsed, io: Io, deps: AllDeps): Promise<Result> {
   /** A file of theirs that was left and has no entry named rightnow that we saw: the person puts ours in, or looks for it. */
   const left = (lines: readonly Line[]): Line[] => lines.filter(l => l.state === "kept" && l.agent !== SKILL && l.why !== "own_entry");
   const list = all.length ? [title, ...table(all)] : [remove ? `${m.going} rightnow setup wrote nothing here.` : `${m.going} No coding agent that rightnow knows is on this computer.`];
+  const check = () => `Use your public model's name and GPU type.\n  ${ownLine("check", "ORG/NAME", "--gpu", "KIND")}`;
   const data = (wrote: boolean, more: Record<string, unknown> = {}): Record<string, unknown> => ({ target: null, dry_run: !wrote, agents: pieces.map(x => x.line), ...(!remove && { entry }), found, signed_in: null, ...more });
 
   if (!person || (open.length === 0 && (remove || all.length === 0))) {
@@ -151,7 +176,7 @@ async function configureAll(p: Parsed, io: Io, deps: AllDeps): Promise<Result> {
       ...(remove && left(all).length > 0 ? ["", "Look there yourself for an entry named rightnow."] : []),
       ...(!remove && all.length > 0 ? ["", "No key and no sign-in goes into these files.", `Back again: ${back}`] : []),
       ...(!person && open.length > 0 ? ["", `${m.going} Nothing was ${remove ? "taken away" : "written"}.`, `${m.wait} ${dry ? "To do it" : "Only the person does it"}: in ${where}, outside an editor and an agent, type`, `  ${type}`] : []),
-      ...(all.length === 0 && !remove ? ["", `Next: ${nextLine(nextStep(["guide"], null))}`] : []),
+      ...(all.length === 0 && !remove ? ["", person ? check() : `Next: ${nextLine(nextStep(["guide"], null))}`] : []),
     ].join("\n"), ...(!dry && open.length > 0 && { exit: "refused" as const, exitMeans: `Nothing was ${remove ? "taken away" : "written"}. Only the person does it, in a terminal of their own.` }) };
   }
 
@@ -160,7 +185,7 @@ async function configureAll(p: Parsed, io: Io, deps: AllDeps): Promise<Result> {
     err([...list, "", `The entry starts: ${commandLine([want.command, ...want.args], lineShell(sys.platform, sys.env))}`, "No key and no sign-in goes into these files.",
       `For any other agent: ${configLine()}`, `Back again: ${back}`, ""]);
     const yes = await answeredYes(open.length === 1 ? "Write it? [y/N] " : "Write them? [y/N] ", io.signal, false, deps.keyboard);
-    if (yes !== true) return { command: "setup agent", data: data(false), text: `${m.going} Nothing was written.`, ...(yes === null && { exit: "stopped" as const }) };
+    if (yes !== true) return { command: "setup agent", data: data(false), text: `${m.going} Nothing was written.${yes === false ? "\n" + check() : ""}`, ...(yes === null && { exit: "stopped" as const }) };
   }
   for (const x of open) {
     const why = x.does!();

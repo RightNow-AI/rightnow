@@ -32,27 +32,27 @@ import { readRun } from "./verification-post.ts";
  */
 
 /** What kit check says of a kit on this machine, as far as this command needs it (kit/run.ts checkStepKit). */
-interface Facts { checked_here: string | null; whole_needed?: boolean; /** Its model hears: the person's own recordings are part of its check. */ needs_sounds?: boolean; /** It was judged on the buyer's own requests, and its check needs them. */ needs_rows?: boolean; /** Null: only its own check says it. */ runs_here: boolean | null; this_machine: { gpu: string; engine: string }; model_folder: string | null; verify_s: number; verify_most_s?: number | null; /** Why its length has a second end. */ verify_why?: string; /** Null: its one look is beside a server that runs already. */ verify_whole_s: number | null; verify_gpus: number; /** The Python for the person's own program, where it is not theirs (UseIn). */ use_python?: string; use_needs?: string }
+interface Facts { uses_gpus?: { gpus: number[]; in_front: string; says: string }; checked_here: string | null; whole_needed?: boolean; /** Its model hears: the person's own recordings are part of its check. */ needs_sounds?: boolean; /** It was judged on the buyer's own requests, and its check needs them. */ needs_rows?: boolean; /** Null: only its own check says it. */ runs_here: boolean | null; this_machine: { gpu: string; engine: string }; model_folder: string | null; verify_s: number; verify_most_s?: number | null; /** Why its length has a second end. */ verify_why?: string; /** Null: its one look is beside a server that runs already. */ verify_whole_s: number | null; verify_gpus: number; /** The Python for the person's own program, where it is not theirs (UseIn). */ use_python?: string; use_needs?: string }
 
 const MODEL_ASK = "<model folder>";
 /** What only the older kits' update needs, by its option and its flag. */
 const OLDER = [["fromSelection", "--from-selection"], ["fromOffer", "--from-offer"], ["retryCheck", "--retry-check"], ["finishUpdate", "--finish-update"], ["backgroundWarm", "--background-warm"], ["post", "--post"]] as const;
 
 /** How the person uses a kit that its own check verified here: a server by its start line, a library call by its folder, their own engine by the word in front. */
-function useOf(k: StepKit, f: Facts, at: string): { data: SizeData & { serve: string[]; use?: string[]; use_python?: string; use_needs?: string; use_step?: string; way_back?: string; lengths?: Lengths; words?: EngineWords; adds?: string[] }; lines: string[] } {
+function useOf(k: StepKit, f: Facts, at: string): { data: SizeData & { serve: string[]; uses_gpus?: Facts["uses_gpus"]; before_use?: string; use?: string[]; use_python?: string; use_needs?: string; use_step?: string; way_back?: string; lengths?: Lengths; words?: EngineWords; adds?: string[] }; lines: string[] } {
   if (!passedHere(f.checked_here)) return { data: { serve: [] }, lines: [] };
-  const e = k.step.engine;
+  const e = k.step.engine, gpu = f.uses_gpus, selection = gpu ? { uses_gpus: gpu } : {};
   if (e) {
     const words = wordsOf(k.dir, e);
-    return { data: { serve: [], words, adds: e.adds }, lines: ["An engine that runs now keeps the kit it was started with. To use this one, start it anew with this kit's word:", ...wordLines(words, e), ...wordNotes(words, e, process.env)] };
+    return { data: { serve: [], ...selection, words, adds: e.adds }, lines: [...(gpu ? [gpu.says] : []), "An engine that runs now keeps the kit it was started with. To use this one, start it anew with this kit's word:", ...wordLines(words, e), ...wordNotes(words, e, process.env)] };
   }
   if (k.step.serve) {
     const serve = [selfBin(), "kit", "serve", at, ...(f.model_folder ? ["--model", f.model_folder] : [])];
-    return { data: { serve }, lines: ["A server that runs now keeps the kit it was started with. To use this one, stop it and start in your own terminal:", `  ${commandLine(serve)}`] };
+    return { data: { serve, ...selection }, lines: ["A server that runs now keeps the kit it was started with. To use this one, stop it and start in your own terminal:", `  ${gpu ? gpu.in_front + " " : ""}${commandLine(serve)}`] };
   }
   const where: UseIn = { ...(f.use_python !== undefined && { use_python: f.use_python }), ...(f.use_needs !== undefined && { use_needs: f.use_needs }) }, its = useData(k.dir, f.model_folder ?? MODEL_ASK, where, k.step.papers.called);
   const sizes = sizeData(k.step.papers);
-  return { data: { serve: [], ...its, ...lengthsData(k.step.papers), ...sizes }, lines: ["Your own code keeps the kit whose folder it names. To use this one:", ...its.use.map(l => `  ${l}`), ...takesSizes(sizes).lines, its.way_back, ...everyLength(k.step.papers.lengths), ...callWords(paperData(k.step.papers))] };
+  return { data: { serve: [], ...selection, ...its, ...lengthsData(k.step.papers), ...sizes }, lines: [...(f.uses_gpus ? [f.uses_gpus.says] : []), its.before_use, "Your own code keeps the kit whose folder it names. To use this one:", ...its.use.map(l => `  ${l}`), ...takesSizes(sizes).lines, its.way_back, ...everyLength(k.step.papers.lengths), ...callWords(paperData(k.step.papers))] };
 }
 
 export const updateStep = (dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promise<Result> => kitOpensOnce(() => update(dir, o, io, d));
@@ -72,7 +72,7 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
   // The kit in use is the one the home names, also when another kit's folder was given.
   const cur = loc.otherHome ? await open(homeKit(loc.home, loc.otherHome.current), run) : named, root = dirname(cur.dir);
   const ref = (k: StepKit) => ({ kit_id: k.manifest.kit_id, dir: k.dir });
-  const facts = async (k: StepKit): Promise<Facts> => (await checkKit(k.dir, { model: o.model }, d)).data as unknown as Facts;
+  const facts = async (k: StepKit): Promise<Facts> => (await checkKit(k.dir, { model: o.model, tell: true, io }, d)).data as unknown as Facts;
   const look = nextStep(["update"], { name: "dir", value: cur.dir }, { check: true, model: o.model, "no-send": o.noSend || undefined });
   const again = (k: StepKit, f: Facts) => passedHere(f.checked_here) ? {} : { next: [nextStep(["kit", "check"], { name: "dir", value: k.dir }, { model: f.model_folder ?? undefined })] };
   const kept = `Nothing was switched: kit ${cur.manifest.kit_id} stays in use.`;
@@ -96,7 +96,7 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
     // As for a kit sold before: a step back is a switch too, so the kit's own check has to stand here (kit/run.ts unverifiedSwitch).
     const verify = nextStep(["kit", "verify"], { name: "dir", value: prev.dir }, { model: f.model_folder ?? MODEL_ASK, whole: f.whole_needed || undefined, sounds: f.needs_sounds ? SOUNDS_ASK : undefined, requests: f.needs_rows ? ROWS_ASK : undefined });
     const unverified = () => new CliError("start_refused", "The kit before is returned to only once its own check passed on this machine as it is now.", "refused",
-      `${kept} With the person's yes, check it on a free GPU: ${nextLine(verify)}`, { next: [verify], data: { state: "withheld", ran: false, reason: f.checked_here === "gpu_changed" || f.checked_here === "driver_changed" ? f.checked_here : "not_verified" } });
+      `${kept} With the person's yes, check it on a free GPU: ${f.uses_gpus ? f.uses_gpus.in_front + " " : ""}${nextLine(verify)}`, { next: [verify], data: { state: "withheld", ran: false, reason: f.checked_here === "gpu_changed" || f.checked_here === "driver_changed" ? f.checked_here : "not_verified" } });
     if (!passedHere(f.checked_here)) throw unverified();
     await select(prev, () => { if (!passedHere(lastAnswer(prev, env)?.verdict)) throw unverified(); });
     return { command: "update", data: { ...base, state: "switched_back", current: ref(prev), previous: ref(cur), newest: null, verify: null, checked_here: f.checked_here, not_asked: NOT_ASKED, ...use.data },
@@ -160,19 +160,20 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
   };
   if (!passedHere(f.checked_here)) {
     if (o.verify && !o.detach && !io.json && io.waitCapS === undefined && f.verify_whole_s !== null && !f.needs_sounds && !f.needs_rows) {
-      fresh = await verifyKit(next.dir, { model: o.model, post: false, last: false, allowUnread: o.allowUnread, whole: f.whole_needed }, io, d).catch((e: unknown) => {
+      fresh = await verifyKit(next.dir, { model: o.model, post: false, last: false, allowUnread: o.allowUnread, whole: f.whole_needed }, io, { ...d, stepGpus: f.uses_gpus?.gpus }).catch((e: unknown) => {
         throw e instanceof CliError ? new CliError(e.code, e.message, e.exit, `${kept} The new kit is in ${next.dir}.${e.hint ? `\n${e.hint}` : ""}`, { data: e.data, human: e.human, next: e.next, retry: e.retry }) : e;
       });
       f = await facts(next);
     } else if (f.checked_here !== "failed" && f.checked_here !== "below_our_measure") {
       // No check that says something about this kit on this machine yet: it is a step of its own, after its own yes.
       const takes: CheckTime = { s: f.verify_s, most_s: f.verify_most_s }, model = f.model_folder, theirs = f.verify_whole_s === null, check = theirs ? besideNext(next.dir, model) : nextStep(["kit", "verify"], { name: "dir", value: next.dir }, { model: model ?? MODEL_ASK, sounds: f.needs_sounds ? SOUNDS_ASK : undefined, requests: f.needs_rows ? ROWS_ASK : undefined });
+      const prefix = f.uses_gpus ? f.uses_gpus.in_front + " " : "";
       const finish = nextStep(["update"], { name: "dir", value: cur.dir }, { model: model ?? undefined, "expect-kit": newest.kit_id, "no-send": o.noSend || undefined });
       const free = theirs ? `the server that you run already to compare it with, which runs on and gets made-up requests for about ${timeWords(takes)}` : `its GPU${f.verify_gpus === 1 ? "" : "s"} free for about ${timeWords(takes)} to measure speed. If a server is running, you can choose another time`;
       const ask = model === null ? "Ask the person for the folder with this model's files. Then run kit check on data.new_kit.dir with it."
-        : `Ask the person first: the new kit's own check needs ${free}. ${f.verify_why ? `${f.verify_why}. ` : ""}${f.needs_sounds ? `${SOUNDS_SAYS} ` : ""}${f.needs_rows ? `${ROWS_SAYS} ` : ""}${theirs ? `The line for it, with that server's port in it: ${nextLine(check)}. ` : "After a yes run data.if_yes. "}Only once it passed, show its result and ask before data.finish, which switches.`;
-      return { command: "update", data: { ...base, state: "needs_check", newest, new_kit: ref(next), verify: null, checked_here: f.checked_here, ...timeData("verify", takes), serve: [], finish, next_step: ask }, ...(model !== null && !theirs ? { ifYes: check } : { next: [check] }),
-        text: [`${marks().going} Kit ${newest.kit_id} is here, beside the one in use. ${kept}`, ...(f.verify_why ? [`${f.verify_why}.`] : []), `Its own check needs ${free}:`, `  ${nextLine(check)}`, "Once it passes, this switches:", `  ${nextLine(finish)}`].join("\n") };
+        : `Ask the person first: the new kit's own check needs ${free}. ${f.verify_why ? `${f.verify_why}. ` : ""}${f.needs_sounds ? `${SOUNDS_SAYS} ` : ""}${f.needs_rows ? `${ROWS_SAYS} ` : ""}${theirs ? `The line for it, with that server's port in it: ${prefix}${nextLine(check)}. ` : "After a yes run data.if_yes. "}Only once it passed, show its result and ask before data.finish, which switches.`;
+      return { command: "update", data: { ...base, state: "needs_check", ...(f.uses_gpus && { uses_gpus: f.uses_gpus }), newest, new_kit: ref(next), verify: null, checked_here: f.checked_here, ...timeData("verify", takes), serve: [], finish, next_step: ask }, ...(model !== null && !theirs ? { ifYes: check } : { next: [check] }),
+        text: [`${marks().going} Kit ${newest.kit_id} is here, beside the one in use. ${kept}`, ...(f.verify_why ? [`${f.verify_why}.`] : []), `Its own check needs ${free}:`, `  ${prefix}${nextLine(check)}`, "Once it passes, this switches:", `  ${prefix}${nextLine(finish)}`].join("\n") };
     }
   }
   if (!passedHere(f.checked_here)) throw notVerified();

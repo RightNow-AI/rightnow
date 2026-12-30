@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { closeSync, constants, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
+import { besideRenewal } from "../renew.ts";
 import type { ErrorCode } from "../core/codes.ts";
 import { containerFacts } from "../core/container.ts";
 import { CliError, localWriteReason, runPage, usage } from "../core/errors.ts";
@@ -11,8 +12,8 @@ import { servesKits } from "../core/agent.ts";
 import { INTERACTIVE, screensAsked } from "../interactive.ts";
 import { editorTerminal, personHere } from "../profiles/profiles.ts";
 import { nowUtc } from "../trace/trace.ts";
-import { dropBytecode, ensurePrivateCaches, gpuGuard, openKit, stepEnv } from "./local.ts";
-import { gpusNamed } from "../machine/doctor.ts";
+import { dropBytecode, ensurePrivateCaches, gpuEnv, gpuGuard, selectionChanged, openKit, stepEnv } from "./local.ts";
+import { gpusNamed, type Report } from "../machine/doctor.ts";
 import { answers, kitOnText, logEnd, readLog, type KitOn } from "./on.ts";
 import type { KitOp } from "./uk.ts";
 import { PROGRAM_FILES } from "./uk.ts";
@@ -109,8 +110,8 @@ export interface StartSystem {
   /** Local snapshot only. Tests can supply a synthetic folder reader. */
   folderBinding?: typeof privateFolderBinding;
   sleep?: (ms: number) => Promise<void>;
-  /** The GPU guard warm and verify run (gpu_busy, gpu_unread): it throws when a GPU the kit needs is in use. Absent: none. */
-  guardGpus?: (need: number, again: Next, allowUnread: boolean) => void | Promise<void>;
+  /** Return the inventory used by the last guard so the engine counts the same GPUs. */
+  guardGpus?: (need: number, again: Next, allowUnread: boolean, vendor?: string) => void | Promise<void | Pick<Report, "gpu" | "gpus">>;
 }
 
 /** Never through a link, where the system has the flag (Linux, macOS). Windows has none. */
@@ -269,7 +270,11 @@ export const REAL_SYSTEM: StartSystem = {
   },
   answers,
   sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
-  guardGpus: async (need, again, allowUnread) => gpuGuard(await gpusNamed(), need, process.env, again, allowUnread),
+  guardGpus: async (need, again, allowUnread, vendor) => {
+    const all = await gpusNamed(), host = all.other_gpus?.gpu.vendor === vendor && all.other_gpus ? all.other_gpus : all;
+    gpuGuard(host, need, process.env, again, allowUnread);
+    return host;
+  },
   writePrivate: (path, text, over) => {
     // Over the record this start reserved, never through a link put in its place, and never made anew: one that is gone,
     // or that holds another start's reservation, is not this start's to write.
@@ -548,7 +553,7 @@ export async function startKit(o: {
   /** The engine build an optimized kit runs on ("vllm 0.11.0"): said once it is on, before an upgrade turns it off. */
   build?: string;
   /** The GPUs the kit needs, the line a refusal names, and --allow-unread-gpus: nothing starts on a GPU in use. */
-  gpus?: { need: number; again: Next; allowUnread: boolean };
+  gpus?: { need: number; again: Next; allowUnread: boolean; vendor?: string };
   /** Local Check and saved verification only. Private starts repeat these on the first health answer. */
   recheck: () => Promise<void>;
   /** A private kit (kit check's data.private_model): its serve.sh takes only --port, and listens on 127.0.0.1 itself. */
@@ -597,14 +602,20 @@ export async function startKit(o: {
   // Nothing starts on a GPU in use: the same guard warm and verify run. Fewer free GPUs than the kit needs is the
   // person's step (needs_free_gpu): they stop what serves there, then run the start they typed again. The guard may
   // answer later (it reads the GPUs first): it is awaited inside the try, so its refusal never gets past it.
-  const machineFree = async () => {
+  let checked: Pick<Report, "gpu" | "gpus"> | undefined;
+  const guard = async (selection: Record<string, string | undefined> = process.env) => {
     if (o.gpus) {
       try {
-        await sys.guardGpus?.(o.gpus.need, o.gpus.again, o.gpus.allowUnread);
+        const now = await sys.guardGpus?.(o.gpus.need, o.gpus.again, o.gpus.allowUnread, o.gpus.vendor) || undefined;
+        if (checked && now && selectionChanged(checked, now, selection)) throw refuse("start_refused", "The selected GPUs changed during preparation.", null);
+        checked = now;
       } catch (e) {
         throw needsFreeGpu(e, { id: o.id, line: o.startLine });
       }
     }
+  };
+  const machineFree = async () => {
+    await guard();
     if (!(await sys.portFree(port))) throw refuse("port_taken", `Port ${port} is taken here. deploy never stops a server: pick a free port with --port.`, null);
   };
   await machineFree();
@@ -620,7 +631,8 @@ export async function startKit(o: {
   }
   const argv = o.privateKit ? ["sh", PROGRAM_FILES.serve, "--port", String(port)] : ["sh", PROGRAM_FILES.serve, "--host", "127.0.0.1", "--port", String(port)];
   const log = join(o.kitDir, SERVE_LOG);
-  const env = await sys.serveEnv(o.kitDir, o.model);
+  const base = await sys.serveEnv(o.kitDir, o.model);
+  const env = checked ? gpuEnv(checked, base) : base;
   // Again, right before the start: every file as signed, and the kept verify for this very kit on this GPU.
   if (!o.privateKit) await o.recheck();
   const recordPath = join(o.recordDir, deployRecord(o.id));
@@ -641,6 +653,7 @@ export async function startKit(o: {
         "refused", "Nothing was started. Check the original folder and verify this kit again.");
       await o.recheck();
     }
+    if (checked) await guard(env);
     pid = sys.spawnDetached(argv, { cwd: o.kitDir, env, log,
       logOpened: (fd) => { logFrom = logEnd(log, fd); },
       logCloseFailed: () => { logCloseFailed = true; },
@@ -661,6 +674,7 @@ export async function startKit(o: {
   }
   const record: Recorded = { selection: selectionOf(o.kitDir, o.model), launch, pid, start: seen.start, boot_id: boot, session: seen.session, cmdline: seen.cmdline, port, started_utc: nowUtc(), run: o.id };
   const stop = stopLine(o.id, o.stopDir, instanceOf(record));
+  besideRenewal(copy => copy.kit(pid, seen.start));
   const recordText = JSON.stringify(record, null, 2);
   try {
     sys.writePrivate(recordPath, recordText, reserved);

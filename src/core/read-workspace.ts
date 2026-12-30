@@ -1,12 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { isModelId } from "../machine/hf.ts";
+import { noteWorkspace } from "../profiles/context.ts";
 import type { Command } from "../commands.ts";
 import { jsonByItself } from "./agent.ts";
 import { bool, str, type Parsed } from "./args.ts";
 import { retrySafe } from "./codes.ts";
 import { blockedHere, blocksRetry, CliError, isBlockedHere, isRunMismatch, isWorkspaceMismatch, usage } from "./errors.ts";
-import { checkedRunSettings } from "./run-settings.ts";
+import { checkedRunSettings, selectedFiles } from "./run-settings.ts";
 import type { Next } from "./output.ts";
 
 export const SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -61,7 +62,10 @@ const downloadWorkspace = (not: string): Command["params"] => [
   { name: "workspace-id", type: "string", generated: true, description: `Check the original API workspace ID before downloading. Use data.workspace.id from rightnow whoami --json.${not}` },
 ];
 /** A download keeps its reports here unless --post, so its workspace checks need no other flag. */
-export const DOWNLOAD_WORKSPACE_PARAMS = downloadWorkspace(" Not with --post.");
+export const DOWNLOAD_WORKSPACE_PARAMS: Command["params"] = [
+  ...downloadWorkspace(" Not with --post."),
+  { name: "expect-files", type: "string", generated: true, description: "Keep the local file list check from this run's download command." },
+];
 /** The same for a command that has no --post and sends no report. */
 export const PACK_WORKSPACE_PARAMS = downloadWorkspace("");
 
@@ -129,7 +133,12 @@ export function observedSettings(id: string): string | undefined {
 
 export function rememberSettings(id: string, settings: string | undefined): void {
   const read = active.getStore();
-  if (read?.bindPage && read.run === id && settings && read.settings !== settings) {
+  if (read?.bindPage && read.run === id && settings) {
+    // The first read checked the old commit and repository. From here on the file list identifies the folder.
+    if (read.revision && selectedFiles(settings)) {
+      delete read.revision;
+      delete read.modelHash;
+    } else if (read.settings === settings) return;
     read.settings = settings;
     read.initial?.refresh();
   }
@@ -170,6 +179,7 @@ function scopedPullHint(p: Parsed, tool: boolean): string {
   const line = ["rightnow kit pull --no-send"];
   if (p.flags.has("workspace")) line.push("--workspace SLUG");
   if (p.flags.has("workspace-id")) line.push("--workspace-id WORKSPACE_ID");
+  if (p.flags.has("expect-files")) line.push("--expect-files FILE_CHECK");
   if (p.flags.has("dir")) line.push("--dir KIT_HOME");
   if (p.flags.has("gpu")) line.push("--gpu GPU_KIND");
   if (p.flags.has("expect-kit")) line.push("--expect-kit KIT_ID");
@@ -184,7 +194,7 @@ function scopedPullHint(p: Parsed, tool: boolean): string {
 export function downloadCommand(action: Command["run"], idAt: 1 | 2): Command["run"] {
   const scoped = readCommand(action, idAt);
   return async (p, io) => {
-    if (!p.flags.has("workspace") && !p.flags.has("workspace-id")) return action(p, io);
+    if (!p.flags.has("workspace") && !p.flags.has("workspace-id") && !p.flags.has("expect-files")) return action(p, io);
     if (p.words[0] === "deploy" && (p.flags.has("resume-kit") || bool(p, "stop"))) {
       throw usage("--resume-kit and --stop are local operations. Workspace checks apply only to downloads.",
         "Use the original local command with its exact run and folders. Do not repeat the download.");
@@ -216,8 +226,12 @@ export function readCommand(action: Command["run"], idAt: 1 | 2 = 1): Command["r
     if (modelHash !== undefined && (!revision || !checkedRunModelHash(modelHash))) {
       throw usage("Keep --run-model-sha256 and --revision together from the original run command.");
     }
-    const settings = bindPage ? str(p, "run-settings") : undefined;
-    if (settings !== undefined && !checkedRunSettings(settings)) {
+    const download = p.words[0] === "deploy" || (p.words[0] === "kit" && p.words[1] === "pull");
+    const settings = bindPage ? str(p, "run-settings") : download ? str(p, "expect-files") : undefined;
+    if (download && settings !== undefined && selectedFiles(settings) !== settings) {
+      throw usage("Keep --expect-files exactly as the original download command supplied it.");
+    }
+    if (bindPage && settings !== undefined && !checkedRunSettings(settings)) {
       throw usage("Keep --run-settings exactly as the original run command supplied it.");
     }
     const read: RunRead = {
@@ -292,14 +306,16 @@ export function orderFollowups(run: string, scope?: RunScope) {
     : build();
 }
 
-export function readFlags(run: string, includePage = false) {
+export function readFlags(run: string, includePage = false, download = false) {
   const read = active.getStore();
+  const files = download ? selectedFiles(read?.settings) : undefined;
   return read?.run === run ? {
     workspace: read.slug, "workspace-id": read.id ?? read.verifiedId ?? read.resumeId,
     ...(includePage && read.pageHash ? { "run-page-sha256": read.pageHash } : {}),
     ...(includePage && read.revision ? { revision: read.revision } : {}),
     ...(includePage && read.modelHash ? { "run-model-sha256": read.modelHash } : {}),
     ...(includePage && read.settings ? { "run-settings": read.settings } : {}),
+    ...(files ? { "expect-files": files } : {}),
   } : {};
 }
 
@@ -370,6 +386,7 @@ export function checkReadWorkspace(identity: object & { workspace?: { id?: unkno
     }
     if (read.run && id && !read.resumeId) {
       read.resumeId = id;
+      noteWorkspace(id);
       read.initial?.refresh();
     }
     return;
@@ -384,6 +401,7 @@ export function checkReadWorkspace(identity: object & { workspace?: { id?: unkno
     if ((expected && id !== expected) || (read.slug && slug !== read.slug)) throw new CliError("other_workspace", "The workspace does not match.", "auth");
     read.verifiedId = id;
     read.verifiedSlug = slug;
+    noteWorkspace(id, slug);
     if (!expected) read.initial?.refresh();
   }).catch(e => {
     if (!isWorkspaceMismatch(e)) read.checks.delete(identity);

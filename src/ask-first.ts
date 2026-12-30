@@ -48,7 +48,7 @@ export function sends(body: Readonly<Record<string, unknown>>, beside?: string, 
     shared_card !== undefined && (shared_card === "unknown" ? "that you do not know whether other programs share the card" : `that ${shared_card === true ? "other programs share" : "no other program shares"} the card`),
     half_precision !== undefined && (half_precision === "unknown" ? "that you do not know whether your program loads the model in half precision" : `that your program ${half_precision === true ? "loads" : "does not load"} the model in half precision`),
     // Whom the run is for and whose GPUs they are: one sentence that names both where both go out.
-    kind === "personal" ? (runs_on === "theirs" ? "that the run is for your own use on your own computer" : "that it is your own computer") : runs_on === "theirs" ? "that the run is on your own company's GPUs" : kind !== undefined && `the kind ${kind}`, ...Object.entries(more).map(([name, value]) => `${name} ${JSON.stringify(value)}`), beside].filter(Boolean);
+    kind === "personal" ? (runs_on === "theirs" ? "that the run is for your own use on your own computer" : "that it is your own computer") : runs_on === "theirs" ? "that the run is on your own company's GPUs" : runs_on === "ours" ? "that the run is on RightNow's GPUs" : kind !== undefined && `the kind ${kind}`, ...Object.entries(more).map(([name, value]) => `${name} ${JSON.stringify(value)}`), beside].filter(Boolean);
   return onlyThis(sent.join(", "));
 }
 export const onlyThis = (what: string): string => `I would send only this: ${what}, and as with every call the CLI's version and your system. That starts, orders and pays nothing.`;
@@ -61,7 +61,7 @@ export function checkQuestion(a: { body: Readonly<Record<string, unknown>>; agen
 }
 
 export const authorizeWords = (agent: string | null): string =>
-  `You press Authorize yourself in your browser. RightNow then also learns ${agent ? `that I am ${agent}` : "which coding agent I am"}. The sign-in stays for up to 90 days, or until you sign out, and can buy nothing.`;
+  `You press Authorize yourself in your browser. ${agent ? `RightNow then also learns that I am ${agent}.` : "The sign-in label tells RightNow your operating system and CPU type, and whether this is CI."} The sign-in stays for up to 90 days, or until you sign out, and can buy nothing.`;
 
 /** Where a preview's words go over to its own step. A recorded call has a step of its own, so models/call.ts cuts them here. */
 export const THEN_NEXT = " Then run data.if_yes as it stands";

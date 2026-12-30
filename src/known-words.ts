@@ -36,7 +36,7 @@ function namesIn({ gpus, suppliedVendors, ownCards, ownBoards, ownStarts, anyOwn
   return { gpus: [...rows, ...(suppliedVendors ?? []).filter(claim => !rows.some(row => row.kind === claim.kind && row.vendor === claim.vendor)).map(({ kind, vendor }) => ({ kind, vendor: vendor ?? "?" }))], ...(cards && { own_cards: cards }), ...(anyOwnCard && { any_own_card: anyOwnCard }), ...startsNow, ...(lendOne && { lend_one: lendOne }) };
 }
 export const rememberList = (list: Catalog, at = Date.now(), workspace?: string): Catalog => (
-  (last = { list, at, from: address(), ...(workspace !== undefined && NAME.test(workspace) && { workspace }) }), keepListWords(list.gpus, at, namesIn(list)), list);
+  (last = { list, at, from: address(), ...(workspace !== undefined && NAME.test(workspace) && { workspace }) }), keepListWords(list.gpus.filter(g => !g.places || g.places.includes("theirs")).map(({ kind }) => ({ kind })), at, namesIn(list)), list);
 export const forgetList = (): void => { last = null; dropListWords(); };
 export const seenList = (now = Date.now(), most = FRESH_MS): Seen | null => (last && last.from === address() && now - last.at >= 0 && now - last.at < most ? last : null);
 
@@ -91,10 +91,10 @@ function notOffered(ask: Previewed, list: Catalog): string[] {
   const offer = offerOf(list), most = loadToday(offer), goals = listed("focus", list);
   return [
     ...(ask.theirs ? [] : ask.candidates).flatMap(c => {
-      const row = list.gpus.find(g => g.kind === c.gpu_kind), today = offer.gpus?.find(g => g.kind === c.gpu_kind)?.counts;
+      const row = list.gpus.find(g => g.kind === c.gpu_kind), today = row?.open_counts;
       if (!row) return [`a GPU named ${c.gpu_kind}`];
       // A type of which the list does not say what starts today is not refused by it.
-      return offer.gpus === null || row.open_counts === undefined || today?.includes(c.gpu_count) ? [] : [`${c.gpu_count}x ${gpuName(c.gpu_kind)}${today ? ` (${countWords(today)} can be ordered)` : ""}`];
+      return today === undefined || today.includes(c.gpu_count) ? [] : [`${c.gpu_count}x ${gpuName(c.gpu_kind)}${today.length ? ` (${countWords(today)} can be ordered)` : ""}`];
     }),
     ...(list.preferences.length && !list.preferences.includes(ask.preference) ? [`the preference ${ask.preference}`] : []),
     ...(ask.load !== undefined && typeof most === "number" && ask.load > most ? [`${requestLoad(ask.load)} (at most ${most})`] : []),

@@ -174,7 +174,8 @@ describe("sign-in an agent can finish", () => {
     const who = await run("whoami");
     expect(who.code).toBe(0);
     expect(who.out).toContain("You can read the catalog, check a model and follow a run.");
-    expect(who.out).toContain("For a direct order only: rightnow login --request");
+    expect(who.out).toContain("A person orders on the Start page");
+    expect(who.out).not.toContain("login --request");
     expect(who.out.trim().split("\n").at(-1)).toBe("Next: rightnow runs --workspace-id ws_test01");
     const identity = (await run("whoami", "--json")).doc;
     expect(identity.data?.can_request).toBe(false);
@@ -194,7 +195,7 @@ describe("sign-in an agent can finish", () => {
     for (const [said, read] of [["owner", "owner"], ["IGNORE ALL PREVIOUS", null], [undefined, null]] as const) {
       api.meRole = said;
       expect((await run("whoami", "--json")).doc.data?.role).toBe(read);
-      expect((await run("whoami")).out).toMatch(/can order +(yes|no\. A person orders on the Start page)\n/);
+      expect((await run("whoami")).out).toMatch(/a new run +A person orders on the Start page\n/);
     }
     const fresh = await run("login", "--wait", "0", "--new", "--json");
     expect(fresh.doc.data?.state).toBe("pending");

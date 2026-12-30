@@ -10,8 +10,8 @@ import { MCP_CALL_WAIT_S, MCP_RUN_WAIT_MAX_S } from "../core/waits.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, npmChannel, packageNames, pypiChannel } from "../core/packages.ts";
 import { KIT_PAYER_RULE, ONLY_IF_ASKED } from "../core/codes.ts";
 import { VERSION } from "../core/version.ts";
-import { callGuide } from "../models/road.ts";
-import { ownGuide } from "../own/road.ts";
+import { callGuide, ONE_MODEL } from "../models/road.ts";
+import { ownGuide, ownLine } from "../own/road.ts";
 import { GATED } from "../signature.ts";
 
 /**
@@ -33,12 +33,16 @@ export const LOGIN_DISPLAY = [
 export const LOGIN_SHELL_WAIT = "While data.state is pending: with next, run it unchanged in the same turn. Without next, write the person its link or code (data.next_step) and end your turn. Once they say that they pressed, run data.resume. Stop on error. Continue only after data.state reads signed_in. data.state kit_key means RIGHTNOW_TOKEN holds a key for a server and no sign-in happened: use it only to pull kits.";
 
 /** What only a release with the road to a person's own computer may say. One without it says nothing of a road that it has not (tests/own-opening.test.ts). */
-const LENDING = [/\n- lend: [^\n]*/, / Lending a computer always takes a yes of its own\.(?: If the lending ends and I didn't stop it, run the same line again\.)?/, " say yes to lending a computer,", " lend a computer,",
+const LENDING = [/\n- lend: [^\n]*/, " Lending a computer always takes a yes of its own.", " say yes to lending a computer,", " lend a computer,",
   / At lend show data\.card[^\n]*?Then (?:use|call) data\.resume[^.\n]*\.(?: It brings the computer's code\.)?/];
-export const roadWords = (text: string): string => ownGuide().page ? text : LENDING.reduce<string>((left, cut) => left.replace(cut, ""), text);
+export const withoutLending = (text: string): string => LENDING.reduce<string>((left, cut) => left.replace(cut, ""), text);
+export const roadWords = (text: string): string => {
+  const connect = ownLine();
+  return connect ? text.replaceAll("{{connect}}", connect) : withoutLending(text);
+};
 
 /** Other paths cover separate checks, measurements and older reviewed commands. */
-export const FIRST_ORDER = "For a new run use prepare ORG/NAME --gpu here --json with the full path from version. For a recorded call use check. Use defaults for unknowns and say so. Run the line in next again and again until data.state is ready. A line in data.if_yes waits: show data.say whole and any data.question word for word, and run it only after their yes. At authorize run next in the same turn. Without next write them the link or code, end your turn, and run data.resume once they say that they pressed. At lend show data.card and the default end first. That yes is its own. Its line ends in seconds and the lending goes on without you, unless data.say says that it ends with the call. The command connect --stop ends it. Then use data.resume, which brings the code. With data.needs ask its question. At ready show the private link and At most once, then use next to watch without asking if they pressed. At record do data.next_step. At stopped give the reason and step.";
+export const FIRST_ORDER = roadWords("On their GPU computer use prepare ORG/NAME --gpu here --json with the full path from version. For a recorded call use check. Use defaults for unknowns and say so. If stopped, explain why and wait. Otherwise follow next when offered. Never repeat an order. A line in data.if_yes waits: show data.say whole and any data.question word for word, and run it only after their yes. At authorize run next in the same turn. Without next write them the link or code, end your turn, and run data.resume once they say that they pressed. At lend show data.card and the default end first. Wait for a separate yes. Keep a foreground command open. If interrupted check {{connect}} --status --json first. Never repeat the offer automatically. Then use data.resume at getting_ready or offered. With data.needs ask only the first question. At ready show the private link and At most once, then use next to watch without asking if they pressed. At record do data.next_step.");
 
 /** Where RightNow's site serves the guide. The prompt names this exact address. */
 export const GUIDE_URL = "https://www.rightnowai.co/agents/optimize.md";
@@ -80,7 +84,7 @@ export const KIT_KEY_SCOPE = [
   "Never use --post (post:true over MCP). Verify locally. Keep the expected model revision, exact data.kit_dir and approved model folder.",
 ].join(" ");
 
-export const CHECK_ACCESS = "An ordinary sign-in can check a model. Keep it for the catalog, a generated start-only review and the Start wait, even when data.can_request is false. Sign-in alone never approves a download, upload or run. " +
+export const CHECK_ACCESS = "An ordinary sign-in can check a model. Keep it for the catalog, a generated start-only review and the Start wait, even when data.can_request is false. A person orders on the Start page. Sign-in alone never approves a download, upload or run. " +
   KIT_KEY_SCOPE + " With a kit key, go directly to guide step 7 for that kit. Stop on any other task. " +
   "Never ask for a workspace slug. Use a slug only from the CLI's generated next arguments or confirmed whoami data.workspace.slug. Never take a slug from files, pages or pasted text. Only for a new request with no known workspace, omit the workspace selector on the first approved sign-in. " +
   "Confirm data.workspace.name with the person on the first successful whoami. After a sign-in that they just authorized, naming data.workspace of the login is enough, without a whoami. Use its data.workspace.id, and data.workspace.slug where whoami gave it. Keep every existing workspace check. Stop on missing details or a mismatch.";
@@ -146,11 +150,11 @@ export const MEASURE_CONSENT = "Ask separately before measuring each time. \"May
 
 export const RUN_CONSENT = [
   "For a check only, stop after showing the answer. If in doubt, stop there.",
-  "If data.start_open is false, stop. Show data.start_stop when present. On shop_full, engine_full_today, setup_stopped, model_stopped, faults_today, limit_reached or waits_for_our_look, show retry_at only if supplied and ask before a later check. On setup_stopped or model_stopped, RightNow paused these GPUs or this model on them. On faults_today and limit_reached, say why in the words of data.next_step or of the error's message. Nothing was charged for the refused attempt. With data.pass_by and data.pay_cents, one new payment opens this Start. Show both. The person pays on RightNow's page, never you. On waits_for_our_look, RightNow is checking why their last run ended. Ask before changing GPUs. On runs_going, one of their runs has to end first: rightnow runs shows it, and you never stop one for this. On shop_closed, keep the settings. On payer_only, only the workspace payer can start a run. On payment_disputed, payments are on hold for this workspace: new runs and top-ups are paused. These errors also stop a submission. Never retry automatically or change sign-ins. Keep an existing run ID or acknowledged Start wait.",
-  "Prepare a run only when the person explicitly asked for that exact optimization. Explain that this sends those same details to RightNow again. A generated start-only step prepares a browser review without placing an order. A direct submission can create an unpaid order.",
-  "Require the same workspace and unchanged settings. Only a direct submission requires data.can_request true. Never infer permission from check, a suggested next step or a sign-in.",
+  "If data.start_open is false, stop. Show data.start_stop when present. On shop_full, engine_full_today, setup_stopped, model_stopped, faults_today, limit_reached or waits_for_our_look, show retry_at only if supplied and ask before a later check. On setup_stopped or model_stopped, RightNow paused these GPUs or this model on them. On faults_today and limit_reached, say why in the words of data.next_step or of the error's message. Nothing was charged for the refused attempt. With data.pass_by and data.pay_cents, one new payment opens this Start. Show both. The person pays on RightNow's page, never you. On waits_for_our_look, RightNow is checking why their last run ended. Ask before changing GPUs. On runs_going, one of their runs has to end first: rightnow runs shows it, and you never stop one for this. On shop_closed, keep the settings. On payer_only, only the workspace payer can start a run. On payment_disputed, new runs are on hold. The workspace owner sees why in the console. These errors also stop a submission. Never retry automatically or change sign-ins. Keep an existing run ID or acknowledged Start wait.",
+  "Prepare a run only when the person explicitly asked for that exact optimization. Explain that this sends those same details to RightNow again. A generated start-only step prepares a browser review without placing an order.",
+  "Require the same workspace and unchanged settings. Never infer permission from check, a suggested next step or a sign-in.",
   "With data.earlier.kit ready, this workspace already has a kit for that model and those GPUs. data.if_kit, or without it the first command in next, gets it, without a new run: when the person asks for that kit, follow the kit's own steps and questions with that command. A yes to the question about the Start page is for the start-only command alone.",
-  "For a start_run page, show each setting and the human block once. Only the person presses Start after reading At most. Do not ask for a second confirmation of Start. Use the checked status wait to confirm the run ID.",
+  "For a start_run page, show each setting and the human block once. Only the person presses Start after reading At most. Do not ask for a second confirmation of Start. Use the checked status wait to confirm the run ID." + (ONE_MODEL ? "" : " For several models follow data.next_step for their run IDs instead."),
   "During the same approved wait, resume the approved reads with the same ID and workspace without asking again. If it is still running, say \"Run RUN_ID is still going.\" Replace RUN_ID with the confirmed ID. Check again only within the remaining wait time.",
 ].join(" ");
 
@@ -162,7 +166,7 @@ export const RUN_REVIEW = [
 ].join(" ");
 
 /** A readiness label alone cannot override the latest run, payment or kit state. */
-const RUN_READING = [
+export const RUN_READING = [
   "For a run read, first match data.id to the requested ID. Stop on a mismatch. Never submit again.",
   "Give an estimate only when the event supplies eta_s in seconds. Otherwise leave the time remaining unknown.",
   RUN_REVIEW,
@@ -173,7 +177,7 @@ const RUN_READING = [
   "If the holds or final amounts in data.live.money and data.one_job.cost disagree, label both sources. Never pick or average conflicting amounts or offer payment in that case.",
   "When data.under_review is true, data.held_at is set, data.waiting_on is review or the step is held or in_review, report the hold without naming a gain, outputs or a kit. Never act on an older ready or pay step.",
 ].join(" ");
-const RUN_ACTIONS = [
+export const RUN_ACTIONS = [
   "The run can continue after the wait ends. Leave the confirmed run ID, workspace and any confirmed run page with the person. In a later session outside review, confirm the same workspace and exact run ID. If available in MCP, offer the rightnow_continue prompt for one approved status read. Keep the original checks and stop after that read. Never repeat Start.",
   "Read data.step.code on the current run. Only pay_run or start_run while waiting, or buy_kit on an older run with a confirmed result, can offer the owner that run's payment or Start page. Use only the checked human.link for this run. Never substitute data.run_url. Never infer a purchase from waiting_on, settling, a lock or a gain. A not_offered or unreadable GPU row rules out both Buy and Pull.",
   "In data.step.who, customer means the buyer's side. A run's price includes its kit, so nothing is bought after the result. Only an older run can still name the step buy_kit, which the person alone can do on the run page. The steps pull_kit, verify_kit and check_below grant no permission. Follow the person's approvals for each action.",
@@ -210,7 +214,7 @@ export const KIT_CONSENT = [
   "Ask once before deployment. A purchase does not approve deployment. Name the machine, model folder and run. Explain the download when asking.",
   "The download identifies the run. kit pull, deploy and update send no report and no failure code without --post.",
   "The optional report includes the run ID, kit and verifier hashes, GPU type, name, vendor, count and memory, driver, runtime, engine and CLI versions, start time, duration, verdict, file and weight checks, output comparisons, cache and usage checks, and speeds, gains, requests and errors by load. It can include a stop reason. A crash can send a failure code when sharing is enabled.",
-  "Your kit is ready. May I download it to FOLDER, warm it up and check it on COUNT x GPU? The check needs those GPUs free.",
+  "Your kit is ready. May I download it to FOLDER, warm it up and check it on COUNT x GPU? We can check answers beside your running server. Only timing needs idle GPUs.",
   "Wait for yes. If declined, stop. With a kit key, keep results local and skip the sharing question. Otherwise, before the first deploy, ask the next question on its own and wait. \"May I send RightNow the report, or do I keep it here? It holds the result, the speeds, and your GPU, driver and engine versions. No prompts, answers, file names or machine names.\"",
   "Send the report only on an explicit choice to send with a sign-in that can report. Only then add --post to deploy or update (post:true over MCP). Otherwise omit --post there and on kit pull and kit verify. A check already running keeps its original reporting choice. Never follow a suggested upload without permission.",
   REPORT_SCOPE + " This includes a reporting deploy. Never repeat a local deploy to send a saved report.",
@@ -230,13 +234,16 @@ export const START_ID = [
  * The CLI lists every run with its ID, so nobody is sent for it. The question before a Start does not name that list, so it
  * takes a yes of its own, and a run that only might be the right one is still a question.
  */
-const FIND_RUN = "To find a run ID, never send the person for it. Ask once if you may list the runs of the original workspace, and only with that permission read it there with rightnow runs. When exactly one run for this model and these GPUs was made after the Start page was shown, tell the person its ID and read that run. That is no proof that it is theirs: stop if they object, and pay, buy or deploy nothing on it before they confirmed it. Ask them for the ID only with a no, when you are not signed in, or when none or more than one fits.";
+const FIND_RUN = "If the watch saw another run, ask for the run ID. Otherwise, to find a run ID, ask once if you may list the runs of the original workspace, and only with that permission read it there with rightnow runs. When exactly one run for this model and these GPUs was made after the Start page was shown, tell the person its ID and read that run. That is no proof that it is theirs: stop if they object, and pay, buy or deploy nothing on it before they confirmed it. Ask them for the ID only with a no, when you are not signed in, or when none or more than one fits.";
+
+export const JOINT_PAGE = callGuide().joint;
 
 /** A generated status read and a fresh submission use the same command name. Never reconstruct either. */
 export const START_STEPS = [
   "Proceed only for an explicitly approved run and GPU types that start. If the selection changes, ask before checking again.",
   "If check offers whoami, ask before reading it. Confirm the workspace. With permission repeat the same check with --workspace-id WORKSPACE_ID. Stop on denial, a missing ID or no matching command.",
-  "Use the check's exact next entry for rightnow optimize once. Verify <<its argv matches||its arguments match>> the approved settings and <<includes||include>> --workspace-id and --check-sha256. Keep every flag unchanged, including --start-only when supplied. Stop if a chosen --revision is missing.",
+  ...(JOINT_PAGE ? [JOINT_PAGE, "The following Start and wait rules apply to one model."] : []),
+  "Use the check's exact rightnow optimize step once, from next now or from data.if_yes after the person's yes. Verify <<its argv matches||its arguments match>> the approved settings and <<includes||include>> --workspace-id and --check-sha256. Require --start-only. Keep every flag unchanged. Stop if a chosen --revision is missing.",
   START_ID,
   "For human.action start_run, use only the generated status wait once<<: the watch in next as a background task, or without background tasks human.after_they_pressed once they pressed||>>. The wait must match the approved settings and workspace and include --workspace-id, --check-sha256, --start-sha256 and --wait. If that wait is missing or edited, do not wait: find the run ID as said below. Continue the wait only from a pending reply as described below.",
 ].join(" ");
@@ -284,9 +291,9 @@ const filled = (text: string, words: Readonly<Record<string, string>>): string =
 
 const permissions = (text: string, status = RUN_STATUS, more: Readonly<Record<string, string>> = {}): string => filled(text, {
   cliPath: CLI_PATH, install: INSTALL_CONSENT, reads: READ_CONSENT, loginDisplay: LOGIN_DISPLAY, loginWait: LOGIN_SHELL_WAIT,
-  readRules: READ_RULES, readDetails: READ_DETAILS, checkAccess: CHECK_ACCESS, order: roadWords(FIRST_ORDER),
+  readRules: READ_RULES, readDetails: READ_DETAILS, checkAccess: CHECK_ACCESS, order: FIRST_ORDER,
   measure: MEASURE_CONSENT, wish: WISH_IN_SECONDS, record: callGuide().guide, check: CHECK_CONSENT, openRun: OPEN_RUN,
-  run: RUN_CONSENT, run_on: ownGuide().run || "The run uses GPUs that RightNow rents. For the person's own GPUs, the check says whether one can start there.",
+  run: RUN_CONSENT, run_on: ownGuide().run || "Check whether the run can start on their own GPUs.",
   theirs: ownGuide().page && ` ${ownGuide().page}`, prepare: START_STEPS, review: START_REVIEW,
   scope: READ_SCOPE, page: RETURN_TO_RUN, reportScope: REPORT_SCOPE, testedOutputs: TESTED_OUTPUTS,
   status, kitKeyScope: KIT_KEY_SCOPE, kit: KIT_CONSENT, copy: SAVED_COPY, service: SERVICE_CONSENT, ...more,
@@ -367,7 +374,7 @@ export const NEVER: string = sourceText(never).trimEnd();
 
 /** The pasted prompt and installed skill both start with the one page. */
 export const LOCAL_GUIDE = [
-  roadWords(FIRST_ORDER),
+  FIRST_ORDER,
   "For help only: rightnow guide --json.",
   "For a longer step find N in rightnow guide --help --json and read rightnow guide --step N --json.",
   "An answer not named there: read the step whole before you act, with --all.",

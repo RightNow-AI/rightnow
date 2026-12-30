@@ -1,24 +1,22 @@
+import { apiBase } from "../api/client.ts";
 import { inCi } from "../auth/login.ts";
+import { store } from "../auth/store.ts";
 import type { Command, Param } from "../commands.ts";
 import { agentAbove, agentMarks, agentsOwn } from "../core/agent.ts";
 import { bool, only, req, str, type Parsed } from "../core/args.ts";
-import { usage } from "../core/errors.ts";
+import { CliError, usage } from "../core/errors.ts";
 import { positional } from "../core/files.ts";
 import type { Io, Result } from "../core/output.ts";
 import { screensAsked } from "../interactive.ts";
-import type { ProfileContext } from "./context.ts";
+import { localPreview, selectedProfile, TAKES_PROFILE as SUPPORTED, withProfile, type ProfileContext } from "./context.ts";
 import { listProfiles, loadProfile, saveProfile, type Profile } from "./store.ts";
 
 const PROFILE_NAME: Param = {
   name: "name", type: "string", positional: true, required: true,
   description: "Local name. Start with a lowercase letter. Use at most 32 lowercase letters, digits, underscores or dashes.",
 };
-const KIT_TERMINAL = "Kit commands need a separate terminal without a profile.";
-const ENV_HELP = "Keep RIGHTNOW_PROFILE in the same shell for model checks and runs. " + KIT_TERMINAL + " RIGHTNOW_TOKEN takes precedence over the profile's sign-in.";
-const DOWNLOAD_HELP = "Nothing was sent or changed. Keep this profile here.\n" +
-  "Use a separate terminal on the kit machine with no profile selected.\n" +
-  "Check the original workspace slug and API ID with\nrightnow whoami --json\n" +
-  "Stop if either differs. Keep the same run ID and --no-send.";
+const KIT_TERMINAL = "Keep the workspace for deploy and kit pull. A kit key stays separate.";
+const ENV_HELP = "Use --profile for one command or RIGHTNOW_PROFILE for this shell. " + KIT_TERMINAL + " RIGHTNOW_TOKEN takes precedence over the profile's sign-in.";
 const MANAGE = { shellOnly: true, sendsOut: false } as const;
 const SCOPE = { name: "workspace", type: "string", required: true, description: "The slug from data.workspace.slug in rightnow whoami --json." } as const;
 const ID = { name: "workspace-id", type: "string", required: true, description: "The API ID from data.workspace.id in rightnow whoami --json. The browser ID can differ." } as const;
@@ -121,66 +119,106 @@ export const profileCommands = (env: Env): Command[] => [
 
 export const PROFILE_COMMANDS = profileCommands(process.env);
 
-const SUPPORTED = new Set(["login", "whoami", "logout", "catalog", "check", "runs", "run", "logs", "optimize", "place"]);
-const LOCAL = new Set(["version", "upgrade", "uninstall", "completion", "guide", "gpu-test", "trace import", "trace check", "trace show"]);
+const LOCAL = new Set(["version", "upgrade", "changelog", "report", "uninstall", "completion", "guide", "gpu-test", "trace import", "trace check", "trace show",
+  "kit check", "kit status", "kit manifest", "kit warm", "kit serve", "kit rollback"]);
 
 export function withProfileOption(cmd: Command): Command {
   const key = cmd.words.join(" ");
   if (!SUPPORTED.has(key)) return cmd;
-  const help = key === "whoami" || key === "logout"
-    ? "Use this local profile. Its name must match RIGHTNOW_PROFILE if set."
-    : "Match the name set in RIGHTNOW_PROFILE. Keep it set for model checks and runs.";
+  const help = "Use this profile over RIGHTNOW_PROFILE.";
   return { ...cmd, params: [...cmd.params, { name: "profile", type: "string", mcp: false, description: help }] };
+}
+
+// The ordinary record has an ID and a display name, never a verified slug.
+// This only chooses a folder. The command still checks both pins itself.
+function ordinaryFits(env: Env, id: string): boolean {
+  if (env.RIGHTNOW_TOKEN) return false;
+  try {
+    const saved = withProfile(undefined, () => store.savedWorkspace(env));
+    return saved?.id === id && saved.api === apiBase(env);
+  } catch { return false; }
 }
 
 /** Whose workspace a profile gave alone: nobody typed it for this very call, so it is no yes to share anything with it. */
 export const PROFILE_CHOSE = new WeakSet<Parsed>();
+/** A derived command inherits how its workspace was chosen. Copying the options grants no consent. */
+export function copyParsed(p: Parsed, changes: Partial<Parsed>): Parsed {
+  const copy = { ...p, ...changes };
+  if (PROFILE_CHOSE.has(p)) PROFILE_CHOSE.add(copy);
+  return copy;
+}
+
 /** Main calls this after help and before launching the command. An assertion about
  * a workspace is never evidence of login, server identity or a reviewed order. */
-export function applyProfile(p: Parsed, cmd: Command, env: Env = process.env): ProfileContext | undefined {
+export function applyProfile(p: Parsed, cmd: Command, env: Env = process.env, tool = false, firstOrder?: (p: Parsed) => boolean): ProfileContext | undefined {
   const key = cmd.words.join(" ");
   const explicit = str(p, "profile");
   const chosen = env.RIGHTNOW_PROFILE || undefined;
-  if (explicit === undefined && chosen === undefined) return;
+  // A copied workspace can find a profile when the current sign-in does not fit.
+  // A tool never switches the host's sign-in. A local preview never opens a profile.
+  const preview = localPreview(key, name => p.flags.has(name));
+  const handoff = !tool && explicit === undefined && !preview &&
+    ["prepare", "run", "runs", "logs", "stop", "check", "optimize", "deploy", "kit pull"].includes(key);
+  if (explicit === undefined && !chosen && !(handoff && (p.flags.has("workspace-id") || p.flags.has("workspace")))) return;
+  if (explicit === undefined && key === "setup agent" && (bool(p, "show") || bool(p, "dry-run"))) return;
   // Preview validates typed values only. An inherited selection must never
   // cause a local file read, even for an unknown or broken profile.
-  if (key === "check" && bool(p, "dry-run")) {
+  if (preview) {
     if (explicit === undefined) return;
     throw usage("A local preview cannot read a profile.", "Leave out --profile. Enter the workspace values directly if you want their format checked.");
   }
-  if (!SUPPORTED.has(key)) {
-    if (explicit === undefined && (cmd.words[0] === "profile" || LOCAL.has(key))) return;
-    const download = key === "kit pull" || (key === "deploy" && !["stop", "stop-instance", "resume-kit", "start", "yes"].some(k => p.flags.has(k)));
-    const message = "This command cannot use a local profile.";
-    // The text version must keep --json. Plain whoami omits the API workspace ID.
-    if (download) throw Object.assign(usage(message, DOWNLOAD_HELP), { person: DOWNLOAD_HELP });
-    throw usage(message, "Keep the original selection. Nothing was sent or changed.");
+  const local = key === "deploy" && (p.flags.has("resume-kit") || bool(p, "stop"));
+  if (explicit === undefined && (local || LOCAL.has(key) || cmd.words[0] === "profile" ||
+    (key === "kit verify" && !bool(p, "post")) || (key === "doctor" && !bool(p, "network")))) return;
+  if ((tool && explicit !== undefined) || !SUPPORTED.has(key)) {
+    throw usage("This command cannot use a local profile.", "Keep the original selection. Nothing was sent or changed.");
   }
-  if (chosen && explicit !== undefined && explicit !== chosen) {
-    throw usage("--profile does not match RIGHTNOW_PROFILE.", "Check the selected profile. Nothing was sent or changed.");
+  const slug = str(p, "workspace"), id = str(p, "workspace-id");
+  let selection = explicit ?? chosen;
+  let current: ReturnType<typeof loadProfile> | undefined;
+  if (handoff && (id || slug)) {
+    if (!chosen && id && ordinaryFits(env, id)) return;
+    const fits = (p: Profile) => (!slug || slug === p.workspace) && (!id || id === p.workspace_id);
+    if (chosen) {
+      try { current = loadProfile(chosen, env); }
+      catch (e) {
+        // A workspace can override a missing shell selection. A damaged one was asked for.
+        if (!(e instanceof CliError && e.code === "profile_not_found")) throw e;
+      }
+    }
+    if (!current || !fits(current.profile)) {
+      const matches = listProfiles(env, true, true).filter(fits);
+      if (matches.length > 1) throw usage("Several profiles use that workspace.", "Give the original --profile.");
+      if (matches.length === 1) selection = matches[0]!.name;
+    }
   }
-  // A follow-up command or sign-in wait cannot carry a local name into an agent.
-  // Make the caller keep the same scoped store throughout that workflow.
-  if (!chosen && key !== "whoami" && key !== "logout") {
-    throw usage("Use RIGHTNOW_PROFILE for commands with follow-up steps.", ENV_HELP);
-  }
-  const { context } = loadProfile(explicit ?? chosen!, env);
+  if (selection === undefined) return;
+  const { context } = current?.profile.name === selection ? current : loadProfile(selection, env);
+  const overridesProfile = !!chosen && selection !== chosen;
   if (key === "logout" && context.tokenOverride) {
     throw usage("RIGHTNOW_TOKEN takes precedence over the saved sign-in.", "Nothing was changed. To end the saved sign-in, use a shell without RIGHTNOW_TOKEN and confirm the profile first.");
   }
-  const slug = str(p, "workspace");
-  const id = str(p, "workspace-id");
   if ((slug !== undefined && slug !== context.workspace) || (id !== undefined && id !== context.workspaceId)) {
     throw usage("The workspace does not match the selected profile.", "Keep the original workspace. Review the profile and both workspace values before continuing.");
   }
-  if (key === "optimize" && (!slug || !id || !/^[a-f0-9]{64}$/.test(str(p, "check-sha256") ?? ""))) {
-    throw usage("Keep both workspace values and the check from the original reviewed command.", "Do not submit again. Confirm the original request and workspace first.");
+  // The person's first line goes through orderHere. Its check gets the ID from a fresh whoami.
+  const interactive = key === "optimize" && !tool && !context.tokenOverride && id === undefined && firstOrder?.(p);
+  if (key === "optimize" && !interactive) {
+    const digest = (name: string) => /^[a-f0-9]{64}$/.test(str(p, name) ?? "");
+    // The joint page checks both digests and the retention terms against the recording and workspace itself.
+    const approved = p.flags.has("models")
+      ? digest("record-sha256") && digest("body-sha256") && !!str(p, "record-kept") && !p.flags.has("check-sha256") && !p.flags.has("start-only")
+      : digest("check-sha256");
+    if (!id || !approved) throw usage("Keep the workspace ID and the check from the original reviewed command.", "Do not submit again. Confirm the original request and workspace first.");
   }
   p.flags.delete("profile");
-  if (key !== "whoami" && key !== "logout" && key !== "optimize" && key !== "catalog") {
+  // Status and stop of a local deployment must never turn into a download.
+  // Connect checks the account in its own question. The recorder carries the workspace in --check-with.
+  if (!local && !["connect", "models", "whoami", "logout", "catalog"].includes(key)) {
     if (id === undefined) PROFILE_CHOSE.add(p);
     p.flags.set("workspace", context.workspace);
-    if (key !== "login") p.flags.set("workspace-id", context.workspaceId);
+    if (key !== "login" && !interactive) p.flags.set("workspace-id", context.workspaceId);
   }
-  return context;
+  return selectedProfile({ ...context, selectedBy: explicit || slug || id ? "flag" : "RIGHTNOW_PROFILE",
+    overridesProfile }, key, explicit);
 }

@@ -167,7 +167,7 @@ describe("Ctrl-C on a follow or a wait", () => {
     try {
       for (const wait of [[], ["--wait"]]) {
         requests.length = 0;
-        const r = await stopped(["optimize", "example/private-fixture", "--workspace", "studio",
+        const r = await stopped(["optimize", "example/private-fixture", "--ours", "--workspace", "studio",
           "--gpu", "sample", "--count", "1", ...wait, "--json"], 300, "http://127.0.0.1:" + slow.port);
         expect(r.code).toBe(130);
         expect(r.ms).toBeLessThan(4_000);
@@ -194,7 +194,7 @@ describe("Ctrl-C on a follow or a wait", () => {
     try {
       const asked = api.orders.length;
       const before = api.seen.length;
-      const r = await stopped(["optimize", "Qwen/Qwen3-8B", "--workspace", "studio", "--gpu", "b200", "--count", "1", "--wait", "--timeout", "120", "--json"], 600);
+      const r = await stopped(["optimize", "Qwen/Qwen3-8B", "--ours", "--workspace", "studio", "--gpu", "b200", "--count", "1", "--wait", "--timeout", "120", "--json"], 600);
       expect(r.code).toBe(130);
       expect(r.ms).toBeLessThan(10_000);
       const doc = JSON.parse(r.out.trim()) as { data: Record<string, unknown> };
@@ -205,7 +205,7 @@ describe("Ctrl-C on a follow or a wait", () => {
       expect(doc.data).toMatchObject({ start_unconfirmed: true, lookup_requires_permission: true });
       expect(doc).toMatchObject({ next: [{ tool: "rightnow_runs", arguments: { "workspace-id": "ws_test01" } }] });
       expect(JSON.stringify(doc)).not.toContain(WS);
-      expect(api.seen.slice(before).map(c => c.path)).toEqual(["/me", "/optimizations", "/me", "/check"]);
+      expect(api.seen.slice(before).map(c => c.path)).toEqual(["/me", "/catalog", "/optimizations", "/me", "/check"]);
       expect(doc.data.id).toBeUndefined();
       // One ask went out, the one before the wait: the press asked nothing more.
       expect(api.orders.length - asked).toBe(1);
@@ -232,6 +232,14 @@ describe("Ctrl-C on a follow or a wait", () => {
       expect(doc.next).toBeUndefined();
       expect(doc.human).toBeUndefined();
     } finally { handler.off(); }
+  });
+
+  test("a pull stopped during a retry keeps the download's own words in the terminal and JSON", () => {
+    const e = new CliError("kit_pull_stopped", "Download stopped.", "failed", "What was downloaded is kept. Run the same command to resume.");
+    const stopped = stoppedHere("kit pull", e);
+    expect(stopped.text).toContain(e.hint!);
+    expect(stopped.exitMeans).toContain(e.hint!);
+    expect(stopped.exit).toBe("stopped");
   });
 
   test("an order stopped before its handoff never claims a run", () => {

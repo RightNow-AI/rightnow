@@ -8,7 +8,7 @@ import { callTool } from "../src/mcp.ts";
 import { FAKE_CATALOG, fakeApi, type Fake } from "./fake-api.ts";
 
 /**
- * A direct order or a terminal withdrawal needs a sign-in made with `rightnow login --request`. Signed
+ * A terminal withdrawal needs a sign-in made with `rightnow login --request`. Signed
  * out, it names that sign-in in its hint, its human block and its next, with the call's --workspace, so the owner
  * approves once. Catalog reads keep the plain sign-in. Stop opens no sign-in and withdrawal from an agent or pipe
  * needs the person. Commands run as the binary runs them (src/main.ts) and as the MCP server runs them (callTool), against the
@@ -17,7 +17,7 @@ import { FAKE_CATALOG, fakeApi, type Fake } from "./fake-api.ts";
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
 const ID = "0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f";
-const ORDER = ["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1"];
+const ORDER = ["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1", "--ours"];
 let dir = "";
 let api: Fake;
 let env: Record<string, string>;
@@ -83,9 +83,9 @@ async function tool(words: string[], args: Record<string, unknown>): Promise<Doc
   }
 }
 
-/** The answer of a call that orders, signed out: it names the sign-in that may order once, in next, as a line or as a tool call. */
-function namesRequest(doc: Doc, workspace?: string, mcp = false): void {
-  const args = { request: true, ...(workspace ? { workspace } : {}) };
+/** Optimize uses ordinary sign-in for a person to review Start. */
+function namesLogin(doc: Doc, workspace?: string, mcp = false): void {
+  const args = workspace ? { workspace } : {};
   expect(doc.error?.code).toBe("signed_out");
   expect(doc.error?.hint).toContain("Say human.say, then run next.");
   expect(doc.error?.hint).not.toContain("rightnow login");
@@ -94,7 +94,7 @@ function namesRequest(doc: Doc, workspace?: string, mcp = false): void {
   expect(doc.next).toHaveLength(1);
   expect(doc.next![0]!.tool).toBe("rightnow_login");
   if (mcp) expect(doc.next![0]).not.toHaveProperty("argv");
-  else expect(doc.next![0]!.argv).toEqual(["rightnow", "login", "--request", ...(workspace ? ["--workspace", workspace] : []), "--json"]);
+  else expect(doc.next![0]!.argv).toEqual(["rightnow", "login", ...(workspace ? ["--workspace", workspace] : []), "--json"]);
   expect(doc.next![0]!.arguments).toEqual(args);
 }
 
@@ -111,16 +111,16 @@ afterAll(() => {
 });
 
 describe("a command that orders, signed out", () => {
-  test("a direct order names login --request in the hint, the human block and next", async () => {
+  test("optimize names ordinary login in the hint, the human block and next", async () => {
     const order = await cli([...ORDER, "--json"]);
     expect(order.code).toBe(4);
-    namesRequest(order.doc);
+    namesLogin(order.doc);
     // Nothing was asked of RightNow: a call with no sign-in sends nothing.
     expect(api.orders).toHaveLength(0);
   });
 
   test("next carries the call's --workspace", async () => {
-    namesRequest((await cli([...ORDER, "--workspace", "acme", "--json"])).doc, "acme");
+    namesLogin((await cli([...ORDER, "--workspace", "acme", "--json"])).doc, "acme");
   });
 
   test("withdraw and stop from a pipe or an agent get end_needs_person without a sign-in, and ask for none", async () => {
@@ -235,10 +235,10 @@ describe("a command that orders, signed out", () => {
 });
 
 describe("over MCP", () => {
-  test("rightnow_optimize signed out names login with request:true, in the call's workspace", async () => {
-    const r = await tool(["optimize"], { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, workspace: "acme" });
+  test("rightnow_optimize signed out names ordinary login, in the call's workspace", async () => {
+    const r = await tool(["optimize"], { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, ours: true, workspace: "acme" });
     expect(r.isError).toBe(true);
-    namesRequest(r, "acme", true);
+    namesLogin(r, "acme", true);
   });
 
   test("rightnow_withdraw and rightnow_stop answer end_needs_person, never a sign-in step", async () => {
@@ -262,17 +262,20 @@ test("a read-only session gets the same catalog through CLI and MCP and a refusa
     const toolRead = await tool(["catalog"], {});
     expect(read.code).toBe(0);
     expect(toolRead.isError).toBe(false);
-    expect(read.doc.data).toEqual({ today: "This list does not say what starts today. The check of the model says it.", money_rule: MONEY_RULE, gpus: FAKE_CATALOG.gpus, preferences: FAKE_CATALOG.preferences });
-    expect(toolRead.data).toEqual(read.doc.data);
+    const today = "This list does not say what starts today. The check of the model says it. On the computer with the GPUs, run ";
+    const catalog = { money_rule: MONEY_RULE, gpus: FAKE_CATALOG.gpus, preferences: FAKE_CATALOG.preferences };
+    expect(read.doc.data).toEqual({ ...catalog, today: today + "rightnow check ORG/NAME --gpu here." });
+    expect(toolRead.data).toEqual({ ...catalog, today: today + 'rightnow_check {model:ORG/NAME, gpu:"here"}.' });
     // A script reads the list, as in every release, and its short form beside it. An agent's host cuts a long answer off, so a tool says it in short alone.
+    // Neither short nor long lists of hosted open counts describe the customer's own GPUs.
     const row = Array.from({ length: 64 }, (_, i) => i + 1);
     api.catalogAnswer = { status: 200, body: { ...FAKE_CATALOG, gpus: [{ kind: "sample", vendor: null, counts: row, open_counts: [1, 2, 4] }] } };
-    const gpu = { kind: "sample", name: "SAMPLE", vendor: null, open_counts: [1, 2, 4] }, gpusOf = (data: unknown) => (data as { gpus: object[] }).gpus;
+    const gpu = { kind: "sample", name: "SAMPLE", vendor: null }, gpusOf = (data: unknown) => (data as { gpus: object[] }).gpus;
     expect(gpusOf((await cli(["catalog", "--json"])).doc.data)).toEqual([{ ...gpu, counts: row, counts_text: "1 to 64" }]);
     expect(gpusOf((await tool(["catalog"], {})).data)).toEqual([{ ...gpu, counts_text: "1 to 64" }]);
     api.catalogAnswer = { status: 200, body: { ...FAKE_CATALOG, gpus: [{ kind: "sample", vendor: null, counts: row, open_counts: row.slice(0, 8) }] } };
-    expect(gpusOf((await tool(["catalog"], {})).data)).toEqual([{ kind: "sample", name: "SAMPLE", vendor: null, counts_text: "1 to 64", open_counts_text: "1 to 8" }]);
-    expect(gpusOf((await cli(["catalog", "--json"])).doc.data)).toEqual([{ kind: "sample", name: "SAMPLE", vendor: null, counts: row, counts_text: "1 to 64", open_counts: row.slice(0, 8), open_counts_text: "1 to 8" }]);
+    expect(gpusOf((await tool(["catalog"], {})).data)).toEqual([{ ...gpu, counts_text: "1 to 64" }]);
+    expect(gpusOf((await cli(["catalog", "--json"])).doc.data)).toEqual([{ ...gpu, counts: row, counts_text: "1 to 64" }]);
     for (const code of ["insufficient_scope", "forbidden"]) {
       api.catalogAnswer = { status: 403, body: { error: { code, data: { order_id: ID } } } };
       const human = await cli(["catalog", "--human"]);
@@ -298,7 +301,9 @@ test("a read-only session gets the same catalog through CLI and MCP and a refusa
   }
 }, 30_000);
 
-test("the commands that need a sign-in made with login --request are exactly REQUEST_COMMANDS", () => {
-  const need = COMMANDS.filter((c) => c.summary.includes("rightnow login --request")).map((c) => c.words.join(" "));
-  expect([...need].sort()).toEqual([...REQUEST_COMMANDS].sort());
+test("only terminal withdrawal can need request access, never ordinary review or waiting", () => {
+  expect([...REQUEST_COMMANDS].sort()).toEqual(["withdraw"]);
+  const need = COMMANDS.filter(c => c.summary.includes("rightnow login --request")).map(c => c.words.join(" "));
+  expect(need).toEqual(["withdraw"]);
+  expect(find(["optimize"])!.cmd.summary).toContain("Ordinary access covers browser review and the status wait.");
 });

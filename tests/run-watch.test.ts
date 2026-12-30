@@ -76,6 +76,7 @@ describe("rightnow run RUN --watch", () => {
     // Each line's mark follows the run: the person's step, still going, then done. The pay page is said once, under the
     // person's mark, so it is painted as their step.
     expect(io.lines.slice(1)).toEqual([
+      "Ctrl-C stops watching. Your run continues.",
       "● waiting, kit not ready",
       fitHint(BEFORE_START, 80) + `\n● Your step: the owner pays on the run's page: https://www.rightnowai.co/dashboard/optimizations/${id}`,
       "○ running, kit not ready",
@@ -127,6 +128,7 @@ describe("rightnow run RUN --watch", () => {
     expect(lines.every(l => l.startsWith("00:16:40 UTC  ") || /^\d\d:\d\d:\d\d UTC  /.test(l))).toBe(true);
     expect(lines.map((l) => l.slice(14))).toEqual([
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "Ctrl-C stops watching. Your run continues.",
       "● waiting, kit not ready",
       ...fitHint(BEFORE_START, 80).split("\n"),
       `● Your step: the owner pays on the run's page: https://www.rightnowai.co/dashboard/optimizations/${id}`,
@@ -152,7 +154,7 @@ describe("rightnow run RUN --watch", () => {
     const watching = watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
     await Promise.race([reached.promise, watching]);
     try {
-      expect(io.outs).toHaveLength(3);
+      expect(io.outs).toHaveLength(4);
       expect(api.seen).toHaveLength(reads);
     } finally {
       ready.resolve(false);
@@ -477,6 +479,7 @@ test("a watch beside a piece of the run on this computer says what Ctrl-C does t
   });
   await watchRun({ session, id, first: await readRun(session, id), io, clock, env: XTERM.env, platform: "linux", term: t.term, ticker: t.ticker });
   expect(frames[0]).toEndWith("   Ctrl-C ends this paid run");
+  expect(io.lines).not.toContain("Ctrl-C stops watching. Your run continues.");
   expect(frames[3]).not.toContain("Ctrl-C");
   expect([lostLine(null, true), lostLine(null, true, "Ctrl-C ends this paid run")]).toEqual(["Lost RightNow, trying again. Ctrl-C stops following, not the run.", "Lost RightNow, trying again. Ctrl-C ends this paid run."]);
 });
@@ -750,7 +753,7 @@ describe("the run's stages in a watch", () => {
     };
     try {
       const AWAY = ["  Your machine has not answered since 2026-12-23 09:00 UTC.", "  Open its window. The run goes on where it stopped.", "  If it does not come back by 2026-12-23 10:00 UTC, the run ends.", "  The run's page shows the command for that machine."];
-      const lines = [`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, "○ running, kit not ready", "  RightNow is measuring your original model. Nothing for you to do.", "○ machine away, kit not ready", ...AWAY, "○ running, kit not ready",
+      const lines = [`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, "Ctrl-C stops watching. Your run continues.", "○ running, kit not ready", "  RightNow is measuring your original model. Nothing for you to do.", "○ machine away, kit not ready", ...AWAY, "○ running, kit not ready",
         "○ resting, kit not ready", "  Your machine rests until 2026-12-23 18:00 UTC.", "  The run goes on then, and resting costs nothing.", "✓ confirmed, kit ready"];
       const seen = await follow(false, { out: true, err: true });
       expect(seen.io.lines.join("\n").split("\n").filter(line => !/^ {2}\S .*(Measuring the original|Finishing)/.test(line))).toEqual(lines);
@@ -851,6 +854,7 @@ describe("the run's stages in a watch", () => {
     const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux", term: t.term, ticker: t.ticker });
     expect(io.lines).toEqual([
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "Ctrl-C stops watching. Your run continues.",
       "○ running, kit not ready",
       ...tree.slice(0, 3),
       "  RightNow is trying new versions of your model. Nothing for you to do.",
@@ -948,7 +952,7 @@ describe("the run's stages in a watch", () => {
     });
   }
 
-  test("without a live line each new step of the stage under way is a line, and a failed stage and a failed run read under the failed mark", async () => {
+  for (const env of [{ TERM: "dumb" }, { RIGHTNOW_QUIET: "1" }] as const) test(`${Object.keys(env)[0]} shows each change once and keeps failures without motion`, async () => {
     const id = "run_stage003";
     api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
     api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: early });
@@ -963,10 +967,12 @@ describe("the run's stages in a watch", () => {
       }
     });
     const io = ioFor();
-    // TERM=dumb: no motion, so the stage under way is said as lines that stay.
-    const r = await watchRun({ session, id, first, io, clock, env: { TERM: "dumb" }, platform: "linux", term: liveTerm().term });
+    const t = liveTerm(24);
+    const r = await watchRun({ session, id, first, io, clock, env, platform: "linux", term: t.term, ticker: t.ticker });
+    expect(t.writes).toEqual([]);
     expect(io.lines).toEqual([
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "Ctrl-C stops watching. Your run continues.",
       "○ running, kit not ready",
       ...tree.slice(0, 3),
       "  ○ Optimizing              ~35 min left",
@@ -1112,6 +1118,7 @@ describe("the run's stages in a watch", () => {
     // The finished stage comes before the move it led to, and every stage is said by the end.
     expect(io.lines).toEqual([
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "Ctrl-C stops watching. Your run continues.",
       "○ running, kit not ready",
       ...tree.slice(0, 3),
       "  RightNow is trying new versions of your model. Nothing for you to do.",
@@ -1330,6 +1337,8 @@ describe("the live line (core/live.ts)", () => {
     const term = liveTerm().term;
     expect(motionOn(person, {}, term)).toBe(true);
     expect(motionOn(person, { NO_COLOR: "1" }, term)).toBe(true);
+    expect(motionOn(person, { RIGHTNOW_QUIET: "1" }, term)).toBe(false);
+    expect(motionOn(person, { RIGHTNOW_QUIET: "0" }, term)).toBe(true);
     expect(motionOn({ ...person, json: true }, {}, term)).toBe(false);
     expect(motionOn({ ...person, tty: { out: true, err: false } }, {}, term)).toBe(false);
     expect(motionOn(person, { TERM: "dumb" }, term)).toBe(false);

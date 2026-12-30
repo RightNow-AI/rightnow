@@ -17,6 +17,14 @@
  * set than UTF-8.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
+// Nested commands share the terminal setting. Other calls and child environments do not.
+const quiet = new AsyncLocalStorage<boolean>();
+export const quietly = <T>(work: () => T): T => quiet.run(true, work);
+export const quietOn = (env: Record<string, string | undefined> = process.env): boolean =>
+  quiet.getStore() === true || env.RIGHTNOW_QUIET === "1";
+
 export interface Marks { done: string; wait: string; failed: string; going: string }
 
 /** The first of these that is set decides, as every program there reads it. None set says nothing of the terminal, and most containers set none. */
@@ -37,7 +45,7 @@ export function marks(env: Record<string, string | undefined> = process.env, pla
 
 /** Colour only on a real terminal: not in a pipe, not with NO_COLOR, not on TERM=dumb. */
 export function colourOn(tty: boolean, env: Record<string, string | undefined> = process.env): boolean {
-  return tty && (env.NO_COLOR === undefined || env.NO_COLOR === "") && env.TERM !== "dumb";
+  return tty && !quietOn(env) && (env.NO_COLOR === undefined || env.NO_COLOR === "") && env.TERM !== "dumb";
 }
 
 /**
@@ -76,7 +84,7 @@ export function paintHelp(text: string, on: boolean): string {
       // Keys start two spaces in. A command is followed by the column gap, a flag may take an argument.
       return line.replace(/^  ((?:-[a-z], )?--[a-z][\w-]*(?= |$)|[a-z][\w-]*(?=  |$)|[A-Z][A-Z_0-9]*(?==)|\d+(?=  |$))/, (_, key) => "  " + wrap(SGR.bold, key));
     }
-    return line.replace(/^(  )?(Usage:|Set up:|Today:|Guide:|Plan:|Account:|Preview:|Sign in:|Check:|Agent:|Resume:|Help on one:|Environment:)(?= |$)/, (_, indent, label) => (indent ?? "") + wrap(SGR.bold, label));
+    return line.replace(/^(  )?(Usage:|Prepare:|Optimize:|Set up:|Today:|Guide:|Plan:|Account:|Preview:|Sign in:|Check:|Agent:|Resume:|Help on one:|Environment:|More:)(?= |$)/, (_, indent, label) => (indent ?? "") + wrap(SGR.bold, label));
   }).join("\n");
 }
 

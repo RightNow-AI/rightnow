@@ -11,11 +11,12 @@ import { bool, num, only, req, str, type Parsed } from "../core/args.ts";
 import { KIT_CACHE_DIR, POD_CACHE, POD_CLI, kubeManifest, kubeRefusal } from "./kube.ts";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { pathArg, positional } from "../core/files.ts";
 import { requestLoad } from "../core/load.ts";
 import { carriesYes, event, fitHint, fmt, GPU_MACHINE, nextLine, nextStep, runnable, selfArgv, selfBin, shellQuote, table, type Io, type Next, type Result } from "../core/output.ts";
-import { doctor, gpuKinds, gpuNamed, gpusNamed, gpuUuid, numbersWords, selectedGpu, toolLeft, typeOf, type Report } from "../machine/doctor.ts";
+import { doctor, gpuKinds, gpuNamed, gpuReport, gpusNamed, runtimeCards, numbersWords, selectedGpu, toolLeft, typeOf, type Report } from "../machine/doctor.ts";
+import { confirmFiles } from "./step-lay.ts";
 import { colourOn, marks, paintLines, rows as styleRows } from "../core/style.ts";
 import { gainReached, lostWithKit, reachedWords, REASON_WORD, reasonLine, WORDS, type GainReached } from "../verify/verdict.ts";
 import { bodySha, buildVerify, NEW_READER, newReaderNeeded, notJudged, readingFigure, readRecordResult, readVerifySnapshot, VERDICTS, type LoadRow, type NotJudged, type RecordSnapshot, type Side, type Verdict, type VerifyBody } from "../verify/report.ts";
@@ -28,6 +29,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { HOME_FILE, readHome, type ModelRef } from "./home.ts";
 import {
   ALLOW_UNREAD_FLAG,
+  BY_BUS,
   cancelLaunch,
   claimDetach,
   DETACH_OUT,
@@ -38,14 +40,19 @@ import {
   detachedEnd,
   detachedPhase,
   failedProgram,
+  gpuEnv,
   gpuGuard,
+  gpuKeys,
+  reserveGpus,
+  selectionChanged,
   kitDevices,
   visibleCards,
+  visibleNumbers,
   hasVerifyOut,
   hfSnapshot,
   holdGpus,
   LOCK,
-  lockHolder,
+  activeLock,
   liveDetached,
   measurementWork,
   minimumGpus,
@@ -116,7 +123,7 @@ import { callWords, everyLength, givesWords, lengthsData, lengthWords, paperData
 import { foldSays } from "../original-settings.ts";
 import { noGainThere, shownMachine } from "./step-elsewhere.ts";
 import { slowestSays } from "./step-slowest.ts";
-import { AFTER_CHECK, AFTER_CHECK_THERE, KIT_THERE, takesSizes, setWords, NO_ORIGINAL, useData, useLines, useText, askedWords, gainSays, GAIN_IN, gradeWords, judgedOf, measuredWords, partWords, rivalWords, underGain, type MeasuredOn, type UseIn } from "./step.ts";
+import { AFTER_CHECK, AFTER_CHECK_THERE, BEFORE_USE, KIT_THERE, takesSizes, setWords, NO_ORIGINAL, useData, useLines, useText, askedWords, gainSays, GAIN_IN, gradeWords, judgedOf, measuredWords, partWords, rivalWords, underGain, type MeasuredOn, type UseIn } from "./step.ts";
 import { Plain, sweepPlaces } from "./plain.ts";
 import { longData, longWords } from "./step-long.ts";
 import { examplesOf, forgetOwn, keptOwn, lastExamples, ownData, ownResult, ownTime, requestsForm, requestsNext, runOwn, tablePlace, KINDS, OWN_STAYS, type OwnRun } from "./step-requests.ts";
@@ -146,7 +153,7 @@ import { sharedGpuFile } from "../own/able.ts";
 import { compilerLacks, headersHere, isOwnPython, ownPythonUsed, withOwnPython } from "../own/road.ts";
 import { compilerStep, linuxInstall, systemWord } from "../own/able.ts";
 import { personHere } from "../profiles/profiles.ts";
-import { checkSend, keepBeside, keepMachine, ranAsRoot, ranInOurs, machineAsRoot, machineAt, machineOfReport, reportOf, sendStepReport, sentVerdict, type StepReport } from "./step-report.ts";
+import { checkedIds, checkedGpus, checkSend, keepBeside, keepMachine, ranAsRoot, ranInOurs, machineAsRoot, machineAt, machineOfReport, reportOf, sendStepReport, sentVerdict, type StepReport } from "./step-report.ts";
 import { verifyRoot, ensureVerifyWork, isRecordKit, shownSelection, verifyWork, type RecordKit, type UkKit } from "./uk.ts";
 import { metricWords, withKit, type Metric } from "./contract.ts";
 import { downloadLine, MODEL_LIST, modelFilesMissing, modelFilesShort, modelListPaths, privateFolderProblem, requireModelFiles, requirePrivateFolder, selectionAt, selectionDiffers, selectionWords, shortWords, signedModelFiles, type ModelFiles, type SelectionProblem } from "./weights.ts";
@@ -179,6 +186,7 @@ const SM = /^sm_([0-9]{2,3})([a-z]?)$/;
 export function gpuFit(order: Pick<AnyManifest["order"], "gpu_vendor" | "gpu_name" | "gpu_count">, m: Report, kitGpu?: string | null, kitMemoryGb?: number | null, linuxAlone = true): { state: State; by: "type" | "name" } {
   // A kit that names its own systems is held to them by runsOn, and here to the card alone.
   if (linuxAlone && m.os !== "linux") return { state: "false", by: "name" };
+  if (m.other_gpus) m = gpuReport(m, order.gpu_vendor);
   if (!m.gpu) return { state: "unknown", by: "name" };
   const kit = kitGpu ? SM.exec(kitGpu) : null;
   const here = m.gpu.sm ? SM.exec(m.gpu.sm) : null;
@@ -193,7 +201,7 @@ export function gpuFit(order: Pick<AnyManifest["order"], "gpu_vendor" | "gpu_nam
   if (match === null && !sameCard(m.gpu.name, order.gpu_name, m.gpu.vendor)) return { state: "false", by };
   if (kitMemoryGb != null) {
     const gb = m.gpu.memory_gb;
-    if (!Number.isFinite(gb) || gb <= 0) return { state: "unknown", by };
+    if (gb === null || !Number.isFinite(gb) || gb <= 0) return { state: "unknown", by };
     if (Math.abs(gb - kitMemoryGb) > kitMemoryGb / 10) return { state: "false", by };
   }
   return { state: "true", by };
@@ -216,29 +224,104 @@ function comparedText(order: Manifest["order"], m: Report, kitGpu: string): stri
   return gpuFit(order, m, kitGpu).by === "type" ? `the GPU type (${kitGpu}) and ${n}` : `the GPU name (${order.gpu_name}) and ${n}`;
 }
 
+/** Only validated numbers go into a command line, never a UUID or raw environment text. */
+function gpuLaunch(name: string, numbers: number[], scope?: number[] | null) {
+  const way = BY_BUS[name], masked = !way && scope && numbers.every(n => scope.includes(n)) ? scope : null;
+  const vars = { ...(way ? { [way[0]]: way[1] } : masked ? { ROCR_VISIBLE_DEVICES: masked.join(",") } : {}),
+    [name]: (masked ? numbers.map(n => masked.indexOf(n)) : numbers).join(",") };
+  return { vars, line: Object.entries(vars).map(pair => pair.join("=")).join(" ") };
+}
+// A deploy can ask for approval between this selection and the actual check. Keep its identities off the wire.
+const selectedAtLook = new WeakMap<number[], string[]>();
+const keySource = (key: string) => key.startsWith("index-") ? "index" : key.startsWith("bus-") ? "bus" : "uuid";
+
+// Earlier checks stored only driver numbers. When an identity is available at both ends it takes precedence.
+function remapNumbers(host: Report, numbers: number[], ids: string[]): number[] | null {
+  const cards = host.gpus ?? [], keys = gpuKeys(cards);
+  if (numbers.length !== ids.length) return null;
+  const mapped = numbers.map((n, i) => {
+    const match = cards[keys?.indexOf(ids[i]!) ?? -1];
+    if (match) return match.index;
+    const same = keys?.[cards.findIndex(g => g.index === n)];
+    if (!cards.length || (same && keySource(same) !== keySource(ids[i]!))) return n;
+    return null;
+  });
+  return mapped.every(n => n !== null) && new Set(mapped).size === mapped.length ? mapped : null;
+}
 /**
  * A computer with unlike GPUs where nobody named any: a kit was made for one type, so this command sees the GPUs of that
  * type alone, as many as the kit takes, and no other one is touched. The very card of the kit's name comes first, then the free
- * ones, then those with the most free memory. Null: the GPUs are alike, somebody named some, or too few of its type are here.
- * The numbers are the driver's tool's, which counts by the place on the bus. A program may count another way, so the way is
- * named beside them. Where no variable names it, a number could mean another GPU, and nothing is chosen.
+ * ones, then those with the most free memory. A named or checked set keeps its order and all its cards.
+ * The driver's numbers label the cards. A command line uses the corresponding runtime positions.
  */
-const BY_BUS: Readonly<Record<string, readonly [string, string]>> = { CUDA_VISIBLE_DEVICES: ["CUDA_DEVICE_ORDER", "PCI_BUS_ID"] };
-export function itsGpus(kit: StepKit, host: Report, env: Env): { env: Env; numbers: number[]; name: string; line: string } | null {
-  if (!host.gpu?.mixed) return null;
-  const { name, chosen, unmapped } = visibleCards(host, env), order = kit.manifest.order, need = order.gpu_count, kinds = gpuKinds(host.gpu);
-  const way = BY_BUS[name];
-  if (chosen !== null || unmapped || !kinds || !way) return null;
+export function itsGpus(kit: StepKit, host: Report, env: Env, checked: number[] | null | false = null, savedScope?: number[] | null): { env: Env; numbers: number[]; name: string; line: string } | null {
+  if (!host.gpu || checked === false) return null;
+  const { name, chosen, unmapped, scope } = visibleCards(host, env), order = kit.manifest.order, need = order.gpu_count;
+  if (unmapped) return null;
+  const previous = checked && selectedAtLook.get(checked);
+  if (previous && checked) {
+    checked = remapNumbers(host, checked, previous);
+    if (!checked) return null;
+  }
+  if (chosen !== null) {
+    const requested = visibleNumbers(host, env);
+    if (!requested || (checked && checked.join(",") !== requested.join(","))) return null;
+    checked = requested;
+  }
+  if (!checked && (!host.gpu.mixed || !BY_BUS[name])) return null;
   const use = (n: number) => host.gpus?.find(g => g.index === n), used = (n: number): number => use(n)?.memory_used_mib ?? 0;
-  const fit = kinds.flatMap(k => {
-    const gpu = k.numbers.length >= need ? selectedGpu(host.gpu!, k.numbers) : null;
-    if (!gpu || gpuFit(order, { ...host, gpu }, kit.step.chip.target, null, false).state !== "true") return [];
-    const numbers = [...k.numbers].sort((a, b) => Number(use(a)?.busy ?? false) - Number(use(b)?.busy ?? false) || used(a) - used(b) || a - b).slice(0, need);
-    return [{ named: gpuNamed(k), numbers: numbers.sort((a, b) => a - b), own: sameCard(k.name, order.gpu_name, host.gpu!.vendor), busy: numbers.some(n => use(n)?.busy), free: k.memory_gb * 1024 - Math.max(...numbers.map(used)) }];
+  // A plain report can still confirm a checked number on a uniform host without per-card type data.
+  const kinds = gpuKinds(host.gpu);
+  const groups = kinds ?? (checked && !host.gpu.mixed ? [{ ...host.gpu, numbers: host.gpus?.map(g => g.index) ?? checked }] : []);
+  const fit = groups.flatMap(k => {
+    const gpu = kinds ? selectedGpu(host.gpu!, k.numbers) : host.gpu;
+    if (!gpu || k.numbers.length < need) return [];
+    const state = gpuFit(order, { ...host, gpu }, kit.step.chip.target, null, false).state;
+    if (state === "false" || (!checked && state !== "true")) return [];
+    if (checked && (checked.length < need || !checked.every(n => k.numbers.includes(n)))) return [];
+    const numbers = checked ?? [...k.numbers].sort((a, b) => Number(use(a)?.busy ?? false) - Number(use(b)?.busy ?? false) || used(a) - used(b) || a - b).slice(0, need).sort((a, b) => a - b);
+    return [{ named: gpuNamed(k), numbers, own: sameCard(k.name, order.gpu_name, host.gpu!.vendor), busy: numbers.some(n => use(n)?.busy), free: k.memory_gb === null ? -Infinity : k.memory_gb * 1024 - Math.max(...numbers.map(used)) }];
   }).sort((a, b) => Number(b.own) - Number(a.own) || Number(a.busy) - Number(b.busy) || b.free - a.free || a.numbers[0]! - b.numbers[0]!)[0];
   if (!fit) return null;
-  const list = fit.numbers.join(",");
-  return { env: { ...env, [way[0]]: way[1], [name]: list }, numbers: fit.numbers, name: `${numbersWords(fit.numbers)}, ${fit.named}`, line: `${way[0]}=${way[1]} ${name}=${list}` };
+  const ordered = runtimeCards(host.gpus ?? [], !!BY_BUS[name]);
+  if (!ordered) return null;
+  const byIndex = new Map([...ordered].map(([i, g]) => [g.index, i]));
+  const ordinal = (n: number) => byIndex.get(n) ?? n;
+  const positions = fit.numbers.map(ordinal), outer = (scope?.map(g => g.index) ?? savedScope)?.map(ordinal);
+  const launch = gpuLaunch(name, positions, outer);
+  const ids = gpuKeys(fit.numbers.map(n => use(n) ?? n));
+  if (ids) selectedAtLook.set(fit.numbers, ids);
+  // Keep explicit names and both levels of a HIP mask intact. Only the printable line needs numbers.
+  return { env: gpuEnv(host, chosen ? env : { ...env, ...launch.vars }), numbers: fit.numbers, name: `${numbersWords(fit.numbers)}, ${fit.named}`, line: launch.line };
+}
+
+const programGpus = (gpus: number[], name: string, in_front: string) => ({
+  gpus, in_front, says: `The kit uses ${name}. Start your own program with ${in_front} in front of its line.`,
+});
+
+/** Reuse older driver numbers. Only a conflict with the saved selection returns false. */
+function currentNumbers(host: Report, work: string, a: StepAnswer, env: Env): number[] | null | false {
+  const numbers = checkedGpus(work, a.quick, !!a.beside), ids = checkedIds(work, a);
+  if (ids === false) return false;
+  if (ids === null) return numbers?.length ? numbers : null;
+  if (numbers?.length) return remapNumbers(host, numbers, ids) ?? false;
+  const devices = visibleCards(host, env).devices ?? host.gpus;
+  if (!devices?.length) return ids.some(id => id.startsWith("name-")) ? false : null;
+  const keys = gpuKeys(devices)!;
+  if (ids.length !== keys.length) return false;
+  if (ids.some(id => id.startsWith("name-")) || devices.some(g => typeof g === "string")) return ids.join() === keys.join() ? null : false;
+  // Without a mask the same cards can appear in another order. Of the unmatched readings,
+  // only a replacement from the same source proves a change. A missing UUID can leave just a bus or index.
+  const gone = ids.filter(id => !keys.includes(id)).map(keySource);
+  const added = keys.filter(id => !ids.includes(id)).map(keySource);
+  for (const source of new Set(gone)) {
+    if (gone.filter(s => s === source).length > added.filter(s => s !== source).length) return false;
+  }
+  return null;
+}
+
+function differentSelection(prior: number[] | null | false, its: ReturnType<typeof itsGpus>, host: Report, env: Env): boolean {
+  return prior === false || (prior !== null && prior.join() !== (its?.numbers ?? visibleNumbers(host, env))?.join());
 }
 
 /** A visible device set can still lack a confirmed type or required capacity. */
@@ -302,6 +385,8 @@ function misfit(k: LocalKit, f: Fits, m: Report): { first?: string; data?: Recor
 export const VERIFY_POST_MS = 50_000;
 
 export interface KitDeps {
+  /** Physical GPUs already chosen by the check before an interactive deploy or update. */
+  stepGpus?: number[];
   keys?: Readonly<Record<string, string>>;
   /** The public model lookup made by update, separate from the RightNow session. */
   modelFetch?: (url: string, options: RequestInit) => Promise<Response>;
@@ -339,9 +424,9 @@ export interface KitDeps {
 }
 
 /** This computer with a new reading of its GPUs. */
-async function gpusAnew(m: Report, d: KitDeps, env: Record<string, string | undefined>): Promise<Report> {
+async function gpusAnew(m: Report, d: KitDeps): Promise<Report> {
   const { available_mib: _, gpus: _use, free_gpus: _free, ...before } = m;
-  return kitDevices({ ...before, ...await (d.machine ? d.machine() : gpusNamed()) }, env);
+  return gpuReport({ ...before, ...await (d.machine ? d.machine() : gpusNamed()) }, m.gpu?.vendor ?? "");
 }
 /** The refusal of a GPU that is in use and that no free one stands in for, or null: every other one stays the guard's own. */
 function inUse(m: Report, need: number, env: Env, again: Next, allowUnread: boolean | undefined): CliError | null {
@@ -373,9 +458,32 @@ async function onceFree(m: Report, d: KitDeps, o: { read: () => Promise<Report>;
 }
 
 /** Inspect the runtime named by the opened kit. The installed version still has to match. */
-export function kitMachine(kit: LocalKit, d: KitDeps): Report | Promise<Report> {
-  const engine = kit.manifest.order.engine;
-  return d.machine ? d.machine(engine) : doctor(undefined, undefined, engine);
+export async function kitMachine(kit: LocalKit | StepKit, d: KitDeps): Promise<Report> {
+  const engine = "step" in kit ? undefined : kit.manifest.order.engine;
+  return gpuReport(await (d.machine ? d.machine(engine) : doctor(undefined, undefined, engine)), kit.manifest.order.gpu_vendor);
+}
+
+/** Keep unread selection details on the terminal and all device names out of reports. */
+function tellSelection(host: Report, env: Env, io: Io): void {
+  if (io.json) return;
+  const { notice } = visibleCards(host, env);
+  if (notice) io.err(notice);
+}
+
+/** Only the older kit's verify program shares the physical reservation with step checks. */
+function runReserved(kit: LocalKit, step: ProgramName, host: Report, d: KitDeps, env: Env, again: Next | null, allowUnread: boolean | undefined, options: Parameters<typeof runStep>[2]): Promise<StepRun> {
+  tellSelection(host, env, options.io);
+  if (!again) return runStep(kit, step, options);
+  const start = async () => {
+    const now = await gpusAnew(host, d);
+    checkVerificationActive(options.io.signal);
+    if (!sameGpus(host, now) || selectionChanged(host, now, env)) {
+      throw new CliError("gpu_unread", "The selected GPUs changed during preparation.", "machine", "Nothing was started. Check the GPU selection and try again.");
+    }
+    gpuGuard(now, kit.manifest.order.gpu_count, env, again, allowUnread);
+    return runStep(kit, step, options);
+  };
+  return step === "verify" ? reserveGpus(host, env, start) : start();
 }
 
 export interface StepOut {
@@ -481,11 +589,11 @@ function privateExtra(extra: readonly string[] | undefined): void {
 }
 
 async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "verify">, o: StepOptions, d: KitDeps, beforeWarm?: () => void): Promise<StepOut> {
-  const env = d.env ?? process.env;
   if ((name === "serve" || name === "rollback") && kit.uk.private_model) privateExtra(o.extra);
-  const { folder: model, from: model_from } = resolveModel(o.model, env, kit.uk.model, !!kit.uk.private_model);
+  const { folder: model, from: model_from } = resolveModel(o.model, d.env ?? process.env, kit.uk.model, !!kit.uk.private_model);
   const serveNeed = name === "serve" && kit.uk.optimized ? kit.manifest.order.gpu_count : undefined;
-  const machine = kitDevices(await kitMachine(kit, d), env, serveNeed);
+  const host = await kitMachine(kit, d), env = gpuEnv(host, d.env ?? process.env);
+  const machine = kitDevices(host, env, serveNeed);
   let modelNotice: ModelNotice | undefined;
   let environmentNotice: string | undefined;
   let beforeUse = name === "warm" ? beforeWarm : undefined;
@@ -612,7 +720,8 @@ async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "ve
     beforeUse();
   }
   // warm starts an engine beside whatever runs: never on a GPU in use. serve and rollback are the engine itself.
-  if (name === "warm") gpuGuard(machine, kit.manifest.order.gpu_count, env, nextStep(["kit", "warm"], atDir(kit.dir), { model }), o.allowUnread);
+  const warm = name === "warm" ? nextStep(["kit", "warm"], atDir(kit.dir), { model }) : null;
+  if (warm) gpuGuard(machine, kit.manifest.order.gpu_count, env, warm, o.allowUnread);
   const f = fits(kit.manifest.order, machine, kit.uk.fit.gpu, kit.uk.fit.gpu_memory_gb);
   if (name === "warm") requireKitGpu(kit, f, machine, "warm");
   if (name === "serve" && kit.uk.optimized) requireKnownCards(kit, f, machine);
@@ -685,7 +794,7 @@ async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "ve
   const kitServes = name === "serve" && kit.uk.optimized && !upgraded;
   if (kitServes) told(BACK.server);
   try {
-    const run = await runStep(kit, step, { io: o.io, lostLog: () => watch?.lostLog(), model, extra: o.extra, env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, beforeUse, watchPrivate,
+    const run = await runReserved(kit, step, host, d, env, warm, o.allowUnread, { io: o.io, lostLog: () => watch?.lostLog(), model, extra: o.extra, env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, beforeUse, watchPrivate,
       ...(beforeWarm && !o.io.sessionWarm && { hangup: "ignore" as const }) });
     // The stock program was written for the kit's engine build: a newer one can refuse one of its flags. Then stock did
     // not start either, and that is the build's doing, never the kit's: the same way back. Only an end within the kit's own
@@ -933,13 +1042,15 @@ export function checkNewVerification(kit: LocalKit): void {
   if (reply === "changed") throw changedMeasurement();
   if (!dispatch && !worker?.post) return;
   if (reply) return;
+  const lost = (delay?: number) => hasVerifyOut(kit) ? lostDelivery(kit.manifest.run_id, delay)
+    : reportUnavailable(kit.manifest.run_id, delay, true);
   // A dispatch for this copy survives a stale model or background worker.
-  if (dispatch) throw lostDelivery(kit.manifest.run_id, outstandingWait(dispatch));
+  if (dispatch) throw lost(outstandingWait(dispatch));
   if (!worker || detachedAlive(worker) || copyOfCheck(kit) === "different") return;
   const end = detachedEnd(kit);
   const wrote = worker.started_ms > 0 && (verifyOutTime(kit) ?? 0) >= worker.started_ms && !verifyUnfinished(kit);
   if ((end || wrote) && detachedPostUnknown(end, worker.post)) {
-    throw lostDelivery(kit.manifest.run_id, end?.retry_after_s);
+    throw lost(end?.retry_after_s);
   }
 }
 
@@ -965,7 +1076,8 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
     o.afterWarm?.();
   } : undefined;
   beforeMeasure?.();
-  const machine = kitDevices(await kitMachine(kit, d), d.env ?? process.env);
+  const host = await kitMachine(kit, d), env = o.last ? d.env ?? process.env : gpuEnv(host, d.env ?? process.env);
+  const machine = kitDevices(host, env);
   checkVerificationActive(io.signal);
   if (!o.last || kitKeySet(d.env ?? process.env)) postMaySend(o.post, machine, d.env ?? process.env);
   const fit = fits(kit.manifest.order, machine, kit.uk.fit.gpu, kit.uk.fit.gpu_memory_gb);
@@ -979,7 +1091,8 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
   if (model !== null) requirePrivateFolder(kit, model);
   const install = fit.engine === "false" ? engineLines(kit, fit, machine) : null;
   // verify runs the engine twice on this machine's GPUs: never on one in use.
-  if (model !== null) gpuGuard(machine, kit.manifest.order.gpu_count, d.env ?? process.env, nextStep(["kit", "verify"], atDir(kit.dir), { model, post: o.post || undefined }), o.allowUnread);
+  const again = model !== null ? nextStep(["kit", "verify"], atDir(kit.dir), { model, post: o.post || undefined }) : null;
+  if (again) gpuGuard(machine, kit.manifest.order.gpu_count, env, again, o.allowUnread);
   // The CLI a detached verify runs as has no terminal: a hangup does not stop its program (SIGINT and SIGTERM still do).
   const hangup = (d.env ?? process.env)[DETACHED_ENV] === "1" ? ("ignore" as const) : undefined;
   let ran: StepRun | null = null;
@@ -987,7 +1100,7 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
   if (model !== null && !io.json) for (const line of engineText(kit.manifest.order, fit.engine, install?.engine_install)) io.err(line);
   if (model !== null) {
     try {
-      ran = await runStep(kit, "verify", { io, model, env: d.env, live: d.live, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, hangup, on: onOf(machine), beforeMeasure });
+      ran = await runReserved(kit, "verify", host, d, env, again, o.allowUnread, { io, model, env, live: d.live, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, hangup, on: onOf(machine), beforeMeasure });
     } catch (e) {
       // Only this foreground measurement maps a terminal stop to exit 130.
       // A previous worker's failure keeps its own meaning.
@@ -1342,7 +1455,7 @@ function changedPart(kept: Partial<VerifiedOn> | null, now: VerifiedOn) {
   const then = kept.hardware, here = now.hardware;
   if (!then || !here) return;
   if (then.vendor !== here.vendor) return "gpus";
-  if (then.memory_gb > 0 && here.memory_gb > 0 && then.memory_gb !== here.memory_gb) return "gpus";
+  if (then.memory_gb && here.memory_gb && then.memory_gb !== here.memory_gb) return "gpus";
   if (then.runtime && here.runtime && then.runtime !== here.runtime) return "runtime";
 }
 
@@ -1822,7 +1935,7 @@ function checkLaunch(kit: Pick<LocalKit, "dir" | "manifest" | "uk">, model: stri
 function noneKept(kit: Pick<LocalKit, "dir" | "manifest" | "manifest_sha256" | "uk">, model: string | undefined, env: Record<string, string | undefined>): CliError {
   // Deploy interprets verify_not_run as an invitation to measure. Losing the
   // result after a send must never turn a status read into a second submission.
-  if (hasVerifyDispatch(kit)) return reportUnavailable(kit.manifest.run_id, outstandingWait(readVerifyDispatch(kit)), kitKeySet(env));
+  if (hasVerifyDispatch(kit)) return reportUnavailable(kit.manifest.run_id, outstandingWait(readVerifyDispatch(kit)), true);
   checkLaunch(kit, model, env);
   const next = [verifyNext(kit.dir, knownModel(model, env, kit.uk.model)?.folder ?? null)];
   return new CliError("verify_not_run", "No saved result was found here for this copy of the kit.", "not_found", [
@@ -2638,10 +2751,18 @@ const minutes = (s: number) => `${Math.max(1, Math.round(s / 60))} min`;
 /** The few names that a file manager leaves are said, never passed over. */
 const besideLine = (kit: { beside?: string[] }): string[] => (kit.beside ? [`Also in the folder, and not part of the kit: ${kit.beside.join(", ")}. Nothing loads that, and you can remove it.`] : []);
 
-export async function checkKit(dir: string, o: { model?: string; tell?: boolean } = {}, d: KitDeps = {}): Promise<Result> {
-  const faster = await openStep(dir, d.keys ?? KIT_KEYS);
-  if (faster) return checkStepKit(faster, o, d);
-  const kit = await openKit(dir, d.keys ?? KIT_KEYS);
+export type DeploySelection = {
+  beforeModel: (signed: Record<string, unknown>) => void;
+  online: (lines: () => There) => There;
+};
+type KitCheckOptions = { model?: string; tell?: boolean; io?: Io } & Partial<DeploySelection>;
+
+export async function checkKit(dir: string, o: KitCheckOptions = {}, d: KitDeps = {}): Promise<Result> {
+  const opened = await openAnyKit(dir, d.keys ?? KIT_KEYS);
+  const signed = opened.step ?? opened.kit;
+  o.beforeModel?.({ kit_dir: signed.dir, run_id: signed.manifest.run_id, kit_id: signed.manifest.kit_id, order: signed.manifest.order });
+  if (opened.step) return checkStepKit(opened.step, o, d);
+  const kit = opened.kit;
   const bom = readBom(kit);
   const env = d.env ?? process.env;
   const host = await kitMachine(kit, d);
@@ -2767,21 +2888,40 @@ export async function checkKit(dir: string, o: { model?: string; tell?: boolean 
  * measured. Runs nothing. Every word here is this CLI's own, over closed words and numbers of the kit. The runtime is a
  * library of the person's own Python, which only the kit's check can read, so its fit is not known here.
  */
-async function checkStepKit(kit: StepKit, o: { model?: string }, d: KitDeps): Promise<Result> {
-  const host = await (d.machine ? d.machine() : doctor()), its = itsGpus(kit, host, d.env ?? process.env);
+async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promise<Result> {
+  const host = await kitMachine(kit, d), base = d.env ?? process.env;
+  const work = verifyWork(kit.manifest.kit_id, base), system = runsOn(kit, host.os, d);
+  const savedAnswer = () => system ? keptAnswer(kit, base) : null;
+  const usable = (a: StepAnswer) => passedHere(a.verdict) || notMeasured(kit, a) !== null;
+  const choice = (a: StepAnswer | null) => a && usable(a) ? currentNumbers(host, work, a, base) : null;
+  // Another matching card may have become free since the check.
+  const before = savedAnswer();
+  const its = itsGpus(kit, host, base, choice(before), before && checkedGpus(work, before.quick, !!before.beside, "scope"));
   const env = its?.env ?? d.env ?? process.env, order = kit.manifest.order, s = kit.step, takes = requestsForm(kit);
+  const prefix = its && !sharedGpuFile() ? its.line + " " : "";
   const m = kitDevices(host, env);
   const converted_copy = measuredCopy(kit.manifest.converted_copy, s.converted_copy);
   const gpu = gpuFit(order, m, s.chip.target, null, false).state;
   const model = namedModel(kit), found = o.model !== undefined ? resolveModel(o.model, env, model, model === null) : knownModel(undefined, env, model);
   const matches = modelMatches(model, found?.folder ?? null);
-  const system = runsOn(kit, m.os, d);
-  // What its own check said on this machine, while the GPUs and the driver are still the ones it ran on.
-  const work = verifyWork(kit.manifest.kit_id, env), last = system && existsSync(work) ? keptAnswer(kit, env) : null, changed = last === null ? null : changedHere(kit, work, m), here = last === null ? null : changed ?? last.verdict;
+  // Deploy can use a saved pass without starting a check. That pass names the signed
+  // manifest, so compare every file in the selected folder against that same list.
+  const compared = new Map<string, string>();
+  if (found && system && gpu !== "false" && (o.tell || (s.inputs && before && usable(before)))) {
+    if (matches === "false") throw new CliError("model_revision_differs", "That model folder holds another revision than the one the kit pins.", "usage",
+      `Nothing was started. ${getModel(kit, await hfStart(env, o.io?.signal))}`);
+    await holdModel(kit, found.folder, o.io ?? { json: true, out() {}, err() {} }, false, env, compared);
+  }
+  // Reading the weights can take minutes. A new result may have replaced the earlier one by now.
+  const last = compared.size ? savedAnswer() : before, prior = choice(last);
+  const changed = !last || last.word === "different_answers" ? null : differentSelection(prior, its, host, env) ? "gpu_changed" : changedHere(kit, work, m);
+  const here = last === null ? null : changed ?? last.verdict;
   const original = system && gpu !== "false" && existsSync(work) ? originalOnlyHere(kit, env, work, stillHere(kit, work, m), last, lastExamples(kit, work)) : null;
   const notice = original ? `${original} ${RECORDED_CALL}` : "";
   // Its gain stands beside our judge's for as long as that check counts here.
-  const checked: Here | null = last !== null && passedHere(here) ? { answer: last, now: false } : null;
+  // A later look replaces the log even if it breaks off without writing an answer. Date the pass that still counts.
+  const checked: Here | null = last !== null && passedHere(here) ? { answer: last, now: false,
+    ...(!last.beside && !logOf(work, last) && last.file.started_epoch > 0 && { earlier: whenHere(last.file.started_epoch * 1000) }) } : null;
   const whole = changed === null && wholeNeeded(last), first = checkTime(s, true), test = s.check.full_s === null ? null : checkTime(s, false);
   // A kit for the person's own engine: which one their Python has. No check is offered where it could not start.
   const saved = found !== null && lacksPlain(kit, found.folder), folder = found && matches !== "false" && !saved ? found.folder : null;
@@ -2797,7 +2937,8 @@ async function checkStepKit(kit: StepKit, o: { model?: string }, d: KitDeps): Pr
   // A model that fills the card, and whether the server may start without the check, by the person's own yes (kit/step-unchecked.ts).
   const fills = verify.length && !shared ? fillsCard(kit, m, whole) : null;
   const byYes = s.serve !== null && system && m.gpu !== null && !whole && (changed !== null || !passedHere(last?.verdict)) && notCompared(kit, last, changed) !== null && noRoom(kit, m, gpu, !otherCard(kit, m.gpu.name)) === null;
-  const there = system && gpu !== "false" ? null : itsMachine(kit, system);
+  const elsewhere = () => itsMachine(kit, system);
+  const there = system && gpu !== "false" ? null : o.online ? o.online(elsewhere) : elsewhere();
   // Where a model has to come here first: the line that brings it, as this machine can start it.
   const gets = model !== null && !there && (found === null || matches === "false"), hf = gets || (s.second && !there) ? await hfStart(env) : HF_ELSEWHERE;
   // This command starts nothing, so of a computer that may do it only a check that passed there, on these GPUs and this driver, says yes.
@@ -2810,13 +2951,14 @@ async function checkStepKit(kit: StepKit, o: { model?: string }, d: KitDeps): Pr
   const step = verify.length ? `Ask the person first: ${whole ? `${last?.fell === "passed_since" ? `${FELL_BEFORE}, so its` : "the kit was refused here, and its"} whole test decides. It` : "the kit's own check"} needs ${minimumGpus(order.gpu_count)} for about ${timeSays(s, (whole && test) || first)}. ${fills ? `${fills.join(" ")} ` : ""}${s.check.sounds ? `${SOUNDS_SAYS} ` : ""}${s.check.rows ? `${ROWS_SAYS} ` : ""}${needsCompiler(kit) ? `It needs a C compiler that works here, and the header files of its Python. ${getCompiler(systemWord(m.os), "3").replace(/^On /, "Without them, on ")} ` : ""}${twice ? `${twice} ` : ""}${taken ? `The GPU cannot hold it now, ${takenWords(taken)}. ` : ""}Start it where python3 has ${neededWords(kit)}.`
     : open !== null ? open
     : e && !inside && system && gpu !== "false" ? engineStep(kit, e, fit!)
-    : s.check.full_s === null && system && m.gpu && gpu !== "false" ? noOriginalSays(kit, folder)
+    : s.check.full_s === null && system && m.gpu && gpu !== "false" ? noOriginalSays(kit, folder, prefix)
     : there ? there.say : "This machine cannot run the kit. Check it on a machine with the GPUs it was made for.";
   // After a check that stopped for another reason than the kit the longer one is not offered.
   const offered = changed === null && !whole && last?.quick && FELL.includes(last.word) ? null : test, why = timeWhy(s, offered === null ? [first] : [first, offered]);
   const papers = paperData(s.papers), firstSize = papers.sizes?.[0] ?? papers.sizes_not_judged?.[0];
   const inputLines = s.inputs || s.papers.sizes === null ? takesSizes(papers, s.inputs).lines : [];
   const requests = sizeWords(s.papers, s.inputs), label = firstSize && "told_by" in firstSize.says ? "recorded" : "you named";
+  const selectionNote = visibleCards(host, env).notice;
   const pairs: Row[] = [
     ["kit", original ? (s.kind === "server" ? "a server for this model" : "a way to compute this model") : s.kind === "server" ? "a faster server for this model" : "a faster way to compute this model"],
     ["made for", `${order.gpu_count}x ${order.gpu_name} (${s.chip.target}), ${order.engine} ${order.engine_version}`],
@@ -2825,6 +2967,7 @@ async function checkStepKit(kit: StepKit, o: { model?: string }, d: KitDeps): Pr
       : gpu === "true" && otherCard(kit, m.gpu.name) ? `${m.gpu.name}: the same architecture as the kit's GPU. Only its own check says what it gains here`
       : gpu === "true" ? "its GPU fits" : gpu === "false" ? `differs, here: ${m.gpu.count}x ${m.gpu.name}` : "GPU fit unconfirmed"],
     ...(another ? [["card", another.says]] as Row[] : []),
+    ...(selectionNote ? [["", selectionNote]] as Row[] : []),
     ...(taken ? [["", takenWords(taken)]] as Row[] : []),
     ["python", `needs ${neededWords(kit)}`],
     ...(needsCompiler(kit) ? [["", "and for its check a C compiler and this Python's header files"]] as Row[] : []),
@@ -2836,7 +2979,7 @@ async function checkStepKit(kit: StepKit, o: { model?: string }, d: KitDeps): Pr
     ...(there ? [model === null ? ownModelText(s.model.repo, null)[0]! : ["model", model.repo] as Row]
       : [...(model === null ? ownModelText(s.model.repo, found?.folder ?? null) : modelText(model, found, matches, null, hf, modelLine(s.model, hf.start))), ...plainText(kit, found?.folder ?? null, saved)]),
     ...(s.second ? [["second model", `a check here also needs ${s.second.repo}, which the original loads where it is at its best`], ["", "get it with this line, then once: kit verify --second FOLDER"], ["", getSecond(s.second, hf.start)], ...(gets ? [] : helpRows(hf))] as Row[] : []),
-    ...(its && !sharedGpuFile() ? [["uses here", its.name], ["", "This computer has GPUs of different kinds, and the kit was made for this one"], ["", `In front of the line of your own program: ${its.line}`]] as Row[] : []),
+    ...(its && !sharedGpuFile() ? [["uses here", its.name], ["", `In front of the line of your own program: ${its.line}`]] as Row[] : []),
     ["answers", gradeWords(s.answers.grade)],
     ...(setWords(s.answers) ? [["", setWords(s.answers)]] as Row[] : []),
     ...measuredWords(s.judged).map((l, at): Row => [at > 0 ? "" : noGainThere(s.judged) ? "gain" : "sure gain", l]),
@@ -2877,6 +3020,7 @@ async function checkStepKit(kit: StepKit, o: { model?: string }, d: KitDeps): Pr
   // Where the one that rightnow connect made has them all, there is nothing to install.
   // A kit that passed here and is called from a program has its lines for that program here too, with the Python they are for.
   const install = made !== null ? null : packageLines(kit, env), lines = s.inputs && system && last && (passedHere(here) || open !== null) ? useIn(kit, pythonFor(kit, env), work, last) : null;
+  confirmFiles(compared);
   return {
     command: "kit check",
     ...(notice && { cardNote: notice }),
@@ -2886,20 +3030,20 @@ async function checkStepKit(kit: StepKit, o: { model?: string }, d: KitDeps): Pr
       order, kind: s.kind, model: model ?? { repo: s.model.repo, revision: null, own: true }, answers: s.answers.grade, ...(s.answers.sets !== undefined && { answer_rows: s.answers.sets }), judged: judgedOf(s.judged, s.kind), ...gainsData(kit, checked), measured_on: shownMachine(s), ...(s.tied && { tied: true }), ...(s.model.read && { plain_line: plainLine(kit, saved ? found!.folder : null) }),
       python: [s.runtime, ...s.runtime.packages].map(p => ({ name: p.name, version: p.version })), libraries: s.needs, inputs: s.inputs, ...papers, ...(install && { install_if_missing: install.lines }), ...(made !== null && madeData(kit, made)), ...(s.made_from && { made_from: s.made_from }),
       model_folder: found?.folder ?? null, model_from: found?.from ?? null, model_matches: matches, ...(gets && { download_line: modelLine(s.model, hf.start), ...(hf.help !== null && { download_help: hf.help }) }), ...(s.second && { second: { repo: s.second.repo, revision: s.second.revision, ...(!there && Array.isArray(savedSecond(s.second, work)) && { saved: true }) } }),
-      ...(its && !sharedGpuFile() && { uses_gpus: { gpus: its.numbers, in_front: its.line, says: `This computer has GPUs of different kinds. The kit uses ${its.name}. Start your own program with ${its.line} in front of its line.` } }),
+      ...(its && !sharedGpuFile() && { uses_gpus: programGpus(its.numbers, its.name, its.line) }),
       this_machine: { gpu: system ? gpu : "false", engine: !e ? "unknown" : inside ? "true" : refuses(fit!) ? "false" : "unknown", ...(shared && { fits_beside: true }), ...(holds && { memory_taken: true, free_bytes_at_most: holds.free, check_needs_bytes: holds.needs, missing_bytes: holds.needs - holds.free }) }, runs_here: runs, ...(another && { other_card: another }), ...(e && { engine: { ...e, fit: fit!.word, version_found: fit!.version, says: fitWords(e, fit!), before_yes: twice } }),
-      ...timeData("verify", first), ...(test === null ? { verify_whole_s: null } : timeData("verify_whole", test)), ...(why !== null && { verify_why: why }), verify_gpus: order.gpu_count, checked_here: here, ...(open !== null && { not_measured: open }), ...(whole && { whole_needed: true }), ...(fills && { fills_card: fills.join(" ") }), ...(byYes && { serve_by_yes: true }), ...(lines && useData(kit.dir, folder ?? MODEL_ASK, lines, s.papers.called)), ...(!lines && s.inputs && here === null && { after_check: there ? linesThere(kit) : { use: useLines(kit.dir, folder ?? MODEL_ASK, {}, s.papers.called), says: AFTER_CHECK } }), ...(s.check.sounds && { needs_sounds: true }), ...(s.check.rows && { needs_rows: true }), ...(typeof takes !== "string" && { takes_requests: takes }), ...(needsCompiler(kit) && { needs_compiler: true }), serve: s.serve ? { asks: s.serve.asks, path: s.serve.path, ...(s.serve.recipe && { recipe: s.serve.recipe }), host: s.serve.host, ready_s: s.serve.ready_s, ...(s.serve.takes.length > 0 && { takes: s.serve.takes, does_not: NOT_DONE }), ...longData(s.serve), ...(s.serve.restart_s && { first_answer_s: s.serve.restart_s }) } : null,
-      next_step: (notice ? `${notice} ` : "") + (another ? `Tell the person first: this kit was ${another.says}. ` : "") + (shared ? sharedLook(shared) + (byServer && verify[1] ? ` The line, with that port in it: ${nextLine(byServer)}. Without such a server, the check in next runs once the GPU is free.` : "") : step),
+      ...timeData("verify", first), ...(test === null ? { verify_whole_s: null } : timeData("verify_whole", test)), ...(why !== null && { verify_why: why }), verify_gpus: order.gpu_count, checked_here: here, ...(open !== null && { not_measured: open }), ...(whole && { whole_needed: true }), ...(fills && { fills_card: fills.join(" ") }), ...(byYes && { serve_by_yes: true }), ...(lines && useData(kit.dir, folder ?? MODEL_ASK, lines, s.papers.called)), ...(!lines && s.inputs && here === null && { after_check: there ? linesThere(kit) : { before_use: BEFORE_USE, use: useLines(kit.dir, folder ?? MODEL_ASK, {}, s.papers.called), says: AFTER_CHECK } }), ...(s.check.sounds && { needs_sounds: true }), ...(s.check.rows && { needs_rows: true }), ...(typeof takes !== "string" && { takes_requests: takes }), ...(needsCompiler(kit) && { needs_compiler: true }), serve: s.serve ? { asks: s.serve.asks, path: s.serve.path, ...(s.serve.recipe && { recipe: s.serve.recipe }), host: s.serve.host, ready_s: s.serve.ready_s, ...(s.serve.takes.length > 0 && { takes: s.serve.takes, does_not: NOT_DONE }), ...longData(s.serve), ...(s.serve.restart_s && { first_answer_s: s.serve.restart_s }) } : null,
+      next_step: (notice ? `${notice} ` : "") + (another ? `Tell the person first: this kit was ${another.says}. ` : "") + (shared ? sharedLook(shared) + (byServer && verify[1] ? ` The line, with that port in it: ${prefix}${nextLine(byServer)}. Without such a server, the check in next runs once the GPU is free.` : "") : step),
     },
-    text: [`${marks().done} Kit ${kit.manifest.kit_id} checked: ${fmt(kit.files)} files, all as signed, nothing added`, ...besideLine(kit), ...(notice ? [notice] : []), ...(converted_copy ? [converted_copy.says] : []), ...rows, ...(twice && verify.length ? [`Read this before you say yes to its check. ${twice}`] : []), ...(verify[0] ? [verifyLines(verify[0], verify[1])] : there ? there.lines : open !== null ? open.replaceAll(". ", ".\n").split("\n") : [step]), ...(lines ? useText(kit.dir, folder ?? MODEL_ASK, lines, s.papers.called, null) : []), ...(made !== null && !lines ? startText(kit, made) : []), ...(install ? [install.maybe, ...install.lines.map(l => `  ${l}`)] : [])].join("\n"),
-    ...((next => next.length ? { next } : {})(there ? there.next : verify.length || step !== noOriginalSays(kit, folder) || !besideOpen(kit) ? verify : [besideNext(kit.dir, folder)])),
+    text: [`${marks().done} Kit ${kit.manifest.kit_id} checked: ${fmt(kit.files)} files, all as signed, nothing added`, ...besideLine(kit), ...(notice ? [notice] : []), ...(converted_copy ? [converted_copy.says] : []), ...rows, ...(twice && verify.length ? [`Read this before you say yes to its check. ${twice}`] : []), ...(verify[0] ? [verifyLines(verify[0], verify[1], prefix)] : there ? there.lines : open !== null ? open.replaceAll(". ", ".\n").split("\n") : [step]), ...(lines ? useText(kit.dir, folder ?? MODEL_ASK, lines, s.papers.called, null) : []), ...(made !== null && !lines ? startText(kit, made) : []), ...(install ? [install.maybe, ...install.lines.map(l => `  ${l}`)] : [])].join("\n"),
+    ...((next => next.length ? { next } : {})(there ? there.next : verify.length || step !== noOriginalSays(kit, folder, prefix) || !besideOpen(kit) ? verify : [besideNext(kit.dir, folder)])),
   };
 }
 
 /** A kit that holds no start of the original: its check has nothing to hold the kit to. */
-const noOriginal = (kit: StepKit, model: string | null, ask: Record<string, unknown> | null = null): CliError => {
+const noOriginal = (kit: StepKit, model: string | null, prefix: string, ask: Record<string, unknown> | null = null): CliError => {
   const rival = kit.step.judged.rival, by = rival ? `RightNow judged it beside ${rival.name} ${rival.version}.` : "RightNow's own figures stand in rightnow kit check.";
-  return new CliError("kit_not_ready", besideOpen(kit) ? ALONE : NO_ORIGINAL, "refused", `Nothing was started. ${by}${besideOpen(kit) ? ` ${besideWay(kit, model)}` : ""}${ask ? `\n${UNCHECKED_HINT}` : ""}`, { retry: false, ...(ask && { data: ask }), ...(besideOpen(kit) && { next: [besideNext(kit.dir, model)] }) });
+  return new CliError("kit_not_ready", besideOpen(kit) ? ALONE : NO_ORIGINAL, "refused", `Nothing was started. ${by}${besideOpen(kit) ? ` ${besideWay(kit, model, prefix)}` : ""}${ask ? `\n${UNCHECKED_HINT}` : ""}`, { retry: false, ...(ask && { data: ask }), ...(besideOpen(kit) && { next: [besideNext(kit.dir, model)] }) });
 };
 /** Whether this kit has a look beside a server that the person runs already. */
 const besideOpen = (kit: StepKit): boolean => BESIDE_LOOK.open && !kit.step.check.rows;
@@ -2909,13 +3053,13 @@ function besideIfRoom(kit: StepKit, folder: string | null, m: Report, env: Env, 
   const check = checkFile(kit);
   return besideLimit(check) !== null && roomBeside(kit, m, env, besideRoom(check) ?? kit.step.check.memory_bytes)?.fits ? besideNext(kit.dir, folder, { second }) : null;
 }
-export const verifyLines = (first: Next, ordinary?: Next): string =>
-  `Next: ${nextLine(first)}` + (ordinary ? `\nOr, once the GPU is free:\n  ${nextLine(ordinary)}` : "");
+export const verifyLines = (first: Next, ordinary?: Next, prefix = ""): string =>
+  `Next: ${prefix}${nextLine(first)}` + (ordinary ? `\nOr, once the GPU is free:\n  ${prefix}${nextLine(ordinary)}` : "");
 export const sharedLook = (line: Next): string => line.arguments.beside
   ? "If you serve this model here, leave it running. Use its port. We ask first."
   : "You can check the answers alone while the GPU is in use. We ask first.";
-const ALONE = "This kit cannot start the original by itself.", besideWay = (kit: StepKit, model: string | null): string => `Its one look here is beside the server that you run already, while that one runs on: ${nextLine(besideNext(kit.dir, model))}`;
-const noOriginalSays = (kit: StepKit, model: string | null): string => besideOpen(kit) ? `${ALONE} ${besideWay(kit, model)}` : NO_ORIGINAL;
+const ALONE = "This kit cannot start the original by itself.", besideWay = (kit: StepKit, model: string | null, prefix: string): string => `Its one look here is beside the server that you run already, while that one runs on: ${prefix}${nextLine(besideNext(kit.dir, model))}`;
+const noOriginalSays = (kit: StepKit, model: string | null, prefix: string): string => besideOpen(kit) ? `${ALONE} ${besideWay(kit, model, prefix)}` : NO_ORIGINAL;
 /** Whether the GPUs or the driver are other ones than when what stands here was measured. */
 const changedHere = (kit: StepKit, work: string, m: Report, on?: string) => changedSince(work, m, on ?? (kit.step.check.full_s === null ? BESIDE_ON : undefined));
 /** The same as a yes or a no, for each record in the work folder. */
@@ -2932,11 +3076,9 @@ const otherCard = (kit: StepKit, name: string | null): boolean => name !== null 
 /** Whether these are the cards that this command looked at first: it said what it knows of a kit about those. */
 const sameGpus = (a: Report, b: Report): boolean => { const of = ({ gpu: g }: Report) => JSON.stringify(g && [g.vendor, g.name, g.count, g.memory_gb, g.driver, !!g.mixed]); return of(a) === of(b); };
 
-/** Another card by its own number. One that was not read says nothing. */
-const swapped = (a: Report, b: Report): boolean => { const of = (r: Report) => { const ids = (r.gpus ?? []).map(gpuUuid); return ids.length && !ids.includes(null) ? ids.join().toLowerCase() : null; }, was = of(a), is = of(b); return was !== null && is !== null && was !== is; };
 /** The newest reading. Where the tool leaves out this time what a compiler builds for on the very same cards, its word of a moment ago stands. */
 const withTarget = (m: Report, now: Report): Report =>
-  m.gpu && now.gpu && typeOf(m.gpu) !== null && typeOf(now.gpu) === null && sameGpus(m, now) && !swapped(m, now) ? { ...now, gpu: { ...now.gpu, sm: m.gpu.sm, ...(m.gpu.type !== undefined && { type: m.gpu.type }) } } : now;
+  m.gpu && now.gpu && typeOf(m.gpu) !== null && typeOf(now.gpu) === null && sameGpus(m, now) && !selectionChanged(m, now, {}) ? { ...now, gpu: { ...now.gpu, sm: m.gpu.sm, ...(m.gpu.type !== undefined && { type: m.gpu.type }) } } : now;
 
 function stepGpuFit(kit: StepKit, m: Report, step: "verify" | "serve"): State {
   const order = kit.manifest.order, fit = gpuFit(order, m, kit.step.chip.target, null, false).state;
@@ -2977,12 +3119,14 @@ function itsMachine(kit: StepKit, system: boolean): There {
   const linux = kit.step.systems.some(x => x.os === "linux"), o = kit.manifest.order;
   return onItsMachine(kit.manifest, kit.dir, system ? `a machine with ${o.gpu_count}x ${o.gpu_name}` : linux ? GPU_MACHINE : `a machine with ${systemWords(kit)}`, linux);
 }
-export type PulledThere = There & { after_check?: { use: string[]; says: string } };
-const linesThere = (kit: StepKit) => ({ use: useLines(KIT_THERE, MODEL_ASK, {}, kit.step.papers.called), says: AFTER_CHECK_THERE });
+export type PulledThere = There & { after_check?: { before_use: string; use: string[]; says: string } };
+const linesThere = (kit: StepKit) => ({ before_use: BEFORE_USE, use: useLines(KIT_THERE, MODEL_ASK, {}, kit.step.papers.called), says: AFTER_CHECK_THERE });
 /** The same right after a pull, for a computer whose system the kit does not name. Null where it may run here, and for a kit of the older form. */
 export async function pulledElsewhere(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS): Promise<PulledThere | null> {
   const kit = await openStep(dir, keys);
-  return kit === null || runsOn(kit, process.platform, {}) ? null : { ...itsMachine(kit, false), ...(kit.step.inputs && { after_check: linesThere(kit) }) };
+  if (!kit || runsOn(kit, process.platform, {})) return null;
+  const there = itsMachine(kit, false);
+  return kit.step.inputs ? { ...there, lines: [...there.lines, BEFORE_USE], after_check: linesThere(kit) } : there;
 }
 /** The lines alone, for a computer whose system the kit names and that has no GPU of its own: its check says there that it needs one. Only Linux tells that by its device files. */
 export async function linesWithoutGpu(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, platform: string = process.platform): Promise<PulledThere["after_check"]> {
@@ -3065,10 +3209,28 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   let env = o.last || kit.step.engine ? d.env ?? process.env : pythonFor(kit, d.env ?? process.env, true);
   const work = ensureVerifyWork(kit.manifest.kit_id, env), s = kit.step, order = kit.manifest.order, model = namedModel(kit);
   checkSend(o, o.post === true && !o.retryReport && await reportKept(kit, work, env, o.model, io));
-  // A check with the person's own examples: what was kept of it, or what it said now. It stands beside the kit's own check.
-  const ownOf = (r: OwnRun, source: "fresh" | "saved", folder: string | null): Result => {
+  // Read a past measurement even where it no longer gives permission to use this kit.
+  const usableNow = async (a: StepAnswer | null, folder: string | null, instructions = false) => {
+    if (!a || (!passedHere(a.verdict) && !(instructions && notMeasured(kit, a))) || (o.model !== undefined && !folder)) return null;
+    if (folder) await holdModel(kit, folder, io, false, env);
+    const host = await kitMachine(kit, d).catch(() => null);
+    if (!host?.gpu || !runsOn(kit, host.os, d)) return null;
+    const prior = currentNumbers(host, work, a, env);
+    const its = itsGpus(kit, host, env, prior, checkedGpus(work, a.quick, !!a.beside, "scope"));
+    if (differentSelection(prior, its, host, env)) return null;
+    const visible = visibleCards(host, its?.env ?? env);
+    if (visible.unmapped || visible.order === null) return null;
+    const m = kitDevices(host, its?.env ?? env), before = machineAt(work, a.beside ? BESIDE_ON : undefined, a.measured);
+    const current = machineOfReport(m);
+    if ((Object.keys(before) as (keyof typeof before)[]).some(k => before[k] !== null && current[k] !== null && before[k] !== current[k])
+      || gpuFit(order, m, s.chip.target, null, false).state === "false") return null;
+    const last = keptAnswer(kit, env);
+    if (!last || last.word !== a.word || verifyRunning(kit, env) || verifyClaimed(kit.manifest.kit_id, env)) return null;
+    return { its };
+  };
+  const ownOf = async (r: OwnRun, source: "fresh" | "saved", folder: string | null): Promise<Result> => {
     const check = keptAnswer(kit, env);
-    return ownResult(kit, r, { source, work, model: folder, check, checkPassed: check !== null && passedHere(check.verdict), checkNext: stepVerifyNext(kit, folder), took: tookWords });
+    return ownResult(kit, r, { source, work, model: folder, check, checkPassed: !!await usableNow(check, folder), checkNext: stepVerifyNext(kit, folder), took: tookWords });
   };
   if (o.last) {
     const last = readDetached(kit, env);
@@ -3080,7 +3242,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
       if (own === null) throw await noAnswer(kit, work, o.model, env, false, io, undefined, true);
       return ownOf(own, "saved", knownModel(o.model, env, model)?.folder ?? null);
     }
-    const alone = wholeOnly ? null : answersKept(kit, env), shownAlone = () => answersResult(kit, alone!, { source: "saved", next: stepVerifyNext(kit, knownModel(o.model, env, model)?.folder ?? null), passed: passedHere(keptAnswer(kit, env)?.verdict), log: null, took: tookWords });
+    const alone = wholeOnly ? null : answersKept(kit, env), shownAlone = async () => answersResult(kit, alone!, { source: "saved", next: stepVerifyNext(kit, knownModel(o.model, env, model)?.folder ?? null), passed: !!await usableNow(keptAnswer(kit, env), knownModel(o.model, env, model)?.folder ?? null), log: null, took: tookWords });
     if (!wholeOnly && (last?.answers || (!last && answersLast(work)))) {
       if (alone === null) throw await noAnswer(kit, work, o.model, env, false, io);
       return shownAlone();
@@ -3090,7 +3252,8 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     // Nothing starts here, so a folder that is not there is only not named.
     const folder = knownModel(o.model, env, model)?.folder ?? null, told = async (one: StepAnswer) => {
       const now = s.engine ? env : pythonFor(kit, env), mend = await mendOf(kit, one, now, true), log = STOPPED.includes(one.word) ? logOf(work, one) : null;
-      return { source: "saved" as const, system: systemWord(d.platform ?? process.platform), folder, log, tail: log === null || mend ? [] : saidBy(kit, log, env), person: !io.json, work, use: s.inputs ? useIn(kit, pythonFor(kit, env), work, one) : {}, stands: keptAnswer(kit, env), now, mend };
+      const stands = keptAnswer(kit, env), current = await usableNow(stands, folder, true);
+      return { source: "saved" as const, current: current !== null, its: current?.its, system: systemWord(d.platform ?? process.platform), folder, log, tail: log === null || mend ? [] : saidBy(kit, log, env), person: !io.json, work, use: s.inputs ? useIn(kit, pythonFor(kit, env), work, one) : {}, stands, now, mend };
     };
     if ((a === null || (fellBefore(a) && a.fell === "before")) && theirs) return stepResult(kit, theirs, await told(theirs));
     if (a === null && own !== null) return ownOf(own, "saved", folder);
@@ -3119,20 +3282,27 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   // Their folder and the table's place are looked at before the machine is: neither needs a GPU.
   const examples = mine ? examplesOf(kit, o.requests!, requestsNext(kit.dir, knownModel(o.model, env, model)?.folder ?? null)) : null;
   const table = o.table === undefined ? null : tablePlace(o.table, [kit.dir, examples!.folder, verifyRoot(env)]);
-  const host = await (d.machine ? d.machine() : doctor()), its = itsGpus(kit, host, env);
-  if (its) {
-    env = its.env;
-    if (!io.json) io.err(`The kit is checked on ${its.name}, the kind that it was made for.`);
-  }
+  const host = await kitMachine(kit, d), its = itsGpus(kit, host, env, d.stepGpus);
+  if (d.stepGpus && !its) throw new CliError("gpu_unread", "The selected GPUs changed during preparation.", "machine", "Nothing was started. Check the GPU selection and try again.");
+  const prefix = its && !sharedGpuFile() ? its.line + " " : "";
+  env = its?.env ?? gpuEnv(host, env);
+  if (its && !io.json) io.err(`The kit is checked on ${its.name}, the kind that it was made for.`);
+  tellSelection(host, env, io);
   const m = kitDevices(host, env);
   if (!runsOn(kit, m.os, d)) throw otherSystem(kit);
   stepGpuFit(kit, m, "verify");
+  const selected = visibleNumbers(host, env), scope = visibleCards(host, d.env ?? process.env).scope?.map(g => g.index);
+  const ids = gpuKeys(visibleCards(host, env).devices ?? host.gpus ?? []) ?? undefined;
   const read = async (): Promise<Report> => {
-    const now = withTarget(m, await gpusAnew(m, d, env));
+    const fresh = await gpusAnew(m, d);
+    env = gpuEnv(fresh, env);
+    if (selectionChanged(host, fresh, env)) throw new CliError("gpu_unread",
+      "The selected GPUs changed during preparation.", "machine", "Nothing was started. Check the GPU selection and try again.");
+    const now = withTarget(m, kitDevices(fresh, env));
     stepGpuFit(kit, now, "verify");
     return now;
   };
-  if (s.check.full_s === null && !beside) throw noOriginal(kit, knownModel(o.model, env, model)?.folder ?? null);
+  if (s.check.full_s === null && !beside) throw noOriginal(kit, knownModel(o.model, env, model)?.folder ?? null, prefix);
   // Beside a server of theirs the original is not started, so nothing is built.
   const system = systemWord(m.os), arch = d.arch ?? process.arch;
   const bare = beside || !needsCompiler(kit) ? null : await compilerLacks(env, { system, arch: arch === "x64" ? "x86_64" : arch }, m.gpu?.vendor ?? null, d.compiler);
@@ -3164,7 +3334,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     else {
       const code = codeOf(askingOf(asked), ask), again = besideNext(kit.dir, folder, { url: o.beside, key_from: beside!.key_from, second: o.second, detach: o.detach, agreed: code });
       return { command: "kit verify", data: { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, started: false, ask, agreed: code, beside_server: { port: beside!.port }, next_step: "Show the person data.ask word for word and wait. Never answer it for them: no answer is a no. Only with their yes, run data.if_yes as it stands." },
-      text: `Nothing was started, and the server was asked nothing. The question for the person:\n${ask}\nOnly after their yes: ${nextLine(again)}`, next: [again], ifYes: again };
+      text: `Nothing was started, and the server was asked nothing. The question for the person:\n${ask}\nOnly after their yes: ${prefix}${nextLine(again)}`, next: [again], ifYes: again };
     }
   }
   // A first look with a known peak can share. Confirm the GPU is still occupied before offering that choice.
@@ -3182,7 +3352,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     const mark = join(work, ANSWERS_ASKED), code = () => codeOf(askingOf(mark), answersKey(kit)), busy = inUse(freed, order.gpu_count, env, asks, o.allowUnread), room = busy || (inBackground && o.agreed !== undefined) ? roomBeside(kit, freed, env) : null;
     const of = room && roomData(room);
     const byServer = busy && !inBackground && !o.agreed && besideIfRoom(kit, folder, freed, env, o.second);
-    const first = byServer ? `${sharedLook(byServer)}\n  ${nextLine(byServer)}\n${room?.fits ? "Or compare just the answers without asking your server.\n" : ""}` : "";
+    const first = byServer ? `${sharedLook(byServer)}\n  ${prefix}${nextLine(byServer)}\n${room?.fits ? "Or compare just the answers without asking your server.\n" : ""}` : "";
     if (busy && byServer && !room?.fits) throw new CliError("gpu_busy", "The GPU is in use. Nothing was started.", "machine", (room ? takenRoom(room) + "\n" : "") + first.trimEnd(), { data: { ...busy.data, ...of }, next: [byServer] });
     if (room && !room.fits) throw new CliError("gpu_busy", busy?.message ?? "The kit's check does not fit beside what uses the GPU now.", "machine", `Nothing was started. ${takenRoom(room)} ${ELSEWHERE}`, { data: { ...busy?.data, ...of } });
     if (room?.fits && !(o.agreed !== undefined && o.agreed === code())) {
@@ -3195,7 +3365,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
       } else if (busy) {
         const yes = stepVerifyNext(kit, folder, false, sounds, rows, code());
         throw new CliError("gpu_busy", busy.message, "machine", first + (io.json ? "Nothing was started. Show the person data.ask word for word and wait. Never answer it for them: no answer is a no. Only with their yes, run error.data.if_yes as it stands."
-          : `Nothing was started. The question for the person:\n${question}\nOnly after their yes: ${nextLine(yes)}`), { data: { ...busy.data, ...of, ask: question, agreed: code() }, next: [yes], ifYes: yes });
+          : `Nothing was started. The question for the person:\n${question}\nOnly after their yes: ${prefix}${nextLine(yes)}`), { data: { ...busy.data, ...of, ask: question, agreed: code() }, next: [yes], ifYes: yes });
       }
     } else if (room?.fits) { answers = true; agreed = o.agreed; }
     if (answers && !detach) usedUp(mark);
@@ -3205,13 +3375,15 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   if (ask !== null) usedUp(asked);
   const again = examples ? requestsNext(kit.dir, folder) : beside ? besideNext(kit.dir, folder, { url: o.beside, key_from: beside.key_from }) : stepVerifyNext(kit, folder, o.whole, sounds, rows), look = o.whole !== true;
   gpuGuard(freed, order.gpu_count, env, again, o.allowUnread, beside !== null || answers);
-  const held = await holdModel(kit, folder, io, false, env), second = await secondOf(kit, o.second, work, io, env);
+  const compared = new Map<string, string>();
+  const held = await holdModel(kit, folder, io, false, env, compared), second = await secondOf(kit, o.second, work, io, env);
   checkVerificationActive(io.signal);
   const asRoot = isRoot() && o.asRoot === true, plain = asRoot ? null : await Plain.of(held, folder, pythonOf(env), env, second?.map(f => f.from!), examples ? filesOf(examples) : [...(sounds === null ? [] : soundFiles(sounds)), ...(rows === null ? [] : [rows])], examples ? "requests" : rows !== null ? "rows" : "sounds"), given = line && (plain?.put(OWN_LINE, line.text) ?? join(work, OWN_LINE));
-  try {
+  const measure = async () => {
     const now = await read();
     checkVerificationActive(io.signal);
     gpuGuard(now, order.gpu_count, env, again, o.allowUnread, beside !== null || answers);
+    confirmFiles(compared);
     // What runs there can have taken more while the files were prepared, and the yes was to a look that fits beside it.
     if (answers) requireAnswerRoom(kit, now, env);
     const on = machineOfReport(now);
@@ -3230,26 +3402,35 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     if (given && !plain) writeFileSync(given, line!.text, { mode: 0o600 });
     if (!io.json && (asRoot || plain)) io.err(asRoot ? AS_ROOT_LINE : PLAIN_LINE);
     const how = { io, env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, live: d.live, plain, hangup: inBackground ? "ignore" as const : undefined, second, path: e && env.PYTHONPATH }, lineWords = given ? ["--line", given] : [];
-    if (examples) {
-      const r = await runOwn(kit, folder, examples, how, { table, names: o.tableNames === true, on });
-      // What a check in the background answers lies in a file: counts alone, and neither a single example nor where the table is.
-      return ownOf(inBackground ? { ...r, numbers: undefined, table_at: null } : r, "fresh", folder);
-    }
+    if (examples) return { kind: "own" as const, result: await runOwn(kit, folder, examples, how, { table, names: o.tableNames === true, on }) };
     const more = [...lineWords, ...(sounds === null ? [] : ["--sounds", sounds]), ...(rows === null ? [] : ["--rows", rows])];
-    if (answers) {
-      const r = await runAnswers(kit, folder, { ...how, more });
-      return answersResult(kit, r.answers, { source: "fresh", next: stepVerifyNext(kit, folder, false, inBackground ? null : sounds, inBackground ? null : rows), passed: passedHere(keptAnswer(kit, env)?.verdict), log: r.log, took: tookWords });
-    }
-    const ran = await runCheck(kit, folder, { ...how, look, more, holds: still, beside: beside && { port: beside.port, words: besideWords(beside), input: besideInput(beside) },
+    if (answers) return { kind: "answers" as const, result: await runAnswers(kit, folder, { ...how, more }) };
+    const ran = await runCheck(kit, folder, { ...how, look, more, compared, holds: still, beside: beside && { port: beside.port, words: besideWords(beside), input: besideInput(beside) },
       // The whole test's answer stays with the machine and the send it belongs to.
-      before: (at, kept) => beside ? keepBeside(at, on, beside.port, asRoot) : keepMachine(at, on, asRoot, kept, onOurs(env)) });
-    if (used === null && passedHere(ran.answer.verdict)) forgetPython(kit, env);
-    const answer = beside ? besideKept(kit, env) ?? ran.answer : ran.answer;
-    const mend = await mendOf(kit, answer, env);
-    return stepResult(kit, answer, { source: "fresh", system, folder, log: ran.log, tail: mend || beside || !STOPPED.includes(answer.word) ? [] : saidBy(kit, ran.log, env), person: !io.json, work, asRoot, env, use: useIn(kit, env), stands: keptAnswer(kit, env), mend,
-      // What a check in the background answers lies in a file, and where the recordings or the requests are is written nowhere.
-      sounds: inBackground ? null : sounds, rows: inBackground ? null : rows });
-  } finally { plain?.end(); if (given) rmSync(given, { force: true }); }
+      before: (at, kept) => beside ? keepBeside(at, on, beside.port, asRoot, selected, scope, ids) : keepMachine(at, on, asRoot, kept, onOurs(env), selected, scope, ids) });
+    return { kind: "check" as const, ran, used };
+  };
+  // Remove this check's input before another measurement can start. Formatting its result needs no GPU.
+  const measured = await reserveGpus(host, env, () => measure().finally(() => {
+    if (given) rmSync(given, { force: true });
+  })).finally(() => plain?.end());
+  if (measured.kind === "own") {
+    const r = measured.result;
+    // What a check in the background answers lies in a file: counts alone, and neither a single example nor where the table is.
+    return ownOf(inBackground ? { ...r, numbers: undefined, table_at: null } : r, "fresh", folder);
+  }
+  if (measured.kind === "answers") {
+    const r = measured.result;
+    return answersResult(kit, r.answers, { source: "fresh", next: stepVerifyNext(kit, folder, false, inBackground ? null : sounds, inBackground ? null : rows), passed: !!await usableNow(keptAnswer(kit, env), folder), log: r.log, took: tookWords });
+  }
+  const { ran, used } = measured;
+  if (used === null && passedHere(ran.answer.verdict)) forgetPython(kit, env);
+  const answer = beside ? besideKept(kit, env) ?? ran.answer : ran.answer;
+  const mend = await mendOf(kit, answer, env);
+  if (passedHere(answer.verdict) || notMeasured(kit, answer) !== null) confirmFiles(compared);
+  return stepResult(kit, answer, { source: "fresh", its, system, folder, log: ran.log, tail: mend || beside || !STOPPED.includes(answer.word) ? [] : saidBy(kit, ran.log, env), person: !io.json, work, asRoot, env, use: useIn(kit, env), stands: keptAnswer(kit, env), mend,
+    // What a check in the background answers lies in a file, and where the recordings or the requests are is written nowhere.
+    sounds: inBackground ? null : sounds, rows: inBackground ? null : rows });
 }
 /** What the user that runs the kit's check has to be able to open: their folder, and each file in it. */
 const filesOf = (x: { folder: string; files: readonly { name: string }[] }): string[] => [x.folder, ...x.files.map(f => join(x.folder, f.name))];
@@ -3291,7 +3472,7 @@ async function detachStepVerify(kit: StepKit, model: string, o: KitVerifyOptions
     if (o.answers) requireAnswerRoom(kit, machine, env);
     const release = holdGpus(), out = join(work, DETACH_OUT), limit_s = own?.limitS ?? checkLimitS(kit.step, look), still = stillHere(kit, work, machine), about = own?.about ?? (port !== undefined || o.answers ? checkTime(kit.step, look) : timeHere(kit, look, env, still));
     try {
-      if (own) forgetOwn(work);
+      if (own) forgetOwn(kit, work, env);
       else if (o.answers) forgetAnswers(kit, work, env);
       else if (port !== undefined) forgetBeside(kit, work, env, still);
       else forgetCheck(kit, work, env, look, still);
@@ -3348,48 +3529,54 @@ async function serveStepKit(kit: StepKit, o: { model?: string; second?: string; 
   agreedForm(o.agreed, io.json, () => agentMarks(env) || above());
   if (s.engine && o.second !== undefined) await secondOf(kit, o.second, ensureVerifyWork(kit.manifest.kit_id, env), io, env);
   const start = serve ? startWords(serve, o.extra) : null, port = start?.port ?? 0, here = !io.json && (o.run === true || (d.attached ?? (() => attachedHere(env)))());
-  const host = await (d.machine ? d.machine() : doctor());
-  env = itsGpus(kit, host, env)?.env ?? env;
-  const m = kitDevices(host, env), work = ensureVerifyWork(kit.manifest.kit_id, env);
-  if (!runsOn(kit, m.os, d)) throw otherSystem(kit);
-  const fits = stepGpuFit(kit, m, "serve");
-  const last = lastAnswer(kit, env), changed = changedHere(kit, work, m), whole = changed === null && wholeNeeded(last);
+  const host = await kitMachine(kit, d);
+  if (!runsOn(kit, host.os, d)) throw otherSystem(kit);
+  const work = ensureVerifyWork(kit.manifest.kit_id, env), last = lastAnswer(kit, env);
+  const prior = last && passedHere(last.verdict) ? currentNumbers(host, work, last, env) : null;
+  const its = itsGpus(kit, host, env, prior, last && checkedGpus(work, last.quick, !!last.beside, "scope"));
+  env = its?.env ?? gpuEnv(host, env);
+  const m = kitDevices(host, env, order.gpu_count), fits = stepGpuFit(kit, m, "serve");
+  const gpu = its && !sharedGpuFile() ? programGpus(its.numbers, its.name, its.line) : null;
+  const changed = last?.word === "different_answers" ? null : differentSelection(prior, its, host, env) ? "gpu_changed" : changedHere(kit, work, m), whole = changed === null && wholeNeeded(last);
   const needed = !passedHere(last?.verdict) ? "not_verified" : changed, alone = serve !== null && s.check.full_s === null && needed !== null;
   // Only the comparison goes by a yes. The card and its memory are held here, what is free and the files at the start.
   const says = serve && needed && !whole ? notCompared(kit, last, changed) : null, other = otherCard(kit, m.gpu?.name ?? null), full = says === null ? null : noRoom(kit, m, fits, !other);
   if (full && o.agreed !== undefined) throw full;
   const offer = says !== null && full === null && m.gpu ? { says, ask: uncheckedAsk(kit, says, m.gpu, other), gpu: m.gpu } : null;
   const known = alone ? knownModel(o.model, env, model)?.folder ?? null : null;
-  if (alone && (!offer || known === null)) throw noOriginal(kit, known);
-  if (!serve) return giveWord(kit, s.engine!, { needed, whole: whole ? refusedHere(last) : null, folder: (o.model !== undefined ? resolveModel(o.model, env, model, model === null) : knownModel(undefined, env, model))?.folder ?? null }, env);
+  const prefix = gpu ? gpu.in_front + " " : "";
+  if (alone && (!offer || known === null)) throw noOriginal(kit, known, prefix);
+  if (!serve) return giveWord(kit, s.engine!, { needed, gpu, whole: whole ? refusedHere(last) : null, folder: (o.model !== undefined ? resolveModel(o.model, env, model, model === null) : knownModel(undefined, env, model))?.folder ?? null }, env);
   const folder = resolveModel(o.model, env, model, model === null).folder, verify = stepVerifyNext(kit, folder, whole);
+  const checkLine = prefix + nextLine(verify);
   const why = whole ? refusedHere(last) : needed && NEEDED[needed], how = whole ? "Its whole test decides, on a free GPU" : "Check it first, on a free GPU";
   let own = offer !== null && o.agreed !== undefined && saidYes(kit, offer.gpu, work, o.agreed) ? { says: offer.says, code: o.agreed } : null;
-  const again = (more: { agreed?: string; run?: true } = {}) => nextStep(["kit", "serve"], atDir(kit.dir), { model: folder, ...(asRoot && { [AS_ROOT_PARAM.name]: true }), ...more }), lineOf = (more?: { agreed?: string; run?: true }) => `${nextLine(again(more), false)}${startTail(start!)}`;
+  const again = (more: { agreed?: string; run?: true } = {}) => nextStep(["kit", "serve"], atDir(kit.dir), { model: folder, second: o.second === undefined ? undefined : resolve(pathArg(o.second)), ...(asRoot && { [AS_ROOT_PARAM.name]: true }), ...more }), lineOf = (more?: { agreed?: string; run?: true }) => `${prefix}${nextLine(again(more), false)}${startTail(start!)}`;
   const ask = offer && !own ? { ask: offer.ask, line: lineOf(), next_step: UNCHECKED_NEXT } : null;
   const line = lineOf(own ? { agreed: own.code } : {}), url = `http://${serve.host}:${port}`, asked = askWords(serve, start!);
-  const data = { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, port, health_url: `${url}/health`, asks: serve.asks, url: `${url}${serve.path}`, ...askData(serve, start!), address_note: OTHERS_REACH, way_back: BACK.server };
+  const data = { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, ...(gpu && { uses_gpus: gpu }), port, health_url: `${url}/health`, asks: serve.asks, url: `${url}${serve.path}`, ...askData(serve, start!), address_note: OTHERS_REACH, way_back: BACK.server };
   if (!here) {
     const open = needed !== null && !own;
-    if (open && alone) throw noOriginal(kit, folder, ask);
+    if (open && alone) throw noOriginal(kit, folder, prefix, ask);
     return {
       command: "kit serve", data: { ...data, ran: false, line, model_folder: folder, ...(asRoot && { as_root: true }), ...(open && { verify_needed: needed, ...ask }), ...(own && { compared_here: false, says: own.says }) },
-      text: open ? [`Nothing ran. ${why} ${how}:`, `  ${nextLine(verify)}`, ...(ask ? ["Or without it, by your own yes to this:", ask.ask, "This line asks you for it, in your own terminal:", `  ${ask.line}`] : [])].join("\n")
+      text: open ? [`Nothing ran. ${why} ${how}:`, `  ${checkLine}`, ...(ask ? ["Or without it, by your own yes to this:", ask.ask, "This line asks you for it, in your own terminal:", `  ${ask.line}`] : [])].join("\n")
         : ["Nothing ran. Start it in your own terminal, where it runs until you stop it:", `  ${line}`, ...(own ? [own.says] : []), `It answers on ${url}, about ${minutes(serve.ready_s)} at most after the start.`, BACK.server, ...(asked.length > 0 ? [`An application then asks it at ${url}/v1`, `The model's name there is ${start!.name}`, ...pageWords(start!)] : []), OTHERS_REACH_LINES].join("\n"),
       ...(open ? { next: [verify] } : {}),
     };
   }
   const typed = needed !== null && !own;
+  tellSelection(host, env, io);
   if (needed && !own) {
     // Asked here alone: of the person, at their own terminal. No flag stands for that answer, and a code is made only after it.
     if (offer && (d.person || personHere(io, env, above))) {
-      io.err([...(alone ? [] : [`${why} ${how}:`, `  ${nextLine(verify)}`]), offer.ask].join("\n"));
+      io.err([...(alone ? [] : [`${why} ${how}:`, `  ${checkLine}`]), offer.ask].join("\n"));
       const { answer, question } = yesWords();
       if (!await (d.person ? d.person.answers(question) : answeredWith(question, answer, io.signal))) throw new CliError("call_cancelled", "Not started.", "stopped", "Nothing was started.", { retry: false });
       own = { says: offer.says, code: keepYes(kit, offer.gpu, work) };
       io.err(`A service starts it with this line, and says the same each time:\n  ${lineOf({ agreed: own.code, run: true })}`);
-    } else if (alone) throw noOriginal(kit, folder, ask);
-    else throw new CliError("start_refused", `${why} So it was not started.`, "refused", `${how}: ${nextLine(verify)}${offer ? `\n${UNCHECKED_HINT}` : ""}`, { next: [verify], data: { verify_needed: needed } });
+    } else if (alone) throw noOriginal(kit, folder, prefix, ask);
+    else throw new CliError("start_refused", `${why} So it was not started.`, "refused", `${how}: ${checkLine}${offer ? `\n${UNCHECKED_HINT}` : ""}`, { next: [verify], data: { verify_needed: needed } });
   }
   const room = (now: Report): void => {
     // A screen holds memory of nearly every card at home. Whoever knows that nothing else is on it says so, as for the check.
@@ -3399,8 +3586,10 @@ async function serveStepKit(kit: StepKit, o: { model?: string; second?: string; 
   };
   // A person thinks as long as they like, and a model's files take minutes. Another program can take the cards in that time.
   const asItIs = async (): Promise<Report> => {
-    const now = withTarget(m, await gpusAnew(m, d, env));
-    if (!sameGpus(m, now)) throw new CliError("start_refused", "This machine shows other GPUs now than when this command began.", "machine", "Nothing was started. Start it again, and it goes by what is there then.");
+    const fresh = await gpusAnew(m, d);
+    env = gpuEnv(fresh, env);
+    const now = withTarget(m, kitDevices(fresh, env));
+    if (!sameGpus(m, now) || selectionChanged(host, fresh, env)) throw new CliError("start_refused", "This machine shows other GPUs now than when this command began.", "machine", "Nothing was started. Start it again, and it goes by what is there then.");
     stepGpuFit(kit, now, "serve");
     return now;
   };
@@ -3440,7 +3629,7 @@ export async function manifestKit(dir: string, keys: Readonly<Record<string, str
  * is at work now. It starts and changes nothing. Where their engine is here, the word comes only once the kit's own check
  * passed on it. An engine in a container cannot be looked at from outside, so there the word comes with the look for inside.
  */
-async function giveWord(kit: StepKit, e: StepEngine, at: { needed: keyof typeof NEEDED | null; whole: string | null; folder: string | null }, env: Env): Promise<Result> {
+async function giveWord(kit: StepKit, e: StepEngine, at: { gpu: ReturnType<typeof programGpus> | null; needed: keyof typeof NEEDED | null; whole: string | null; folder: string | null }, env: Env): Promise<Result> {
   const fit = await fitOf(e, env), data = { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, ran: false, fit: fit.word, version_found: fit.version };
   if (refuses(fit)) throw new CliError("kit_does_not_fit", `This kit ${fitWords(e, fit)}.`, "machine", `No word is given for it. ${engineStep(kit, e, fit)}`, { data: { fit: fit.word, version_found: fit.version } });
   const words = wordsOf(kit.dir, e), notes = wordNotes(words, e, env), now = atWork(kit.dir, e), adds = { adds: e.adds };
@@ -3451,10 +3640,10 @@ async function giveWord(kit: StepKit, e: StepEngine, at: { needed: keyof typeof 
   }
   if (at.needed) {
     const verify = stepVerifyNext(kit, at.folder, at.whole !== null);
-    return { command: "kit serve", data: { ...data, verify_needed: at.needed }, text: [`No word yet. ${at.whole ?? NEEDED[at.needed]} ${at.whole ? "Its whole test decides, on a free GPU" : "Check it first, on a free GPU"}. ${startsTwice(e, { model: at.folder, second: join(ensureVerifyWork(kit.manifest.kit_id, env), SECOND) })}`, `  ${nextLine(verify)}`].join("\n"), next: [verify] };
+    return { command: "kit serve", data: { ...data, ...(at.gpu && { uses_gpus: at.gpu }), verify_needed: at.needed }, text: [`No word yet. ${at.whole ?? NEEDED[at.needed]} ${at.whole ? "Its whole test decides, on a free GPU" : "Check it first, on a free GPU"}. ${startsTwice(e, { model: at.folder, second: join(ensureVerifyWork(kit.manifest.kit_id, env), SECOND) })}`, `  ${at.gpu ? at.gpu.in_front + " " : ""}${nextLine(verify)}`].join("\n"), next: [verify] };
   }
-  return { command: "kit serve", data: { ...data, words, ...adds, notes, ...now, way_back: BACK.engine },
-    text: ["Nothing was started or changed. Start your own engine as ever, with one word of the kit's:", ...wordLines(words, e), ...notes, `Now: ${atWorkWords(now, e.name)}.`, BACK.engine].join("\n") };
+  return { command: "kit serve", data: { ...data, ...(at.gpu && { uses_gpus: at.gpu }), words, ...adds, notes, ...now, way_back: BACK.engine },
+    text: ["Nothing was started or changed. Start your own engine as ever, with one word of the kit's:", ...(at.gpu ? [at.gpu.says] : []), ...wordLines(words, e), ...notes, `Now: ${atWorkWords(now, e.name)}.`, BACK.engine].join("\n") };
 }
 
 /** An engine's public image often names no user, so a shell in it is root. A kit needs no right of root (kit/plain.ts). */
@@ -3472,14 +3661,14 @@ const STEP_HEAD: Record<StepAnswer["verdict"], string> = { verified: "verified o
  * One answer, and what may be done with the kit. The second follows what stands here (lastAnswer), which can be the other
  * test: a look that passed lifts no refusal of the whole test, and a look that failed takes its pass away.
  */
-function stepResult(kit: StepKit, a: StepAnswer, from: { source: "fresh" | "saved"; system: string; folder: string | null; log: string | null; work: string; asRoot?: boolean; /** The surrounding in which it was measured. */ env?: Env; /** The one of now, for a result that is only read. */ now?: Env; /** The last lines of its log, where it did not run through. The program's own words: they go out under a name that says so, and in a terminal quoted. */ tail?: string[]; person?: boolean; /** Which Python the lines for the person's own program are for. */ use: UseIn; stands: StepAnswer | null; /** What this Python lacks for the kit, where the check ended without a word for it. */ mend: Mend | null; /** The last look beside the person's own server, where another result is told. */ theirs?: StepAnswer | null; /** The folder of recordings and the file of requests that this check was given, for the next line alone. */ sounds?: string | null; rows?: string | null }): Result {
+function stepResult(kit: StepKit, a: StepAnswer, from: { current?: boolean; its?: ReturnType<typeof itsGpus>; source: "fresh" | "saved"; system: string; folder: string | null; log: string | null; work: string; asRoot?: boolean; /** The surrounding in which it was measured. */ env?: Env; /** The one of now, for a result that is only read. */ now?: Env; /** The last lines of its log, where it did not run through. The program's own words: they go out under a name that says so, and in a terminal quoted. */ tail?: string[]; person?: boolean; /** Which Python the lines for the person's own program are for. */ use: UseIn; stands: StepAnswer | null; /** What this Python lacks for the kit, where the check ended without a word for it. */ mend: Mend | null; /** The last look beside the person's own server, where another result is told. */ theirs?: StepAnswer | null; /** The folder of recordings and the file of requests that this check was given, for the next line alone. */ sounds?: string | null; rows?: string | null }): Result {
   const by = a.beside ?? null, alone = kit.step.check.full_s === null;
   const report = reportOf(kit, a, from.work), sent = sentVerdict(from.work, report);
   // A look beside the person's own server counts by itself only for a kit that has no other. Else what stands beside the original counts.
-  const other = from.stands !== null && ((fellBefore(from.stands) && !fellBefore(a)) || (by ? !from.stands.beside : from.stands.quick !== a.quick)) ? from.stands : null, name = other?.quick ? "first look" : "whole test";
+  const other = from.stands !== null && ((from.stands.word === "different_answers" && a.word !== from.stands.word) || (fellBefore(from.stands) && !fellBefore(a)) || (by ? !from.stands.beside : from.stands.quick !== a.quick)) ? from.stands : null, name = other?.quick ? "first look" : "whole test";
   // The kit did not run to its end in an earlier check here, and this look or the one before it passed: that lifts nothing alone.
   const since = (other ?? a).fell === "passed_since";
-  const s = kit.step, e = s.engine, good = passedHere((other ?? (by && !alone ? null : a))?.verdict), look = a.verdict === "faster_here", made = kit.manifest.order.gpu_name, on = machineAt(from.work, by ? BESIDE_ON : undefined).name;
+  const s = kit.step, e = s.engine, good = from.current !== false && passedHere((other ?? (by && !alone ? null : a))?.verdict), look = a.verdict === "faster_here", made = kit.manifest.order.gpu_name, on = machineAt(from.work, by ? BESIDE_ON : undefined, a.measured).name;
   const broke = a.word === "candidate_failed" && !since ? brokeWords(kit, by ? "Your server answered" : fellBefore(a) ? "What it was held to ran" : "The original ran") : null;
   // Where the other test refuses the kit here, this one tells no gain in any form, though it passed (answerFigures).
   const shut = saysNo(other), least = shut ? null : a.gain_at_least;
@@ -3503,7 +3692,8 @@ function stepResult(kit: StepKit, a: StepAnswer, from: { source: "fresh" | "save
   ];
   const rows = fast && sizes.sizes_say ? stepRows(pairs, fast.lines) : styleRows(pairs);
   const needs = by && besideNeeds(kit, besideRoom(checkFile(kit)), " on it");
-  const open = other === null && !from.mend ? notMeasured(kit, a) : null;
+  const open = from.current !== false && other === null && !from.mend ? notMeasured(kit, a) : null;
+  const gpu = (good || open !== null) && from.its && !sharedGpuFile() ? programGpus(from.its.numbers, from.its.name, from.its.line) : null;
   const step = from.mend ? from.mend.says : open !== null ? open : a.word === "no_runtime" ? withRuntime(kit, from.env) : by && a.word === "no_memory" ? `Start your server with a smaller share of the GPU for this look, or come back when there is more room.${needs === null ? "" : ` ${needs}.`}`
     : by && a.word === "stock_failed" ? `Look at that server first.${from.log === null ? "" : ` The log says which of these it was: ${from.log}.`} Where it asks for a key, name the variable that holds it with --key-from.`
     : a.word === "no_memory" ? `Free the GPU${s.check.memory_bytes ? `: the check needs ${fmt(Math.ceil(s.check.memory_bytes / 1e9))} GB on it` : ""}, then run the same check again. If what uses it serves people, run the check at another time or on another computer with the same GPU.`
@@ -3519,16 +3709,16 @@ function stepResult(kit: StepKit, a: StepAnswer, from: { source: "fresh" | "save
   const wholeFor = `${minimumGpus(kit.manifest.order.gpu_count)} for about ${timeWords(checkTime(s, false))}`;
   const own = `Whether the kit may be used here, its own ${wholeNeeded(from.stands) ? "whole test" : "look"} beside the original says. It needs ${minimumGpus(kit.manifest.order.gpu_count)} for about ${timeWords(checkTime(s, !wholeNeeded(from.stands)))} to measure speed. You can leave your server running and check at another time or on another computer with the same GPU`;
   const hears = wholeNext === null ? "" : `${s.check.sounds ? ` ${SOUNDS_SAYS}` : ""}${s.check.rows ? ` ${ROWS_SAYS}` : ""}`;
-  const after = a.word === "kernel_silent" ? `${answerWords(a)} ${step}` : step ?? (wholeNext === null ? null : by ? `${own}. Ask the person before it.` : since ? `Do not use the kit here yet: ${FELL_BEFORE}. The whole test decides. It needs ${wholeFor}. Ask the person before it.` : other ? `Do not use the kit here: the ${name} refused it. A new whole test decides. It needs ${wholeFor}. Ask the person before it.` : look ? `The kit can be used here now. The whole test also says how much faster for certain, and needs ${wholeFor}. Ask the person before it.`
+  const after = a.word === "kernel_silent" ? `${answerWords(a)} ${step}` : step ?? (wholeNext === null ? null : by ? `${own}. Ask the person before it.` : since ? `Do not use the kit here yet: ${FELL_BEFORE}. The whole test decides. It needs ${wholeFor}. Ask the person before it.` : other ? `Do not use the kit here: the ${name} refused it. A new whole test decides. It needs ${wholeFor}. Ask the person before it.` : look && good ? `The kit can be used here now. The whole test also says how much faster for certain, and needs ${wholeFor}. Ask the person before it.`
     : `This was a first look. The whole test asks many more requests and decides. It needs ${wholeFor}. Ask the person before it.`);
   return {
     command: "kit verify",
     data: { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, verification_source: from.source, model_folder: from.folder,
       ...(a.replayed && { replayed: true }),
       verdict: a.verdict, reason: a.word, ...(from.tail?.length && { log_tail: from.tail }), verified_here: good && a.verdict === "verified", usable_here: good, ...(fast && s.inputs && { inputs: s.inputs, fast_for: fast.fast_for }), ...((good || open !== null) && sizes), ...(by && { beside_server: { port: by.port, measured_utc: new Date(by.started_ms).toISOString() } }), ...(from.theirs && from.theirs !== a && { beside_look: { port: from.theirs.beside!.port, measured_utc: new Date(from.theirs.beside!.started_ms).toISOString(), verdict: from.theirs.verdict, reason: from.theirs.word, ...answerFigures(from.theirs, other ?? a), load: s.judged.load } }), ...(other && { stands: { test: other.quick ? "look" : "whole", verdict: other.verdict, reason: other.word } }), ...((from.asRoot ?? (by ? machineAsRoot(from.work, BESIDE_ON) : ranAsRoot(from.work, a.quick))) && { as_root: true }), made_on: made, measured_on: on, posted: sent !== null, ...(sent !== null && { server_verdict: sent }), ...(from.env && onOurs(from.env) && { python_from: "rightnow" }), quick: a.quick, seconds: a.seconds,
-      here: { beside: by ? "your_server" : s.judged.beside, ...(s.judged.by && { gain_in: GAIN_IN[s.judged.by] }), ...(least !== null ? { says: gainSays(s.judged, least, true, server, settingsHere(kit, a)) } : look && !shut && { says: `${gainSays(s.judged, a.gain_middle!, false, server, settingsHere(kit, a))}, ${NOT_SURE}` }), ...answerFigures(a, other), load: s.judged.load, asked: a.asked, outside: a.outside }, judged: judgedOf(s.judged, s.kind), ...(told && gainsData(kit, told)), ...(from.log !== null && { log: from.log }), ...((after !== null || broke !== null) && { next_step: [broke, after === null ? null : after + hears].filter(w => w !== null).join(" ") }), ...(from.mend && { ...(from.mend.framework && { framework: from.mend.framework }), missing: from.mend.missing, ...(from.mend.imported.length > 0 && { missing_as_imported: from.mend.imported }), ...(from.mend.install.length > 0 && { install: from.mend.install }) }), ...(open !== null && { not_measured: open }), ...((good || open !== null) && s.inputs && { ...useData(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called), ...lengthsData(s.papers) }),
+      here: { beside: by ? "your_server" : s.judged.beside, ...(s.judged.by && { gain_in: GAIN_IN[s.judged.by] }), ...(least !== null ? { says: gainSays(s.judged, least, true, server, settingsHere(kit, a)) } : look && !shut && { says: `${gainSays(s.judged, a.gain_middle!, false, server, settingsHere(kit, a))}, ${NOT_SURE}` }), ...answerFigures(a, other), load: s.judged.load, asked: a.asked, outside: a.outside }, judged: judgedOf(s.judged, s.kind), ...(told && gainsData(kit, told)), ...(from.log !== null && { log: from.log }), ...((after !== null || broke !== null) && { next_step: [broke, after === null ? null : after + hears].filter(w => w !== null).join(" ") }), ...(from.mend && { ...(from.mend.framework && { framework: from.mend.framework }), missing: from.mend.missing, ...(from.mend.imported.length > 0 && { missing_as_imported: from.mend.imported }), ...(from.mend.install.length > 0 && { install: from.mend.install }) }), ...(open !== null && { not_measured: open }), ...(gpu && { uses_gpus: gpu }), ...((good || open !== null) && s.inputs && { ...useData(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called), ...lengthsData(s.papers) }),
       ...(report && { sha256: report.sha256, body: report.body }), ...(report && sent === null && { share: `Only after the person saw data.body and said yes to it: ${nextLine(nextStep(["kit", "verify"], atDir(kit.dir), { last: true, post: true, "report-sha256": report.sha256 }))}` }) },
-    text: [`${(good || (by && !other)) && passedHere(a.verdict) ? marks().done : a.verdict === "failed" ? marks().failed : marks().going} Kit ${kit.manifest.kit_id}: ${(by && BESIDE_HEAD[a.verdict]) ?? STEP_HEAD[a.verdict]}`, ...rows, ...(broke !== null ? [broke] : []), ...(step !== null ? [step] : []), ...(from.person && from.tail ? quoted(from.tail) : []), ...(wholeNext !== null && by ? [`${own}: ${nextLine(wholeNext)}`] : wholeNext !== null ? [`${since ? `${refusedHere(other ?? a).slice(0, -1)}, so the whole test decides` : other ? `The ${name} refused the kit here. Do not use it. A new whole test decides` : look ? "How much for certain" : "This was a first look. The whole test decides"}, ${wholeFor}: ${nextLine(wholeNext)}`] : []), ...((good || open !== null) && s.inputs ? [...useText(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called, fast && sizes.sizes_say ? null : sizes), ...everyLength(s.papers.lengths), ...callWords(paperData(s.papers))] : [])].join("\n"),
+    text: [`${(good || (by && !other)) && passedHere(a.verdict) ? marks().done : a.verdict === "failed" ? marks().failed : marks().going} Kit ${kit.manifest.kit_id}: ${(by && BESIDE_HEAD[a.verdict]) ?? STEP_HEAD[a.verdict]}`, ...rows, ...(broke !== null ? [broke] : []), ...(step !== null ? [step] : []), ...(from.person && from.tail ? quoted(from.tail) : []), ...(wholeNext !== null && by ? [`${own}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : wholeNext !== null ? [`${since ? `${refusedHere(other ?? a).slice(0, -1)}, so the whole test decides` : other ? `The ${name} refused the kit here. Do not use it. A new whole test decides` : look ? "How much for certain" : "This was a first look. The whole test decides"}, ${wholeFor}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : []), ...(gpu ? [gpu.says] : []), ...((good || open !== null) && s.inputs ? [...useText(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called, fast && sizes.sizes_say ? null : sizes), ...everyLength(s.papers.lengths), ...callWords(paperData(s.papers))] : [])].join("\n"),
     // A verified server can be started by the person: next names its preview, which starts nothing.
     ...((next => next.length ? { next } : {})([...(good && (s.serve || e) ? [nextStep(["kit", "serve"], atDir(kit.dir), { model: from.folder ?? MODEL_ASK })] : [])])),
     // The whole test is asked for first (after), so its step waits for the yes.
@@ -3662,7 +3852,7 @@ function detachedEnded(kit: LocalKit, localOnly = false): BackgroundReport | "un
   const warming = !!r.warm_ref && detachedPhase(kit) === "warming";
   const wroteIt = !warming && kept !== null && r.started_ms > 0 && kept >= r.started_ms && !failedProgram(end) && !verifyUnfinished(kit);
   if (!wroteIt && end && detachedPostUnknown(end, r.post)) {
-    throw reportUnavailable(kit.manifest.run_id, end.retry_after_s, localOnly);
+    throw reportUnavailable(kit.manifest.run_id, end.retry_after_s, localOnly || kept === null);
   }
   if (warming) {
     if (end?.code === "kit_home_invalid") throw changedWarm();
@@ -3778,8 +3968,8 @@ async function detachVerify(dir: string, o: KitVerifyOptions, d: KitDeps, signal
   requireVerifyReader(kit);
   if (isRecordKit(kit.uk)) throw RECORD_FOREGROUND();
   requireLinux(kit.manifest, d.platform ?? process.platform, "A verify starts in the background only on Linux, on the machine with the GPUs.");
-  const env = d.env ?? process.env;
-  const machine = kitDevices(await kitMachine(kit, d), env);
+  const host = await kitMachine(kit, d), env = gpuEnv(host, d.env ?? process.env);
+  const machine = kitDevices(host, env);
   checkVerificationActive(signal);
   postMaySend(o.post, machine, d.env ?? process.env);
   const fit = fits(kit.manifest.order, machine, kit.uk.fit.gpu, kit.uk.fit.gpu_memory_gb);
@@ -3806,13 +3996,7 @@ async function detachVerify(dir: string, o: KitVerifyOptions, d: KitDeps, signal
         !matchingWarm(kit, model, o.warmRef, o.by))) throw changedWarm();
     checkNewVerification(kit);
     for (const lock of [join(kit.dir, LOCK), join(root, LOCK)]) {
-      let text: string;
-      try {
-        text = readFileSync(lock, "utf8");
-      } catch {
-        continue;
-      }
-      if (lockHolder(text) !== null) throw new CliError("kit_busy", "Another step of this kit is running, so the verify did not start.", "refused", "Wait for it to end, then run the same command again.");
+      if (activeLock(lock)) throw new CliError("kit_busy", "Another step of this kit is running, so the verify did not start.", "refused", "Wait for it to end, then run the same command again.");
     }
     gpuGuard(machine, kit.manifest.order.gpu_count, env, nextStep(["kit", "verify"], atDir(kit.dir), { model, post: o.post || undefined, detach: true }), o.allowUnread);
     // A step on the GPUs of this process until its record is written; from then on backgroundGuard reads the record.
@@ -3836,7 +4020,7 @@ async function detachVerify(dir: string, o: KitVerifyOptions, d: KitDeps, signal
         // The child must not mistake an earlier PID for another verify and unlink its own log.
         if (prev) rmSync(join(work, DETACH_RECORD));
         // Never inherit an earlier worker's warm-up request.
-        const childEnv: Env = { ...process.env, ...(d.env ?? {}), [DETACHED_ENV]: "1" };
+        const childEnv: Env = { ...process.env, ...env, [DETACHED_ENV]: "1" };
         if (o.warmRef) childEnv[WARM_ENV] = o.warmRef;
         else delete childEnv[WARM_ENV];
         launched = true; // until the system says that it started nothing
@@ -3902,13 +4086,15 @@ async function recordVerify(kit: LocalKit & { uk: RecordKit }, o: KitVerifyOptio
       "Its result is read in its own measure record and shown on this machine only. Run the same verify without --post.");
   }
   checkVerificationActive(io.signal);
-  const env = d.env ?? process.env;
+  let env = d.env ?? process.env;
   let ran: StepRun | null = null;
   let model: string | null = null;
   let install: EngineLines | null = null;
   if (!o.last) {
     requireLinux(kit.manifest, d.platform);
-    const machine = kitDevices(await kitMachine(kit, d), env);
+    const host = await kitMachine(kit, d);
+    env = gpuEnv(host, env);
+    const machine = kitDevices(host, env);
     checkVerificationActive(io.signal);
     const fit = fits(kit.manifest.order, machine, kit.uk.fit.gpu, kit.uk.fit.gpu_memory_gb);
     // On another GPU nothing is measured, whatever the model's folder: the numbers could never count here.
@@ -3919,10 +4105,11 @@ async function recordVerify(kit: LocalKit & { uk: RecordKit }, o: KitVerifyOptio
     requirePrivateFolder(kit, model);
     install = fit.engine === "false" ? engineLines(kit, fit, machine) : null;
     // verify runs the engine twice on this machine's GPUs: never on one in use.
-    gpuGuard(machine, kit.manifest.order.gpu_count, env, nextStep(["kit", "verify"], atDir(kit.dir), { model }), o.allowUnread);
+    const again = nextStep(["kit", "verify"], atDir(kit.dir), { model });
+    gpuGuard(machine, kit.manifest.order.gpu_count, env, again, o.allowUnread);
     if (!io.json) for (const line of engineText(kit.manifest.order, fit.engine, install?.engine_install)) io.err(line);
     try {
-      ran = await runStep(kit, "verify", { io, model, env: d.env, live: d.live, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, on: onOf(machine) });
+      ran = await runReserved(kit, "verify", host, d, env, again, o.allowUnread, { io, model, env, live: d.live, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, on: onOf(machine) });
     } catch (e) {
       // Only this foreground measurement maps a terminal stop to exit 130. Nothing is reported for it.
       if (io.entry === "shell" && io.signal?.aborted && e instanceof CliError && e.code === "kit_step_stopped") {

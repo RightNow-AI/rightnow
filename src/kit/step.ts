@@ -1,4 +1,5 @@
 import { measuredCopy, type MeasuredCopy } from "../converted-copy.ts";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { sameCard } from "./same-card.ts";
 import { join } from "node:path";
@@ -375,20 +376,43 @@ export interface UseIn { use_python?: string; use_needs?: string }
  * Each kit's one file is loaded by its own path and under a name of its own. By "import use" Python would hand a second kit in the same
  * program the first one's, and with it the wrong model's answers. So no folder of a kit is searched for modules either.
  */
-export const loadLines = (dir: string): string[] => ["    from importlib import util",
-  `    kit = util.spec_from_file_location(${JSON.stringify(`kit_${(/[^\\/]+(?=[\\/]*$)/.exec(dir)?.[0] ?? "").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "one"}`)}, ${JSON.stringify(`${dir}/use.py`)})`,
-  "    use = util.module_from_spec(kit)",
-  "    kit.loader.exec_module(use)"];
-/** What the person's own Python needs to use it. The two folders are quoted as Python reads them. The first line says which Python they are for, where that is not theirs (UseIn). */
-export const useLines = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[]): string[] =>
-  [...(at.use_python !== undefined ? [`# in this Python: ${at.use_python}`] : at.use_needs !== undefined ? [`# in a Python that has ${at.use_needs}`] : []),
-    "import os",
-    'if os.environ.get("RIGHTNOW_KIT") == "off":',
-    "    model = load_original()  # Keep your existing model loader here",
+function kitName(dir: string, called?: readonly Called[]): string {
+  let name = "_rn_" + createHash("sha256").update(dir).digest("hex").slice(0, 12);
+  while (called?.some(c => c.name.startsWith(name))) name += "_";
+  return name;
+}
+export const loadLines = (dir: string, name = kitName(dir)): string[] => [
+  `def ${name}_module():`,
+  "    import sys",
+  `    from importlib import util as ${name}_util`,
+  `    path = ${name}_os.path.realpath(${JSON.stringify(`${dir}/use.py`)})`,
+  `    key = "_rightnow_kit_" + ${name}_os.fsencode(${name}_os.path.normcase(path)).hex()`,
+  "    if key in sys.modules:",
+  "        return sys.modules[key]",
+  `    ${name}_spec = ${name}_util.spec_from_file_location(key, path)`,
+  `    ${name}_use = ${name}_util.module_from_spec(${name}_spec)`,
+  `    sys.modules[key] = ${name}_use`,
+  "    try:",
+  `        ${name}_spec.loader.exec_module(${name}_use)`,
+  "    except BaseException:",
+  "        sys.modules.pop(key, None)",
+  "        raise",
+  `    return ${name}_use`];
+/** Keep every input intact, including positional arguments and names used by the loader itself. */
+export function useLines(dir: string, model: string, at: UseIn = {}, called?: readonly Called[]): string[] {
+  const name = kitName(dir, called), original = called?.some(c => c.name === "load_original") ? name + "_original" : "load_original";
+  return [...(at.use_python !== undefined ? [`# in this Python: ${at.use_python}`] : at.use_needs !== undefined ? [`# in a Python that has ${at.use_needs}`] : []),
+    "# Use these lines even if the kit page says import use.",
+    `import os as ${name}_os`,
+    ...loadLines(dir, name),
+    `if ${name}_os.environ.get("RIGHTNOW_KIT") == "off":`,
+    `    ${name} = ${original}()  # Keep your existing model loader here`,
     "else:",
-    ...loadLines(dir),
-    `    model = use.load(${JSON.stringify(model)})`,
-    `out = model(${callOf(called)})`];
+    `    ${name} = ${name}_module().load(${JSON.stringify(model)})`,
+    "# The kit returns a plain tuple even when the original gives named fields.",
+    `# Its first value is ${name}_out[0].`,
+    `${name}_out = ${name}(${callOf(called)})`];
+}
 export const useHead = (at: UseIn): string => at.use_python !== undefined ? useFromOwnPython() : at.use_needs !== undefined ? useLikeOwnPython() : "Use it from your own program, in the Python that its check ran in:";
 export const OTHER_SIZES = "Any other type or size goes to the original: right, no faster.";
 
@@ -401,24 +425,27 @@ export function takesSizes({ sizes, sizes_say }: SizeData, inputs?: StepInput[] 
   return { lines: [...(sizes ? foldSizes(rows, inputs ? 62 : 80) : rows), ...after], fast_for: [...fast, ...after].join(" ") };
 }
 
+export const BEFORE_USE = "The kit uses the weights of the model files it was made for. If your program changes them in memory, for example by merging an adapter, the kit doesn't see that. Let your own model answer those calls.";
+const CHECK_WEIGHTS = "Before proposing a change, look in the program for changes to the weights in memory. Ask the person where you can't tell.";
+
 /** The same for a person, and the way back with it. The kit's check ran in one Python: another one may lack what it needs. */
 export const useText = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[], sizes: SizeData | null = {}): string[] =>
-  [useHead(at), ...useLines(dir, model, at, called).map(l => `  ${l}`), ...(sizes ? takesSizes(sizes).lines : []), BACK.call];
+  [BEFORE_USE, useHead(at), ...useLines(dir, model, at, called).map(l => `  ${l}`), ...(sizes ? takesSizes(sizes).lines : []), BACK.call];
 
 /** Beside the same lines before the kit's own check passed here: whoever plans the change can read them, and nobody makes it yet. */
-export const AFTER_CHECK = "These are the lines for the person's own program, and the kit's README.md and the run's Kit page have them too. Show them to whoever plans the change. Make it only once the kit's check passed on this machine: the answer then has them as data.use, for the right Python.";
+export const AFTER_CHECK = `These are the lines for the person's own program, even where the kit page says import use. Show them with data.after_check.before_use. ${CHECK_WEIGHTS} Make it only once the kit's check passed on this machine. The answer then has them as data.use, for the right Python.`;
 
 /** The same on a computer that cannot run the kit, where the developer often sits. The folder is the other machine's, so no path of this one stands in a line. */
 export const KIT_THERE = "<kit folder on that machine>";
-export const AFTER_CHECK_THERE = "These are the lines for the person's own program on the machine with the GPU, and the kit's README.md and the run's Kit page have them too. Show them to whoever plans the change. Make it only once the kit's check passed on that machine: rightnow kit check gives them there as data.use, with that machine's folders and the right Python.";
+export const AFTER_CHECK_THERE = `These are the lines for the person's own program on the machine with the GPU, even where the kit page says import use. Show them with data.after_check.before_use. ${CHECK_WEIGHTS} Make it only once the kit's check passed on that machine. There, rightnow kit check gives them as data.use, with that machine's folders and the right Python.`;
 
 /**
  * Said with those lines, for a coding agent alone. They are a change in the person's own code: the agent shows it, the
  * person's own test tries it, and the person decides. A kit is never put into a program by this CLI or by an agent alone.
  */
-export const USE_STEP = "Show the person data.use as an ordinary change in their own program, as a diff, with data.way_back beside it. Use their existing model loader in place of load_original(). With their yes, make the change and run the same ten calls again that were timed before the run, or their own test where there were none. Say both times and how many answers agree. Whether it stays is their decision. For this, start or stop no server, move no traffic and change nothing in their Python.";
+export const USE_STEP = `${CHECK_WEIGHTS} Show them data.before_use and keep those calls on their own model. Where data.uses_gpus is present, put data.uses_gpus.in_front before the program's start line. Show the person data.use as an ordinary change in their own program, as a diff, with data.way_back beside it. Keep their existing model loader in the off branch. With their yes, make the change and run the same ten calls again that were timed before the run, or their own test where there were none. Say both times and how many answers agree. Whether it stays is their decision. For this, start or stop no server, move no traffic and change nothing in their Python.`;
 /** The same for a program: the lines, the Python they are for, what to do with them and the way back. */
-export const useData = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[]) => ({ use: useLines(dir, model, at, called), ...at, use_step: USE_STEP, way_back: BACK.call });
+export const useData = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[]) => ({ before_use: BEFORE_USE, use: useLines(dir, model, at, called), ...at, use_step: USE_STEP, way_back: BACK.call });
 
 /** A gain in percent, cut down and never rounded up: 1.544 on top is 154.4 percent. For a program alone: a person reads so many times as fast (core/times.ts). */
 export const pctOf = (g: number): number => Math.floor(Number((g * 1000).toFixed(6))) / 10;
@@ -473,9 +500,9 @@ export const judgeWords = (j: StepManifest["judged"]): string[] => noGainThere(j
 const judgeSays = (j: StepManifest["judged"]): string => { const more = elsewhereSays(j), seen = noGainThere(j) ? gainSays(j, j.gain_middle, false) : null;
   return `${seen === null ? gainSays(j, j.gain_at_least) : `${NO_GAIN_THERE[0]!.toUpperCase()}${NO_GAIN_THERE.slice(1)}. What we saw there: ${seen[0]!.toLowerCase()}${seen.slice(1)}`}${more === null ? "" : `. ${more}`}`; };
 /** One gain of this kit with the load it was measured at. The kit's check asks at the judge's own load, so both gains have it. `sure`: the least, not the middle of a few requests. */
-export const gainWords = (j: StepManifest["judged"], g: number, sure = true): string => `${sure ? "at least" : "about"} ${timesAt(timesOnTop(g), j.load)}`;
+export const gainWords = (j: StepManifest["judged"], g: number, sure = true): string => `${sure ? "at least" : "about"} ${timesAt(timesOnTop(g), j.load, j.beside)}`;
 /** The same as a sentence of its own, for an agent to say word for word: no row under it says what it stands beside, so it does itself. `beside`: the person's own server, where a look was held to that. */
-export const gainSays = (j: StepManifest["judged"], g: number, sure = true, beside?: string, /** What settings alone gave the original where this gain was measured: then it had its best ones. */ settings = j.settings_gain): string => (j.by === undefined ? gainSentence(timesOnTop(g), j.load, sure)
+export const gainSays = (j: StepManifest["judged"], g: number, sure = true, beside?: string, /** What settings alone gave the original where this gain was measured: then it had its best ones. */ settings = j.settings_gain): string => (j.by === undefined ? gainSentence(timesOnTop(g), j.load, sure, j.beside)
   : `${PART_WORDS[j.by][0]!.toUpperCase()}${PART_WORDS[j.by].slice(1)} ${gainWords(j, g, sure)}`) + `, beside ${beside ?? [besideWords(j), ...(j.beside === "library" ? howIt(j, settings) : [])].join(" ")}`;
 const PART_WORDS: Record<(typeof PARTS)[number], string> = { first: "the first part of an answer comes", between: "what follows the first part of an answer comes" };
 const ONLY_PART = "What was judged is that time alone, not the whole answer";
