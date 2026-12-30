@@ -125,7 +125,7 @@ export function checksFiles(): string {
  */
 export function ownRunSay(own: OwnRun | undefined, stopping: boolean, here = false, hour = utcWords): string[] {
   const line = ownLine(), open = line !== null;
-  const command = (word = ""): string => (open ? `On that machine: ${line}${word}` : "The run's page shows the command for that machine.");
+  const command = (): string => (open ? `On that machine: ${line}` : "The run's page shows the command for that machine.");
   const back = (at: string | undefined): string[] => (at === undefined ? [] : [`If it does not come back by ${utcWords(at)}, the run ends.`]);
   const hours = own?.hours ? [`It works from ${own.hours.from} to ${own.hours.to}${own.hours.weekend === "all" ? " and all weekend" : ""}, by its own clock.`] : [];
   if (own?.settling) return ["It was stopped on your machine, and nothing runs any more.", "Its bill comes in a few minutes. Then the amounts stand here."];
@@ -133,7 +133,7 @@ export function ownRunSay(own: OwnRun | undefined, stopping: boolean, here = fal
   if (own?.state === "waiting") return stopping ? [] : ["Your machine takes the run once the model is on it and its GPU is free.",
     ...(here || !open ? [`Keep ${here ? "this" : "its"} window open: it says what is missing.`] : ["Keep that machine on, and its window open if one lends it.", `That window, or ${line} --status there, says what is missing.`]), ...hours];
   if (own?.state === "away") return stopping
-    ? ["We tell your machine to stop as soon as it answers. Press Ctrl-C twice in its window to stop it now.", ...back(own.returns_by_utc), command(" --stop")]
+    ? ["Stop was requested. Follow this run until RightNow confirms it has ended.", ...back(own.returns_by_utc)]
     // Its network is well: what helps is the model, and then the same command.
     : own.away_why !== undefined ? ["The model was not ready on your machine, so it let go of the run.", "Get the model there, then run the command there again. The same run goes on.", ...(own.returns_by_utc === undefined ? ["It ends if that takes longer than an hour."] : back(own.returns_by_utc)), command()]
     : [own.last_heard_utc === undefined ? "Your machine does not answer." : `Your machine has not answered since ${utcWords(own.last_heard_utc)}.`,

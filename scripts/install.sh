@@ -33,9 +33,9 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.41 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.42 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.41" or "v2.6.41".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.42" or "v2.6.42".
 #                                          Default: the newest release, which
 #                                          must meet MIN_RELEASE. A pin below
 #                                          that minimum also requires
@@ -131,7 +131,7 @@ OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/op
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 # only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
-MIN_RELEASE="2.6.41"
+MIN_RELEASE="2.6.42"
 # The free space an install takes, in MB, for the one sentence that says a disk
 # is full. The release names no sizes, so the estimate allows 88 MB for the
 # largest build plus a little room to grow.
@@ -327,7 +327,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.41" or "v2.6.41". Default: newest.
+  --version VALUE       Release to install, "2.6.42" or "v2.6.42". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin, or
                         $HOME/.local/share/rightnow-cli/bin where another
                         program named rightnow is in the first.
@@ -387,7 +387,7 @@ if [ "${RIGHTNOW_LOGIN:-}" = 1 ]; then sign_in=yes; fi
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.41."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.42."
 		version_req="$2"
 		shift
 		;;
@@ -1359,7 +1359,7 @@ verify_release_signature() {
 if [ -n "$base_url" ]; then
 	version_pin="${version_req#v}"
 	if [ -n "$version_req" ]; then
-		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.41"
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.42"
 		require_mirror_floor "$version_pin"
 	fi
 	case "$base_url" in
@@ -1384,7 +1384,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.41" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.42" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.

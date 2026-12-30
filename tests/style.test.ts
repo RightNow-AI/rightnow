@@ -18,7 +18,7 @@ describe("one colour, one meaning, only on a real terminal", () => {
   });
 
   test("preview headings stand out without changing a single byte of the proposed body", () => {
-    const head = "Local preview. Nothing sent.", title = "Proposed RightNow check body";
+    const head = "Local preview. No details sent.", title = "Proposed RightNow check body";
     const body = JSON.stringify({ preference: "speed_per_user" }, null, 2);
     const text = [head, "  Load   8 requests at once", "", title, body].join("\n");
     const painted = paintLines(text, true, m);

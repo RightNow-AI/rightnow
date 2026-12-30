@@ -1,6 +1,6 @@
 {
   "name": "rightnow",
-  "version": "2.6.41",
+  "version": "2.6.42",
   "private": true,
   "description": "Optimize any AI model on any chip, down to the GPU kernel, from your coding agent: the RightNow command line and MCP server. Our engine generates kernels for your model, every version is measured beside the stock engine, and the compiled kit is yours to keep, for ever.",
   "type": "module",

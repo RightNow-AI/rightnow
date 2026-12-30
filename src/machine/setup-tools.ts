@@ -1,7 +1,7 @@
 import { busAddresses, gpuList, readBeside, readGpus, totalMiB, typeAt, type Gpu, type GpuUse, type Report, type Run } from "./doctor.ts";
+import { busKey } from "./setup-read.ts";
+export { busKey };
 
-/** Bus keys join two local observations. They are never part of setup, even in JSON. */
-export const busKey = (s: string) => s.toLowerCase().replace(/^0+(?=[0-9a-f]{4}:)/, "");
 type Peer = { index: number; read: boolean | null; write: boolean | null };
 export interface ToolCard {
   bus: string | null; tool: string | null; index: number; maker: string; name: string; driver: string | null; runtime: string | null;

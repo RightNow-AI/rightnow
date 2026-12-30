@@ -1,7 +1,5 @@
-import { arch, cpus, freemem, homedir, hostname, release, totalmem, userInfo } from "node:os";
-import { basename } from "node:path";
+import { arch, cpus, freemem, release, totalmem } from "node:os";
 import { ERRORS } from "../core/codes.ts";
-import { homeNames } from "../core/files.ts";
 import { TARGETS } from "../core/platform-targets.ts";
 import { GB } from "../core/size.ts";
 import { rows } from "../core/style.ts";
@@ -9,8 +7,9 @@ import { VERSION } from "../core/version.ts";
 import type { LastError } from "../last-errors.ts";
 import { gpuList, totalMiB, typeAt, typeOf, type Gpu, type Report } from "./doctor.ts";
 import { deviceMemory } from "./setup-devices.ts";
-import { amount, checkedSpace, diskGiB, memoryBytes } from "./setup-read.ts";
+import { amount, checkedName, checkedSpace, diskGiB, memoryBytes, namesHere } from "./setup-read.ts";
 import type { LocalSetup } from "./setup.ts";
+export { checkedName, namesHere };
 
 type Env = Record<string, string | undefined>;
 
@@ -85,25 +84,6 @@ function setupRows(s: Setup): string[] {
   ]);
 }
 
-/** Account names that thousands of computers have. They name nobody, and one of them would hide half of the text. */
-const EVERYBODY = new Set(["root", "admin", "administrator", "user", "ubuntu", "linux", "windows", "home", "localhost", "gpu", "dev", "test"]);
-/** The names of this person and this computer, in lower case. */
-export function namesHere(env: Env = process.env): string[] {
-  const said = (read: () => string | undefined): string => { try { return read() ?? ""; } catch { return ""; } };
-  return [said(() => userInfo().username), said(hostname), env.USER, env.USERNAME, env.LOGNAME, env.HOSTNAME, env.COMPUTERNAME, said(() => basename(homedir())), ...homeNames(env).map(h => basename(h))]
-    .flatMap(n => [n ?? "", (n ?? "").split(".")[0]!]).map(n => n.trim().toLowerCase()).filter(n => n.length > 2 && !EVERYBODY.has(n));
-}
-/**
- * What a driver calls its GPU: short pieces of letters and numbers. A long number, a key, an address, an identifier and a name of
- * this person or this computer do not fit that form, and then none of it is shown.
- */
-export function checkedName(name: string | null, names: readonly string[]): string | null {
-  if (!name || !/^[A-Za-z0-9][A-Za-z0-9 .()+-]{0,63}$/.test(name)) return null;
-  // A decimal within a name is useful. File extensions, dotted hosts and addresses are not names.
-  if (/^unknown$|(?<!\d)\.|\.(?!\d)|\d+\.\d+\.\d+|\d{8}|[a-f\d]{12}|\buser(?:name)?[ -]/i.test(name)) return null;
-  return names.some(n => name.toLowerCase().includes(n)) ? null : name;
-}
-
 const checkedType = (type: string | null, names: readonly string[]) =>
   type && /^(?:[a-z]{1,8}[_-]?)?\d{1,5}[a-z]{0,2}$/i.test(type) && !names.some(n => type.toLowerCase().includes(n)) ? type : null;
 export const gpuName = (name: string | null, type: string | null, names: readonly string[]) =>
@@ -145,7 +125,9 @@ export function supportReport(r: Report & { setup?: Setup }, b: Beside): string 
   const legacy = r.checks.find(x => x.id === "disk")?.value, user = r.checks.find(x => x.id === "user")?.value;
   const python = r.checks.find(x => x.id === "python3");
   const disk = r.setup ? r.setup.volumes.find(v => v.roles.includes("home"))?.free_bytes ?? null : typeof legacy === "number" ? legacy * GB : null;
-  const absent = r.gpu_driver ? `none that can be used. The driver's tool says: ${word(r.gpu_driver.state, names) ?? HIDDEN}`
+  const absent = r.gpu_driver?.state === "no_access" ? "The device could not be opened."
+    : r.gpu_driver?.state === "compute_unknown" ? "The system lists accelerators. Compute access is not known."
+    : r.gpu_driver ? `none that can be used. The driver's tool says: ${word(r.gpu_driver.state, names) ?? HIDDEN}`
     : r.gpu_without_driver ? `${whole(r.gpu_without_driver.count) ?? "some"} of ${word(r.gpu_without_driver.maker, names) ?? "one maker"} without a driver`
     : r.setup?.accelerators.length ? "The system lists accelerators. Compute access is not known." : "none was read";
   const states = r.checks.flatMap(x => { const id = word(x.id, names), state = word(x.state, names), result = word(x.result, names); return id && state && result ? [[id, `${result} (${state})`] as const] : []; });

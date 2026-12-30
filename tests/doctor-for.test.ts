@@ -379,7 +379,14 @@ describe("rightnow doctor --for through the binary", () => {
     expect(r.doc.data.for).toBeUndefined();
     // Where runs on a person's own computer are open, a system that cannot be lent says so beside it.
     expect(r.doc.data.setup).toMatchObject({ privacy: "stays here", model: null });
-    expect(Object.keys(r.doc.data).filter(k => !(k === "own_run" && ownRunsOpen())).sort()).toEqual(["checks", "engine", "free_gpus", "gpu", "gpus", "os", "setup", "signed_in", "today"]);
+    // A machine without a GPU of its own can have a screen device that the system lists. What is said of it has a closed form of its own.
+    const { gpu_driver, gpu_without_driver, gpu_by_driver, gpu_tool, ...always } = r.doc.data, MAKER = /^[a-z0-9][a-z0-9 ._:+-]{0,63}$/;
+    if (gpu_driver !== undefined) expect(gpu_driver).toEqual({ maker: expect.stringMatching(MAKER), state: expect.stringMatching(/^[a-z]+(?:_[a-z]+)*$/) });
+    if (gpu_without_driver !== undefined) expect(gpu_without_driver).toEqual({ maker: expect.stringMatching(MAKER), count: expect.any(Number) });
+    if (gpu_by_driver !== undefined) expect(gpu_by_driver).toMatchObject({ vendor: expect.stringMatching(MAKER), name: expect.any(String), count: expect.any(Number) });
+    if (gpu_tool !== undefined) expect(gpu_tool).toEqual({ name: expect.any(String), state: expect.any(String) });
+    if (always.gpu === null) expect(always.gpus).toBeNull();
+    expect(Object.keys(always).filter(k => !(k === "own_run" && ownRunsOpen())).sort()).toEqual(["checks", "engine", "free_gpus", "gpu", "gpus", "os", "setup", "signed_in", "today"]);
     // The platform id stays as it is read: only the person's row names the system.
     expect(r.doc.data.os).toBe(process.platform);
     expect(r.doc.data.checks.find((c: { id: string }) => c.id === "os").value).toBe(process.platform);
@@ -497,7 +504,7 @@ describe("rightnow doctor as a person reads it", () => {
     };
     expect(doctorText(laptop).split("\n").slice(1, 4)).toEqual([
       `  ${m.going} os     Windows   a kit runs on Linux, ordering works here`,
-      `  ${m.going} gpu    -         no NVIDIA or AMD GPU read`,
+      `  ${m.going} gpu    -         no GPU read`,
       `  ${m.done} user   not root`,
     ]);
     // A platform with no plain name shows as it is read.

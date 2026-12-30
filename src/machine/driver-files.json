@@ -15,7 +15,7 @@
     "says": "AMD",
     "runtime": "ROCm",
     "each": "/sys/class/kfd/kfd/topology/nodes",
-    "only": { "file": "{each}/properties", "line": "vendor_id", "is": "4098" },
+    "only": { "file": "{each}/properties", "line": "simd_count", "positive": true },
     "card": {
       "target": [{ "file": "{each}/properties", "line": "gfx_target_version", "word": "gfx", "parts": [[10000, 10], [100, 16], [1, 16]] }],
       "node": [{ "file": "{each}/properties", "line": "drm_render_minor" }],

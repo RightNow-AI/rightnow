@@ -117,7 +117,7 @@ export function paintLines(text: string, on: boolean, m: Marks = marks(), own?: 
       if (t.startsWith(`${m.failed} `)) return wrap(SGR.failed, line);
       if (t.startsWith(`${m.wait} `)) return wrap(SGR.person, line);
       if (line === "Follow this run" || line === "For a new run only" ||
-          line === "Local preview. Nothing sent." || line === "Proposed RightNow check body") return wrap(SGR.bold, line);
+          line === "Local preview. No details sent." || line === "Proposed RightNow check body") return wrap(SGR.bold, line);
       if (line.startsWith("  Open: ")) return line.replace("Open:", wrap(SGR.bold, "Open:"));
       // Leave the command at normal contrast, with no escape sequences in the copyable suffix.
       return line.replace(/^\s*(?:Next:|Then run:)/, (label) => wrap(SGR.dim, label));

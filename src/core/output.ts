@@ -272,7 +272,7 @@ export interface Result {
 export type AgentEvent = { event: string } & Record<string, unknown>;
 
 /** The Start page for a GPU that is on no list of RightNow's, as rightnow prepare keeps it from the check. `card`: the GPU in words. `connect`: the line that lends this computer. */
-export interface PlainPage { at_most_cents: number; count: number; kind?: string; link: string; card: string; connect: string; gpus?: string; revision?: string; kit?: KitPayment; fixed: boolean | null; until?: number; otherMemory?: true }
+export interface PlainPage { at_most_cents: number; count: number; kind?: string; link: string; card: string; connect: string; gpus?: string; revision?: string; kit?: KitPayment; fixed: boolean | null; until?: number; otherMemory?: true; trial?: true }
 
 export interface Io {
   out: (s: string) => void;
@@ -377,7 +377,7 @@ export function processIo(json: boolean): Io {
     // A line that moves stands on the bottom row at any time (slow.ts). What stays is printed above it, never into it.
     err: (s) => atOnce(() => writeProgress(json ? jsonProgress(s) + "\n" : shownOn(s.endsWith("\n") ? s : s + "\n", process.stderr.isTTY === true))),
     approval: async line => {
-      await new Promise<void>(done => atOnce(() => writeProgress(json ? jsonProgress(line) + "\n" : shownOn(line + "\n", process.stderr.isTTY === true), done)));
+      await new Promise<void>(done => atOnce(() => writeProgress(json ? jsonProgress(line) + "\n" : shownOn(line + "\n", process.stderr.isTTY === true), () => done())));
     },
     json,
     entry: "shell",

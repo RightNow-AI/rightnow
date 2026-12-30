@@ -1,4 +1,4 @@
-import { closeSync, existsSync, opendirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statfsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statfsSync } from "node:fs";
 import { pathForPython } from "./mac-tools.ts";
 import { chipSaid, chipWord } from "./chip-word.ts";
 import { cliChecks, CLI_CHECK_IDS } from "./cli-checks.ts";
@@ -14,7 +14,8 @@ import { AMD_PICKS, NVIDIA_PICKS } from "./gpu-languages.ts";
 import { readDriverFiles, runtimeSays, sureName, type FilesRead } from "./driver-files.ts";
 import { personsScreen } from "../core/screen.ts";
 import { pythonFiles } from "./python-files.ts";
-import { amount, checkedSpace, diskSpace, numberRead } from "./setup-read.ts";
+import { devices, systemDevices, type SystemDevices } from "./setup-devices.ts";
+import { amount, checkedSpace, diskSpace, numberRead, Reads } from "./setup-read.ts";
 import type { DisplayRead } from "./setup.ts";
 
 /**
@@ -59,7 +60,7 @@ export const ADDRESSING_MODES = ["ATS", "HMM", "None"] as const;
 export type AddressingMode = (typeof ADDRESSING_MODES)[number];
 
 export interface Gpu {
-  /** Its maker, in lower case. */
+  /** Its maker in lower case, a PCI vendor ID where the system has no name, or "unknown". */
   vendor: string;
   name: string;
   count: number;
@@ -141,11 +142,11 @@ const HELD = new WeakSet<GpuUse>();
 export const heldOnly = (g: GpuUse): boolean => HELD.has(g);
 const held = (g: GpuUse, active: boolean): GpuUse => { if (g.busy && !active) HELD.add(g); return g; };
 
-/** A PCI sighting is local evidence only. No GPU can be selected or lent by it. */
-export interface GpuWithoutDriver { maker: "nvidia" | "amd"; count: number }
+/** A system sighting alone cannot select a GPU. */
+export interface GpuWithoutDriver { maker: string; count: number }
 
-/** Only where a maker's own tool is here and named no GPU: what it said, as a word of ours. Its own text stays in this file. */
-export interface DriverSays { maker: "nvidia"; state: "versions_differ" | "not_running" | "no_right" | "gpu_lost" | "no_answer" }
+/** A diagnosis from the tool or the system. The text they supplied stays here. */
+export interface DriverSays { maker: string; state: "versions_differ" | "not_running" | "no_right" | "gpu_lost" | "no_answer" | "no_access" | "compute_unknown" | "no_tool" }
 /** What NVIDIA's tool ends with, and what it prints, for each state that has a known way out. Anything else is `no_answer`: no reason is guessed. */
 const TOOL_SAYS: readonly { state: DriverSays["state"]; code: number; words: RegExp }[] = [
   { state: "versions_differ", code: 18, words: /driver\/library version mismatch/i },
@@ -167,6 +168,7 @@ function stateSaid(q: RunOut): DriverSays["state"] | undefined {
 export interface GpuTool { name: string; state: "in_project" | "not_asked" | "no_answer" }
 /** The tools that readTools asks, and whose GPUs each of them names. */
 const GPU_TOOLS = new Map([["nvidia-smi", "nvidia"], ["amd-smi", "amd"], ["rocm-smi", "amd"]]);
+const toolOf = (maker: string | undefined) => [...GPU_TOOLS].find(([, whose]) => whose === maker)?.[0];
 export const gpuToolName = (tool: string | null) => tool && GPU_TOOLS.has(tool) ? tool : null;
 const TOOL_AT = new WeakMap<GpuTool, string>();
 /** Its whole path with the home folder as `~`, or null where that is no plain path: a folder's name can hold a sentence. */
@@ -190,7 +192,7 @@ export function gpuToolHere(named: boolean, maker?: string, look: Look = {}): Gp
 export interface Report {
   os: string;
   gpu: Gpu | null;
-  /** Only where no tool of a maker answered and a driver's files name GPUs: what stands there. This computer may be a container that can use none of them, so nothing starts on it. */
+  /** A driver names a device but its compute interface could not be confirmed. Nothing starts on this evidence. */
   gpu_by_driver?: Gpu;
   gpu_without_driver?: GpuWithoutDriver;
   gpu_driver?: DriverSays;
@@ -221,6 +223,13 @@ export function driverNotice(r: Report): string | undefined {
   if (r.gpu_driver || r.gpu_without_driver || r.gpu_by_driver || (r.gpu_tool && r.gpu_tool.state !== "no_answer") ||
     why?.includes(WSL_UNREAD)) return why;
   return why?.includes(WSL_USE) ? WSL_USE : undefined;
+}
+
+/** Use the general device wording only where there is no tool-specific diagnosis. */
+export function generalGpuAdvice(r: Pick<Report, "gpu_driver" | "gpu_without_driver">): boolean {
+  const state = r.gpu_driver?.state;
+  return state === "no_access" || state === "compute_unknown" || state === "no_tool" ||
+    (!!r.gpu_without_driver && !toolOf(r.gpu_without_driver.maker));
 }
 
 /** What one of the vendor's tools answered: ok when it exited 0. timedOut: it ran past its time limit and was stopped. code: what it exited with, null when it did not start or was stopped. */
@@ -269,7 +278,8 @@ export const runNamedBy = (look: Look = {}, own: Run = runLocal, starts: typeof 
 export const runNamed: Run = runNamedBy();
 // A single look can ask several interfaces for the same reading. Share replies only within that look.
 const looks = new WeakMap<Run, Run>();
-export function doctorReader(run: Run, until: number, timedOut: () => void): Run {
+const observations = new WeakMap<Run, Promise<SystemDevices>>();
+export function doctorReader(run: Run, until: number, timedOut: () => void, hardware?: Promise<SystemDevices>): Run {
   const asked = new Map<string, Promise<RunOut>>();
   // Report workers check the target too, including absolute paths and links out of system folders.
   const read: Run = run === runLocal ? (args, ms) => runLocal(args, ms, true) : run;
@@ -286,6 +296,7 @@ export function doctorReader(run: Run, until: number, timedOut: () => void): Run
     return answer;
   };
   if (run === runNamed || run === runVersion || run === runLocal) looks.set(once, run);
+  if (hardware) observations.set(once, hardware);
   return once;
 }
 /** This computer itself is asked, and not a test's stand-in for it. */
@@ -390,7 +401,7 @@ function capacity(bytes: number | null): Pick<Card, "memory_gb" | "total_mib"> {
   return { memory_gb: Math.round(gib) || gib, total_mib: bytes / 2 ** 20 };
 }
 
-function summarize(common: Pick<Gpu, "vendor" | "driver" | "runtime" | "module">, cards: readonly Card[]): Gpu {
+function summarize(common: Pick<Gpu, "vendor" | "driver" | "runtime" | "module">, cards: readonly (Omit<Card, "index"> & { index?: number })[]): Gpu {
   const first = cards[0]!;
   const oneType = cards.every(c => c.sm === first.sm && c.type === first.type);
   const oneCapacity = cards.every(c => c.memory_gb === first.memory_gb);
@@ -398,10 +409,11 @@ function summarize(common: Pick<Gpu, "vendor" | "driver" | "runtime" | "module">
   const gpu: Gpu = {
     vendor: common.vendor, driver: common.driver, ...(common.module !== undefined && { module: common.module }), runtime: common.runtime,
     name: first.name, count: cards.length, memory_gb: oneCapacity ? first.memory_gb : null, ...(cards.length === 1 && first.shared && { shared: true as const }),
-    ...(common.vendor === "nvidia" ? { sm: oneType ? first.sm ?? null : null } : oneType && first.type !== undefined ? { type: first.type } : {}),
+    ...(first.sm !== undefined ? { sm: oneType ? first.sm : null } : oneType && first.type !== undefined ? { type: first.type } : {}),
     ...(same ? {} : { mixed: true }),
   };
-  inventory.set(gpu, cards);
+  // A sysfs enumeration order is not a driver's numbering.
+  if (cards.every((c): c is Card => c.index !== undefined)) inventory.set(gpu, cards);
   return gpu;
 }
 
@@ -635,8 +647,8 @@ async function readAmdSmi(run: Run, usage: boolean, linux = false): Promise<{ gp
   const drivers = new Set<string>();
   for (const [index, row] of devices) {
     const asic = amdObject(row.asic);
-    // AMD's PCI vendor ID. No family or model lookup is needed.
-    if (asic.vendor_id !== "0x1002") return null;
+    // Require an ASIC reading from this tool. A vendor number alone identifies no GPU.
+    if (typeof asic.market_name !== "string" && typeof asic.target_graphics_version !== "string") return null;
     const label = asic.market_name;
     const name = typeof label === "string" && !/^N\/A$/i.test(label.trim()) ? clean(label) : "unknown";
     const driver = amdObject(row.driver).version;
@@ -703,7 +715,8 @@ const rows = (out: string) => out.split(/\r?\n/).map((l) => l.trim()).filter(Boo
 function ofFiles(read: FilesRead): { gpu: Gpu; gpus: GpuUse[] | null } {
   const cards = read.cards.map((c, index): Card => {
     const target = typed(c.target);
-    return { index, name: clean(c.name ?? sureName(read.maker, target.type ?? null) ?? ""), ...capacity(c.memory), ...target, ...(c.bus !== null && BUS.test(c.bus) && { bus: c.bus }) };
+    return { index, name: clean(c.name ?? sureName(read.maker, target.type ?? null) ?? ""), ...capacity(c.memory), ...target,
+      ...(toolOf(read.maker) === "nvidia-smi" && { sm: null }), ...(c.bus !== null && BUS.test(c.bus) && { bus: c.bus }) };
   });
   const gpu = summarize({ vendor: read.maker, driver: version(read.module ?? undefined) ?? "unknown", module: version(read.module ?? undefined), runtime: version(read.runtime ?? undefined) }, cards);
   const use = read.cards.map((c, index) => { const mib = c.used === null || (c.memory !== null && c.used > c.memory) ? null : c.used / 1024 ** 2; return mib === null ? null : held({ index, memory_used_mib: Math.floor(mib), busy: c.active || mib > BUSY_MIB }, c.active); });
@@ -721,38 +734,50 @@ function filledIn(gpu: Gpu, read: FilesRead | null): Gpu {
     ...c, ...(c.name === "unknown" && { name: all.name }), ...(!c.memory_gb && { memory_gb: all.memory_gb, total_mib: totalMiB(all, 0) }), ...(!c.sm && c.type === undefined && typed(all.type)) })));
 }
 
+/** For advice only. The class and device interface establish what was seen. */
 export const pciMaker = (vendor: string | null) => vendor === "0x10de" ? "nvidia" : vendor === "0x1002" ? "amd" : null;
 
-/** Linux PCI attributes are short hex numbers. Never report a partial count after an error or an oversized directory. */
-export function gpuWithoutDriver(folder: string): GpuWithoutDriver | undefined {
-  const bytes = Buffer.alloc(16), count = { nvidia: 0, amd: 0 };
-  const read = (path: string): string => {
-    const fd = openSync(path, "r");
-    try { return bytes.toString("utf8", 0, readSync(fd, bytes, 0, bytes.length, 0)).trim().toLowerCase(); }
-    finally { closeSync(fd); }
-  };
-  try {
-    const devices = opendirSync(folder);
-    try {
-      for (let i = 0; ; i++) {
-        const device = devices.readSync();
-        if (!device) break;
-        if (i >= 1024) return;
-        if (!/^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i.test(device.name)) continue;
-        const at = `${folder}/${device.name}`, maker = pciMaker(read(`${at}/vendor`));
-        if (!maker) continue;
-        const kind = read(`${at}/class`);
-        if (!/^0x[0-9a-f]{4,6}$/.test(kind)) continue;
-        const code = kind.slice(2, 6);
-        if (maker === "nvidia") {
-          if (code === "0300" || code === "0302") count.nvidia++;
-        } else if (["0302", "0380", "1200"].includes(code) || (code === "0300" && !device.name.startsWith("0000:00:"))) count.amd++;
-      }
-    } finally { devices.closeSync(); }
-  } catch { return; }
-  // As with the tools, report one maker and never add another maker's cards to its count.
-  const maker = count.nvidia ? "nvidia" : "amd";
-  if (count[maker]) return { maker, count: count[maker] };
+/** Discovery selected by class. A mixed count cannot be attributed to a single maker. */
+export function gpuWithoutDriver(system: SystemDevices): GpuWithoutDriver | undefined {
+  if (system.incomplete || system.timedOut) return;
+  const missing = system.observations.filter(r => r.device.driver_loaded !== true);
+  const first = missing[0]?.device;
+  if (!first) return;
+  const same = missing.every(r => r.device.maker === first.maker && r.device.vendor_id === first.vendor_id);
+  return { maker: same ? pciMaker(first.vendor_id) ?? first.maker ?? "unknown" : "unknown", count: missing.length };
+}
+
+async function linuxDevices(root: string) {
+  const f = new Reads(root, 1600);
+  try { return await systemDevices(f); } finally { f.stop(); }
+}
+
+/** Only an open compute interface can establish a local GPU. The host may list many more. */
+function fromSystem(system: SystemDevices): Pick<Report, "gpu" | "gpu_driver" | "gpu_by_driver" | "gpu_without_driver"> | null {
+  // A deadline can leave just the first few devices open. That is not a complete inventory.
+  if (system.timedOut && system.observations.length) return { gpu: null, gpu_driver: { maker: "unknown", state: "compute_unknown" } };
+  const rows = system.observations, cards = devices(rows, []);
+  const usable = cards.filter(d => rows[d.id]!.compute === true);
+  if (!usable.length) {
+    const denied = cards.find(d => rows[d.id]!.compute === false);
+    if (denied) return { gpu: null, gpu_driver: { maker: pciMaker(denied.vendor_id) ?? denied.maker ?? "unknown", state: "no_access" } };
+    const gpu_without_driver = gpuWithoutDriver(system);
+    if (gpu_without_driver) return { gpu: null, gpu_without_driver };
+  }
+  // An unconfirmed display is visible in the report, never in the count of usable devices.
+  const group = usable.length ? usable : cards.filter(d => d.driver_loaded);
+  const first = group[0];
+  if (!first) return null;
+  const same = group.every(d => d.maker === first.maker && d.vendor_id === first.vendor_id);
+  const vendor = same ? first.maker ?? "unknown" : "unknown";
+  const maker = same ? pciMaker(first.vendor_id) ?? vendor : vendor;
+  if (!usable.length && group.every(d => d.reachable === false)) return { gpu: null, gpu_driver: { maker, state: "no_access" } };
+  const driver = group.every(d => d.driver_version === first.driver_version) && /^\d{1,6}(?:\.\d{1,6}){0,2}$/.test(first.driver_version ?? "")
+    ? first.driver_version! : "unknown";
+  const gpu = summarize({ vendor, driver, runtime: null }, group.map(d => ({ name: d.name ?? "unknown", ...capacity(d.memory_bytes) })));
+  if (!same || group.some(d => d.device_id !== first.device_id)) gpu.mixed = true;
+  return usable.length ? { gpu, gpu_driver: { maker: vendor, state: "no_tool" } }
+    : { gpu: null, gpu_by_driver: gpu, gpu_driver: { maker, state: "compute_unknown" } };
 }
 
 /** A driver and a restart are the person's to decide. Whoever reads this for them hears that first. */
@@ -760,8 +785,10 @@ export const ASK_FIRST = "Ask the person before you change or restart their comp
 const asksFirst = (step: string): string => personsScreen() ? step : `${ASK_FIRST}${step[0]!.toLowerCase()}${step.slice(1)}`;
 
 export function driverAdvice(gpu: GpuWithoutDriver, container = !!systemHere().container, path = process.env.PATH): [string, string] {
+  const tool = toolOf(gpu.maker);
+  if (!tool) return ["The system sees an accelerator, but no driver answers.", "Check its driver, then run rightnow doctor again."];
   if (container) return ["This container cannot see the GPU of its computer.", "Start it with the GPU, such as docker run --gpus all."];
-  const nvidia = gpu.maker === "nvidia";
+  const nvidia = tool === "nvidia-smi";
   const install = !nvidia ? "Install its driver" : path && systemProgram("ubuntu-drivers", { env: { PATH: path } }) ? "Run sudo ubuntu-drivers install" : "Install NVIDIA's driver";
   return [`An ${nvidia ? "NVIDIA" : "AMD"} GPU is in this computer, but its driver does not answer.`, asksFirst(`${install}, restart this computer, then run rightnow doctor again.`)];
 }
@@ -771,6 +798,9 @@ function driverSays(s: DriverSays, container: boolean): [string, string] {
   const again = "then run rightnow doctor again.", restart = asksFirst(`Restart ${container ? "the computer that runs this container" : "this computer"}, ${again}`);
   const given: [string, string] = ["NVIDIA's tool is in this container, but the container may not use the GPU.", "Start it with the GPU, such as docker run --gpus all."];
   switch (s.state) {
+    case "no_access": return ["The accelerator has a driver, but this user cannot open its device file.", "Check access to the device, then run rightnow doctor again."];
+    case "compute_unknown": return ["The system sees an accelerator, but whether programs can compute on it is not known.", "Check whether your framework lists it."];
+    case "no_tool": return ["The system read this accelerator, but its maker's tool is not known here.", "Its use is not known."];
     case "versions_differ": return ["Two parts of NVIDIA's driver have different versions here, as after an update.", restart];
     case "gpu_lost": return ["NVIDIA's driver has lost a GPU of this computer.", restart];
     case "not_running": return container ? given : ["An NVIDIA GPU is in this computer, but its driver does not run. Its tool does not say why.", `${restart} If it says the same, install NVIDIA's driver again.`];
@@ -796,7 +826,8 @@ export function toolLeft(tool: GpuTool | undefined): [string, string] | null {
  * Before a lend any value but the first number counts, and so does a maker that is not known here: nobody can say what its programs read.
  */
 export function hidesGpus(gpu: Gpu | null, env: Readonly<Record<string, string | undefined>> = process.env, lending = false): string | undefined {
-  const picks = gpu?.vendor === "nvidia" ? NVIDIA_PICKS : gpu?.vendor === "amd" || (gpu && lending) ? AMD_PICKS : [];
+  const tool = toolOf(gpu?.vendor);
+  const picks = tool === "nvidia-smi" ? NVIDIA_PICKS : tool === "amd-smi" || (gpu && lending) ? AMD_PICKS : [];
   return picks.find(name => env[name] !== undefined && (gpu!.count > 1 || (lending && env[name]!.trim() !== "0") || /^\s*(?:-\d+)?\s*(?:,|$)/.test(env[name]!)));
 }
 /** Where nothing can be lent (shut), it names no lending. It gives no number of its own: which GPU the setting hides is not known here, and the one it named could be that very one. One GPU beside WALL_CHECK is shut too: that line says the lending with its condition. */
@@ -824,16 +855,23 @@ export async function readGpus(run: Run = runLocal, platform: string = process.p
   // The Windows driver can list desktop processes without a memory reading, and omit other processes.
   const said = await readTools(run, platform, q => { state = stateSaid(q); }, WSL_ROAD.open && inside), root = platform === "linux" ? files : null;
   // Only a driver that is here has two versions, a right to ask for or a GPU to lose. The other two words need a GPU of this maker that something else here names.
-  const why = (seen: boolean): { gpu_driver?: DriverSays } => explain && !said.gpu && state && (seen || (state !== "not_running" && state !== "no_answer")) ? { gpu_driver: { maker: "nvidia", state } } : {};
+  const why = (maker?: string): { gpu_driver?: DriverSays } => explain && !said.gpu && state &&
+    (maker ? toolOf(maker) === "nvidia-smi" : state !== "not_running" && state !== "no_answer") ? { gpu_driver: { maker: "nvidia", state } } : {};
   // One that answered nothing explains only a GPU that something else here names.
   const tool = (maker?: string): { gpu_tool?: GpuTool } => { const seen = said.gpu || !ofHere(run) ? undefined : gpuToolHere(run === runNamed || looks.get(run) === runNamed, maker); return seen && (explain || seen.state !== "no_answer") ? { gpu_tool: seen } : {}; };
-  if (root === null) return { ...said, ...why(false), ...tool() };
+  if (root === null) return { ...said, ...why(), ...tool() };
   if (said.other_gpus) said.other_gpus.gpu = filledIn(said.other_gpus.gpu, readDriverFiles(root, said.other_gpus.gpu.vendor));
   if (said.gpu) return { ...said, gpu: filledIn(said.gpu, readDriverFiles(root, said.gpu.vendor)) };
-  const alone = explain && byDriverAlone(platform, root);
-  if (alone) return { ...said, ...why(alone.gpu.vendor === "nvidia"), ...tool(alone.gpu.vendor), gpu_by_driver: alone.gpu };
-  const gpu_without_driver = gpuWithoutDriver(`${root}/sys/bus/pci/devices`);
-  return { ...said, ...why(gpu_without_driver?.maker === "nvidia"), ...tool(gpu_without_driver?.maker), ...(gpu_without_driver && { gpu_without_driver }) };
+  const alone = byDriverAlone(platform, root);
+  if (alone) return explain ? { ...said, ...why(alone.gpu.vendor), ...tool(alone.gpu.vendor), gpu_by_driver: alone.gpu } : said;
+  const system = await (observations.get(run) ?? linuxDevices(root));
+  const local = fromSystem(system);
+  if (local?.gpu_driver) {
+    if (!explain) return { gpu: local.gpu, gpus: null };
+    return local.gpu ? { ...said, ...local } : { ...said, ...local, ...why(local.gpu_driver.maker) };
+  }
+  const maker = local?.gpu_without_driver?.maker;
+  return { ...said, ...local, ...why(maker), ...tool(maker) };
 }
 /** The same look for what the person runs by name (runNamed): connect, a kit's own step, --gpu here. */
 export const gpusNamed: typeof readGpus = (run = runNamed, ...more) => readGpus(run, ...more);
@@ -897,13 +935,14 @@ export async function busAddresses(gpu: Gpu | null, indexes: readonly number[], 
     const id = typeof said === "string" ? said.toLowerCase() : "";
     if (BUS.test(id)) at.set(index, id);
   };
-  if (gpu?.vendor === "nvidia") {
+  const tool = toolOf(gpu?.vendor);
+  if (tool === "nvidia-smi") {
     const cards = await ask(run, ["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"], 20_000);
     for (const l of cards.ok ? rows(cards.out) : []) {
       const [index = "", id] = l.split(",").map(s => s.trim());
       if (/^\d+$/.test(index)) add(Number(index), id);
     }
-  } else if (gpu?.vendor === "amd") {
+  } else if (tool === "amd-smi") {
     for (const [index, row] of amdRows(await ask(run, ["amd-smi", "static", "--bus", "--json"], 20_000)) ?? []) add(index, amdObject(row.bus).bdf);
   }
   const found = indexes.flatMap(i => at.get(i) ?? []);
@@ -965,7 +1004,8 @@ export async function nvidiaUseAt(at: { numbers: readonly number[]; cards: reado
 export async function leastFreeGpu(gpu: Gpu, chosen?: { numbers: readonly number[]; cards: readonly string[] }, run: Run = runNamed): Promise<number | null> {
   if (gpu.shared) return null;
   const free: number[] = [];
-  if (gpu.vendor === "nvidia") {
+  const tool = toolOf(gpu.vendor);
+  if (tool === "nvidia-smi") {
     const only = chosen ? ["-i", chosen.cards.join(",").toUpperCase()] : [];
     const reply = await ask(run, ["nvidia-smi", ...only, "--query-gpu=pci.bus_id,memory.free", "--format=csv,noheader,nounits"], 5_000);
     if (!reply.ok || reply.timedOut) return null;
@@ -977,7 +1017,7 @@ export async function leastFreeGpu(gpu: Gpu, chosen?: { numbers: readonly number
       seen.add(id);
       free.push(Number(mib));
     }
-  } else if (gpu.vendor === "amd") {
+  } else if (tool === "amd-smi") {
     const metrics = amdRows(await ask(run, ["amd-smi", "metric", "--mem-usage", "--json"], 5_000));
     if (!metrics) return null;
     for (const [index, row] of metrics) {
@@ -1001,7 +1041,8 @@ export async function readBeside(gpu: Gpu | null, run: Run = runLocal): Promise<
   const add = (index: number, free_mib: number | null, paths: readonly unknown[] | null): void => {
     all.set(index, { free_mib, count: paths?.length ?? null, programs: [...new Set((paths ?? []).flatMap(p => typeof p === "string" ? programName(p) ?? [] : []))] });
   };
-  if (gpu?.vendor === "nvidia") {
+  const tool = toolOf(gpu?.vendor);
+  if (tool === "nvidia-smi") {
     const [cards, apps] = await Promise.all([
       ask(run, ["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"], 20_000),
       ask(run, ["nvidia-smi", "--query-compute-apps=gpu_uuid,process_name", "--format=csv,noheader"], 20_000),
@@ -1011,7 +1052,7 @@ export async function readBeside(gpu: Gpu | null, run: Run = runLocal): Promise<
       const [index = "", id, free = ""] = l.split(",").map(s => s.trim());
       if (/^\d+$/.test(index)) add(Number(index), /^\d+$/.test(free) ? Number(free) : null, on?.filter(([of]) => of === id).map(([, path]) => path) ?? null);
     }
-  } else if (gpu?.vendor === "amd") {
+  } else if (tool === "amd-smi") {
     const [metric, apps] = await Promise.all([ask(run, ["amd-smi", "metric", "--mem-usage", "--json"], 20_000), ask(run, ["amd-smi", "process", "--json"], 20_000)]);
     const on = amdRows(apps);
     for (const [index, row] of amdRows(metric) ?? []) {
@@ -1296,7 +1337,7 @@ export async function doctor(run: Run | DisplayRead = runNamed, booted: () => bo
     // A named engine means a kit is inspecting its own runtime. Keep restarts and rollback unchanged.
     !inventory && linux && preferred === undefined ? readPython(run) : null,
   ]);
-  if (gpu?.vendor === "nvidia" && addressing) gpu.addressing_mode = addressing;
+  if (gpu?.sm !== undefined && addressing) gpu.addressing_mode = addressing;
   const kits = linux || kitsOn(system.system, system.arch);
   checks.push({ id: "os", state: kits ? "true" : "false", value: platform, why: kits ? `${WSL_ROAD.open && inside ? IN_WINDOWS : nameOf(linux ? "linux" : system.system)}.` : "Serving a kit needs Linux. Traces and status work here." });
   const gpus = measured, busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
@@ -1310,6 +1351,8 @@ export async function doctor(run: Run | DisplayRead = runNamed, booted: () => bo
   const advice = gpu ? null : unreadAdvice(unread, true, !!system.container, env.PATH, inside);
   checks.push(advice ? { id: "gpu", state: "false", value: null, why: advice.join(" ") }
     : !gpu ? { id: "gpu", state: "false", value: null, why: `${platform === "darwin" ? "No Apple chip was read on this Mac. Checks and orders work from it." : `No GPU was read${linux ? ", neither by its maker's tool nor in the files of its driver" : " by its maker's tool"}. Check that its driver is installed. On Linux and Windows, check nvidia-smi, amd-smi or rocm-smi.`} This kit check does not block a benchmark on a running endpoint.` }
+    : unread.gpu_driver ? { id: "gpu", state: "true", value: gpu.mixed ? `${gpu.count} GPUs` : `${gpu.count}x ${gpu.name}`,
+        why: driverSays(unread.gpu_driver, !!system.container).join(" ") }
     : other ? { id: "gpu", state: "true", value: `${gpu.count + other.gpu.count} GPUs`, why: [{ gpu, gpus }, other].map(r => {
       const active = r.gpus?.filter(g => g.busy).map(g => g.index);
       return `${r.gpu.vendor} (${r.gpu.count}) ${active === undefined ? "use not read" : active.length ? "in use on GPU " + active.join(", ") : "idle"}.`;

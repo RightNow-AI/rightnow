@@ -9,7 +9,7 @@ import { hostFree, ownCommand, ownPythonToday, ownRefusesToday } from "../own/ro
 import { allWorking, doctor, doctorReader, doctorVersions, driverNotice, ENGINE_START_MS, gradeOf, readLibrary, rememberGpuNumbers, runLocal, runNamed, typeOf, type Report, type Run, type VersionRead } from "./doctor.ts";
 import { hfRoots } from "./hf.ts";
 import { kitDestination, readyFor } from "./ready.ts";
-import { devices, systemDevices } from "./setup-devices.ts";
+import { devices, systemDevices, type SystemDevices } from "./setup-devices.ts";
 import { readLimits } from "./setup-limits.ts";
 import { readModel, type ModelRead } from "./setup-model.ts";
 import { memoryBytes, mounts, Reads } from "./setup-read.ts";
@@ -57,7 +57,10 @@ async function blocking(request: Request, send: (reply: Reply) => void) {
     const hf = await hfStart(process.env, signal, hfSeen);
     return send(signal.aborted || Date.now() >= request.until ? { timedOut: true } : { hf });
   }
-  const run = doctorReader(request.systemOnly ? runLocal : runNamed, request.until, () => send({ timedOut: true }));
+  // The parent also needs these readings for the display. Only it opens the device nodes.
+  const hardware = request.look === "machine" && process.platform === "linux"
+    ? new Promise<SystemDevices>(resolve => parentPort!.once("message", resolve)) : undefined;
+  const run = doctorReader(request.systemOnly ? runLocal : runNamed, request.until, () => send({ timedOut: true }), hardware);
   if (request.look === "model") {
     const model = readModel(request.id, request.roots, request.revision);
     const windows = WSL_ROAD.open && systemHere().inWindows ? hostFree(process.env) : undefined;
@@ -82,11 +85,14 @@ if (!isMainThread && workerData?.rightnowSetup && parentPort) {
   void blocking(workerData.rightnowSetup, send).then(() => send({ done: true }), () => send({ done: false }));
 }
 
-async function isolated(f: Reads, request: Request, receive: (reply: Reply) => void) {
+async function isolated(f: Reads, request: Request, receive: (reply: Reply) => void, hardware?: Promise<SystemDevices>) {
   let child: Worker | undefined;
   try {
     return await f.get(() => new Promise<boolean>(done => {
       child = new Worker(new URL(import.meta.url), { workerData: { rightnowSetup: request } });
+      if (hardware) void hardware.then(system => {
+        if (!f.late) child?.postMessage(system);
+      }).catch(() => done(false));
       child.on("message", (message: Reply) => {
         if ("done" in message) done(message.done);
         else if (!f.late) receive(message);
@@ -97,6 +103,7 @@ async function isolated(f: Reads, request: Request, receive: (reply: Reply) => v
   } finally {
     child?.unref();
     void child?.terminate();
+    child = undefined;
   }
 }
 
@@ -117,6 +124,7 @@ function unknown(os: string): Machine {
 
 export interface DisplayRead {
   systemOnly?: boolean;
+  hardware?: Promise<SystemDevices>;
   files: Reads; until: number; tools: Map<string, ToolCard[]>; working?: boolean; incomplete?: boolean; timedOut?: boolean;
   fallback?: ToolCard[];
   versions?: { files: Reads; done: ReturnType<typeof readVersions> };
@@ -146,12 +154,14 @@ export async function displayReport(view: DisplayRead): Promise<Machine> {
     if ("tools" in reply) remember(view, reply.tools);
     if ("timedOut" in reply) view.timedOut = true;
     if ("machine" in reply) { machine = reply.machine; view.working = reply.working; view.fallback ??= reply.fallback; }
-  });
+  }, process.platform === "linux" ? view.hardware ?? systemDevices(view.files) : undefined);
   view.incomplete = !complete;
   return machine;
 }
 
 function fallbackCards(machine: Report) {
+  // The system readings are already present and have no tool indexes to join.
+  if (machine.gpu_driver?.state === "no_tool" || machine.gpu_driver?.state === "compute_unknown") return [];
   if (machine.gpu) return [...fromReport(machine.gpu, machine.gpus, null, machine.gpu_list),
     ...(machine.other_gpus ? fromReport(machine.other_gpus.gpu, machine.other_gpus.gpus, null) : [])];
   return machine.gpu_by_driver ? fromReport(machine.gpu_by_driver, null, null) : [];
@@ -175,7 +185,8 @@ export async function readSetup(o: Options = {}) {
     const directory = o.kitDir === undefined ? true : f.get(async () => (await stat(places.kit).catch(() => null))?.isDirectory() ?? false);
     const linux = os === "linux";
     const table = linux ? f.text("/proc/self/mountinfo").then(mounts) : Promise.resolve([]);
-    const hardware = linux ? systemDevices(f) : Promise.resolve({ observations: [], known: false });
+    const hardware: Promise<SystemDevices> = linux ? systemDevices(f) : Promise.resolve({ observations: [], known: false });
+    if (linux) view.hardware = hardware;
     const limits = table.then(all => readLimits(f, all, linux));
     let version: string | null | undefined;
     const model = Promise.withResolvers<ModelRead | null>();
@@ -208,7 +219,7 @@ export async function readSetup(o: Options = {}) {
     const fallback = view.fallback ?? fallbackCards(machine);
     if (!cards.length && (machine.gpu || !system.observations.length)) cards.push(...fallback);
     // Driver files have no tool indexes to join to sysfs. Keep their separate summary at report precision.
-    if (machine.gpu_by_driver) {
+    if (machine.gpu_by_driver && fallback.length) {
       const sizes = fallback.map(c => memoryBytes(c.memory));
       const first = sizes[0];
       const memory_gb = first && sizes.every(n => n === first) ? first / 2 ** 30 : null;
@@ -243,7 +254,7 @@ export async function readSetup(o: Options = {}) {
     const ready = forModel(hf);
     const timed_out = inventoryTimedOut || !!versions?.timedOut;
     const setup = {
-      privacy: "stays here" as const, timed_out, readings_complete: !incomplete && !view.incomplete && !timed_out && (!o.model || (!!snapshot && !snapshot.facts.partial)),
+      privacy: "stays here" as const, timed_out, readings_complete: !incomplete && !system.incomplete && !view.incomplete && !timed_out && (!o.model || (!!snapshot && !snapshot.facts.partial)),
       accelerators, devices_read: system.known || accelerators.length > 0, ...resources,
       volumes: disks.volumes, model_and_work_share: disks.model_and_work_share, model: snapshot?.facts ?? null,
     };

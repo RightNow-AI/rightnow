@@ -10,7 +10,7 @@
 import { readBetterSettings, type BetterSettings } from "./better-settings.ts";
 import { measuredLoad, requestLoad } from "./core/load.ts";
 import { usd } from "./core/money.ts";
-import { gainSentence, HOLDS_ON, HOLDS_ON_SAYS, timesAt, timesFast, timesOnTop } from "./core/times.ts";
+import { cutTimes, gainSentence, HOLDS_ON, HOLDS_ON_SAYS, timesAt, timesFast, timesOnTop } from "./core/times.ts";
 import { kitInputsSaid, type KitInput } from "./kit-inputs.ts";
 import { stopPressed } from "./kit/delivery.ts";
 import { runPage } from "./core/errors.ts";
@@ -82,7 +82,12 @@ export interface AgentWork {
 }
 export const VERSION_OUTCOMES = ["kept", "not_faster", "different_answers", "cannot_ship", "stopped", "not_checked", "checking"] as const;
 /** Requests asked and answers outside the order's rule are the judge's own counts, null where it never asked. */
-export interface AgentVersion { n: number; outcome: (typeof VERSION_OUTCOMES)[number] | null; asked: number | null; outside: number | null; no_kit?: NonNullable<ReturnType<typeof noKit>> }
+export interface AgentVersion { n: number; outcome: (typeof VERSION_OUTCOMES)[number] | null; asked: number | null; outside: number | null; no_kit?: NonNullable<ReturnType<typeof noKit>>;
+  /** Beside the original, at that load. "proven" passed the whole exam, "measured" was only seen in it. Not there: nothing is known of its speed. */
+  speed?: { times: number; load: number; word: (typeof SPEED_WORDS)[number] };
+  /** RightNow's own word for the best one. It stands on one that was kept, and on one row at the most. */
+  best?: true }
+const SPEED_WORDS = ["proven", "measured"] as const;
 /**
  * How fast a kept version is beside the original, as the judge is sure of it: cut and never rounded up. The same figure
  * stands in percent and as so many times as fast, and people read the second (core/times.ts).
@@ -116,15 +121,21 @@ const most = (limit: number | null, n: number | null): number | null => (limit =
 /** What is won on top of the original, as a share with three digits: 1.544 is 154.4 percent. */
 export const pctOf = (share: number): number => Math.floor(Number((share * 1000).toFixed(6))) / 10;
 
+/** One that proves its speed was kept. A form that does not fit says nothing of the speed, and the row stands without it. */
+function versionSpeed(v: unknown, outcome: AgentVersion["outcome"]): AgentVersion["speed"] {
+  const o = obj(v), word = oneOf(o?.word, SPEED_WORDS), load = count(o?.load), times = o?.times;
+  return word && load && load <= LOAD_MAX && typeof times === "number" && times >= 0.01 && times <= 1e4 && (word === "measured" || outcome === "kept") ? { times: cutTimes(times), load, word } : undefined;
+}
 function readVersions(v: unknown): AgentVersion[] | null {
   if (!Array.isArray(v) || v.length === 0 || v.length > 100) return null;
+  const only = v.filter(row => obj(row)?.best === true).length === 1;
   const out: AgentVersion[] = [];
   for (const row of v) {
     const o = obj(row), n = count(o?.n), asked = count(o?.asked), outside = count(o?.outside);
     // Numbered from 1 without a gap, or the count of versions would say another thing than the list.
     if (n !== out.length + 1) return null;
-    const outcome = oneOf(o?.outcome, VERSION_OUTCOMES), reason = outcome === "cannot_ship" && noKit(o?.no_kit);
-    out.push({ n, outcome, asked, outside: asked !== null && outside !== null && outside <= asked ? outside : null, ...(reason && { no_kit: reason }) });
+    const outcome = oneOf(o?.outcome, VERSION_OUTCOMES), reason = outcome === "cannot_ship" && noKit(o?.no_kit), speed = versionSpeed(o?.speed, outcome);
+    out.push({ n, outcome, asked, outside: asked !== null && outside !== null && outside <= asked ? outside : null, ...(reason && { no_kit: reason }), ...(speed && { speed }), ...(only && o?.best === true && outcome === "kept" && { best: true as const }) });
   }
   return out;
 }
@@ -253,10 +264,12 @@ const OUTCOME_WORDS: Readonly<Record<AgentVersion["outcome"] & string, string>> 
 };
 /** The kit's last start checks no new version. Only one open version can be identified with it. */
 export const versionRows = (w: AgentWork, ended: boolean): [string, string | null][] => {
+  // A figure never stands without its word, so nobody takes one that was only seen for one that is proven.
+  const fast = ({ speed: s, best }: AgentVersion): string => (s ? `, ${timesFast(s.times)}, ${s.word}` : "") + (best ? ". The best one" : "");
   const versions = w.versions ?? [], made = !ended && w.kit && versions.filter(v => v.outcome === "checking").length === 1;
   return versions
     .filter(v => v.outcome === "checking" ? !ended && (!w.kit || made) : v.outcome !== null || !w.kit).map(v => [`version ${v.n}`,
-      made && v.outcome === "checking" ? "made, its last start runs" : `${v.no_kit?.line ?? (v.outcome === null ? "checked" : OUTCOME_WORDS[v.outcome])}${v.asked ? `${v.no_kit ? " " : ", "}${n(v.asked)} requests asked${v.outside ? `, ${n(v.outside)} outside the rule` : ""}` : ""}`]);
+      made && v.outcome === "checking" ? "made, its last start runs" : `${v.no_kit?.line ?? (v.outcome === null ? "checked" : OUTCOME_WORDS[v.outcome])}${v.asked ? `${v.no_kit ? " " : ", "}${n(v.asked)} requests asked${v.outside ? `, ${n(v.outside)} outside the rule` : ""}` : ""}${fast(v)}`]);
 };
 
 const BESIDE_WORDS: Readonly<Record<NonNullable<AgentGain["beside"]>, string>> = { library: "Checked on a fresh machine, against your model in its own library, with the best settings that we found for it.", engine: "Checked on a fresh machine, against a tuned serving engine.", as_it_comes: "Checked on a fresh machine. Compared with your model as it comes." };

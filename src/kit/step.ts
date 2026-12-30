@@ -425,7 +425,7 @@ export function takesSizes({ sizes, sizes_say }: SizeData, inputs?: StepInput[] 
   return { lines: [...(sizes ? foldSizes(rows, inputs ? 62 : 80) : rows), ...after], fast_for: [...fast, ...after].join(" ") };
 }
 
-export const BEFORE_USE = "The kit uses the weights of the model files it was made for. If your program changes them in memory, for example by merging an adapter, the kit doesn't see that. Let your own model answer those calls.";
+export const BEFORE_USE = "The kit uses the weights of the model files it was made for. If your program changes them in memory, for example by merging an adapter, the kit doesn't see that. Let your own model answer those calls. If your own model cuts or pads its answers by the length of the input, let it answer itself.";
 const CHECK_WEIGHTS = "Before proposing a change, look in the program for changes to the weights in memory. Ask the person where you can't tell.";
 
 /** The same for a person, and the way back with it. The kit's check ran in one Python: another one may lack what it needs. */

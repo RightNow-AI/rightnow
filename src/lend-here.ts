@@ -193,7 +193,10 @@ export function lending(begin: (io: LendIo, heard: (what: Heard) => void) => Pro
   // The questions of the lending count with the same rule, and they hold this from the start.
   let counts = presses();
   const newPresses = () => { clearTimeout(reset); counts = presses(); };
-  io.counts = () => counts();
+  io.counts = Object.assign(() => counts(), { reset() {
+    newPresses();
+    if (io.holds === CTRL_C.again || io.holds === CTRL_C.unused) io.holds = ends() ? CTRL_C.run : CTRL_C.offered;
+  } });
   const heard = (what: Heard): void => {
     if ("given" in what) {
       given = what.given;

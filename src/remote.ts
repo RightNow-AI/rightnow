@@ -83,8 +83,8 @@ import { answersWith, goalSays, MODEL_KINDS, type AnswersWith, type ModelKind } 
 import { deviceLabel, knownCardAs, otherSpellings, sized, spelledAs, typedKind, writtenAlike } from "./gpu-spelling.ts";
 import { allWorking, freeNumbers, gpuKinds, gpuLines, gpuList, gpusNamed, hidesGpus, hidesSays, homeFreeBytes, NONE_FREE, numbersWords, readGpus, selectedGpu, typeOf, unreadAdvice, unreadData, type Gpu, type GpuUse } from "./machine/doctor.ts";
 import { ALL_GPUS, RENT_GPU, closedToday, freeMemory, sharedGpuFile, startsHere, systemHere, WSL_ROAD, type Closed } from "./own/able.ts";
-import { foldersOpen, lentBeside, keepsRunHere, offerEndsHere, offeredCard, ownCommand, ownRefusesToday, someLook, standsHere, standsRefused, unusedEndsHere } from "./own/road.ts";
-import { PAID_START, approveLines, asTask, awayLine, awayStep, beforeStart, checkedLines, checkedRefusal, event, fitHint, fitsAnswer, fmt, GPU_MACHINE, humanLines, humanLoginLine, humanWaitLine, MCP_CALL_WAIT_S, NEWS_EXIT, nextLine, nextStep, ownLine, personHint, personsScreen, selfArgv, table, terminalWidth, waitFor, type Human, type Io, type Next, type Result } from "./core/output.ts";
+import { foldersOpen, lentBeside, keepsRunHere, offerEndsHere, offeredCard, ownCommand, ownRefusesToday, someLook, standsHere, standsRefused, trialForGpu, unusedEndsHere } from "./own/road.ts";
+import { PAID_START, approveLines, asTask, awayLine, awayStep, beforeStart, checkedLines, checkedRefusal, event, fitHint, fitsAnswer, fmt, GPU_MACHINE, humanLines, humanLoginLine, humanWaitLine, MCP_CALL_WAIT_S, NEWS_EXIT, nextLine, nextStep, ownLine, personHint, personsScreen, scopedLine, selfArgv, table, terminalWidth, waitFor, type Human, type Io, type Next, type Result } from "./core/output.ts";
 import { colourOn, dimLine, marks, paintLines, quietOn, rows, type RunSign } from "./core/style.ts";
 import { runsList, untilTime, type ListShown } from "./runs-list.ts";
 import { createHome, readHome } from "./kit/home.ts";
@@ -417,7 +417,7 @@ export interface Catalog {
 
 /** Doctor and the first screen use the same list as a check, without going online. */
 export function doctorCounts(gpu: Gpu | null, open: boolean, use: readonly GpuUse[] | null = null): { text?: string; hint?: string; next?: Next[] } {
-  if (!gpu || gpu.mixed || gpu.count < 2 || !ownRoadHere()) return {};
+  if (!gpu || gpu.mixed || gpu.count < 2 || !ownRoadHere() || trialForGpu(gpu)) return {};
   const list = listAtHand(undefined, true), counts = startsWith(list, sameCard(gpu.name, gpu.vendor));
   const some = open && someHere(gpu, use, list);
   const fact = ownCountWords(counts, { here: gpu.count });
@@ -682,6 +682,10 @@ export function gpuHere(c: Catalog | null, gpu: Gpu | null, asked?: Parsed): { k
   if (gpu.count > 1 && sharedGpuFile() && (gpu.mixed || Number(asked?.flags.get("count") ?? gpu.count) < gpu.count))
     throw new CliError("usage", ALL_GPUS, "usage", gpu.mixed ? "Run the check on another computer." : "Leave --count out to check all GPUs.", { data: { gpus: gpuList(gpu), sent: false } });
   if (gpu.mixed === true) throw differentHere(c, gpu, asked);
+  if (asked && TRIAL_HERE.has(asked) && !bool(asked, "ours") && (isHere(str(asked, "gpu") ?? "") || NAMED_HERE.has(asked))) {
+    const device = plainCard(gpu.name);
+    return { kind: kindOf(deviceLabel(device)) ?? NO_KIND, count: gpu.count, device, unlisted: true };
+  }
   if (gpu.name === "unknown") throw usage("--gpu here could not read the full GPU name.", "Choose the GPU type with --gpu KIND.");
   const label = deviceLabel(gpu.name);
   const words = label.split(/[_-]+/u).filter(Boolean);
@@ -779,12 +783,14 @@ export function ownCardDifference(list: Catalog, cards: unknown, gpu: Gpu): "typ
  */
 interface NamedHere { gpu: Gpu; use: GpuUse[] | null; label: string; settled: boolean; typed: boolean }
 const NAMED_HERE = new WeakMap<Parsed, NamedHere>();
+const TRIAL_HERE = new WeakSet<Parsed>();
 /** This computer has several GPUs, nobody named a number, and no list was at hand: the check asks about as many of them as a run takes. */
-const mayTakeFewer = (p: Parsed): boolean => { const n = NAMED_HERE.get(p); return n !== undefined && !n.settled && !n.typed && n.gpu.count > 1 && !bool(p, "ours") && lendsOne(); };
+const mayTakeFewer = (p: Parsed): boolean => { const n = NAMED_HERE.get(p); return !TRIAL_HERE.has(p) && n !== undefined && !n.settled && !n.typed && n.gpu.count > 1 && !bool(p, "ours") && lendsOne(); };
 /** A name too long for a kind is shown as it is, up to here. It is never sent as one. */
 const SHOWN_NAME = 64;
 /** The listed type of this computer's GPU, and with how many a run starts, by one list. Null: the list holds no such card, or another one of its name. */
 function settledBy(list: Catalog, p: Parsed, here: Pick<NamedHere, "gpu" | "use" | "typed">): { kind: string; count: number; some: SomeHere | null } | null {
+  if (TRIAL_HERE.has(p) && !bool(p, "ours")) return null;
   let found: ReturnType<typeof gpuHere>;
   try { found = gpuHere(list, here.gpu, p); } catch (e) {
     if (e instanceof CliError) return null;
@@ -807,11 +813,18 @@ function namedOnNoList(p: Parsed, list: Catalog | null | undefined): "type" | "m
 }
 
 /** A PCI address cannot name a GPU for a check or an order. The next step is on this computer. */
-async function readHere() {
+async function readHere(p: Parsed) {
   const read = await gpusNamed(undefined, undefined, undefined, undefined, true);
   const inside = WSL_ROAD.open && !!systemHere().inWindows;
   const why = read.gpu ? null : unreadAdvice(read, false, undefined, undefined, inside);
   if (why) throw new CliError("no_gpu", why[0], "machine", why[1], { data: { ...unreadData(read), sent: false }, ...(!inside && { next: [nextStep(["doctor"], null)] }) });
+  if (read.gpu && trialForGpu(read.gpu)) TRIAL_HERE.add(p);
+  else TRIAL_HERE.delete(p);
+  if (!TRIAL_HERE.has(p) && read.gpu_driver?.state === "no_tool" && read.gpu?.name === "unknown" && !read.gpu.mixed) {
+    const closed = closedToday(systemHere(), read.gpu.vendor, false, false);
+    throw new CliError("usage", "The system read an accelerator, but its name is unknown.", "usage",
+      closed?.says.join(" ") ?? "Choose the GPU type with --gpu KIND.", { data: { sent: false, ...(closed && thisComputer(closed)) } });
+  }
   return read;
 }
 
@@ -823,11 +836,11 @@ async function readHere() {
 async function nameHere(p: Parsed, io?: Io, shown?: string): Promise<{ says: string; shut: Closed | undefined; settled: boolean }> {
   // Their own computer, as for a check with --gpu here.
   if (ownRoadHere() && !bool(p, "personal")) p.flags.set("own", true);
-  const { gpu, gpus: use } = await readHere(), typed = p.flags.has("count"), list = listAtHand(undefined, true);
+  const { gpu, gpus: use, gpu_driver } = await readHere(p), typed = p.flags.has("count"), list = listAtHand(undefined, true);
   if (io?.agentOrder && gpu) requireVisibleCount(p, gpu.count);
   let found: ReturnType<typeof gpuHere>;
   // A name that is no kind only because it is so long was read all the same. The check knows the card by its parts.
-  const long = gpu !== null && gpu.mixed !== true && gpu.name !== "unknown" && deviceLabel(gpu.name) !== "" && kindOf(deviceLabel(gpu.name)) === null;
+  const long = !(TRIAL_HERE.has(p) && !bool(p, "ours")) && gpu !== null && gpu.mixed !== true && gpu.name !== "unknown" && deviceLabel(gpu.name) !== "" && kindOf(deviceLabel(gpu.name)) === null;
   try { found = long ? { kind: NO_KIND, count: gpu.count, device: gpu.name } : gpuHere(gpu?.mixed && list?.lendOne ? list : null, gpu, p); } catch (e) {
     if (!(e instanceof CliError) || sharedGpuFile() || e.next?.some(n => n.tool === "rightnow_check")) throw e;
     const line = shellLine(nextStep(["check"], { name: "model", value: p.words[1]! }, { ...lineAgain(p), gpu: "KIND", count: str(p, "count"), "dry-run": true }), io);
@@ -851,13 +864,14 @@ async function nameHere(p: Parsed, io?: Io, shown?: string): Promise<{ says: str
     named(by.kind, by.count, true);
     if (shown !== bodyOf(p)) named(found.kind, found.count, false);
   }
-  const { settled } = NAMED_HERE.get(p)!, asked = Number(p.flags.get("count")), has = candidateWords([{ gpu_kind: label, gpu_count: found.count }]), few = settled ? by!.some?.asked?.says : undefined;
+  const { settled } = NAMED_HERE.get(p)!, asked = Number(p.flags.get("count")), few = settled ? by!.some?.asked?.says : undefined;
+  const has = gpu_driver?.state === "no_tool" ? `${found.count}x ${found.device}` : candidateWords([{ gpu_kind: label, gpu_count: found.count }]);
   if (settled && by?.some) {
     SOME_HERE.set(p, by.some);
     READ_HERE.set(p, gpu!);
   }
   // A computer that can lend nothing today gets no line to lend with.
-  const shut = ofThisModel(p, closedToday(systemHere(), gpu?.vendor, namesRecord(p.flags))) ?? undefined;
+  const shut = ofThisModel(p, closedToday(systemHere(), gpu?.vendor, namesRecord(p.flags), TRIAL_HERE.has(p))) ?? undefined;
   const says = [`Read on this computer, ${namesRecord(p.flags) ? "no GPU details sent" : "nothing sent"}: ${has}.`, ...(settled && label !== by!.kind ? [`It is ${by!.kind} in RightNow's list.`] : []), ...(few ?? (asked === found.count ? [] : [`This asks about ${asked}.`])),
     ...(settled && by?.some?.says && !shut ? [by.some.says] : []),
     ...(settled || namesRecord(p.flags) ? [] : [mayTakeFewer(p) ? "The GPU name can change and the check may ask about fewer GPUs." : "The GPU name can change. The count stays the same."])].join(" ");
@@ -905,17 +919,23 @@ function ofThisModel<T extends { says: readonly string[] }>(p: Parsed, shut: T |
   if (!shut.says.some(line => line.includes("ORG/NAME"))) return shut;
   const local = namesRecord(p.flags) || p.flags.has("made-from") || !isModelId(p.words[1] ?? "") ||
     COMPARISON_FLAGS.some(flag => p.flags.has(flag));
-  const typed = NAMED_HERE.get(p)?.typed ?? p.flags.has("count");
-  const flags = new Map([...p.flags].filter(([name]) =>
-    [...PREVIEW_SETTINGS, "workspace", "workspace-id", "between"].includes(name) && (name !== "count" || typed)));
-  flags.set("gpu", "here");
-  for (const name of ["own", "personal"]) if (bool(p, name)) flags.set(name, true);
+  const flags = hereSettings(p);
   return { ...shut, says: shut.says.map(line => line.replace(command, (_, word) => {
     if (local) return "the same check with --gpu here and the local files for that computer";
     // Only check can take an API workspace ID or the check-specific settings.
     const preview = word === "check" || flags.has("workspace-id") || flags.has("engine") || flags.has("engine-version");
     return awayLine(checkLine(p, flags, preview ? { "dry-run": true } : {}, preview ? "check" : "prepare"));
   })) };
+}
+
+/** Keep the requested settings when a person takes over. Read the device again, and never transfer an approval. */
+function hereSettings(p: Parsed) {
+  const typed = NAMED_HERE.get(p)?.typed ?? p.flags.has("count");
+  const flags = new Map([...p.flags].filter(([name]) =>
+    [...PREVIEW_SETTINGS, "workspace", "workspace-id", "between"].includes(name) && (name !== "count" || typed)));
+  flags.set("gpu", "here");
+  for (const name of ["own", "personal"]) if (bool(p, name)) flags.set(name, true);
+  return flags;
 }
 
 export async function resolveGpuHere(p: Parsed, session: Session, read?: () => Promise<Gpu | null>, signal?: AbortSignal): Promise<string | null> {
@@ -930,7 +950,7 @@ export async function resolveGpuHere(p: Parsed, session: Session, read?: () => P
       }
       throw e;
     }),
-    read ? read() : readHere().then(r => { use = r.gpus; return r.gpu; }),
+    read ? read().then(gpu => { if (gpu && trialForGpu(gpu)) TRIAL_HERE.add(p); else TRIAL_HERE.delete(p); return gpu; }) : readHere(p).then(r => { use = r.gpus; return r.gpu; }),
   ]);
   // One good read of the list serves the whole check: whether the check takes the place, and a name that is on no list.
   if (catalog) PLACE_LIST.set(session, catalog);
@@ -943,10 +963,10 @@ export async function resolveGpuHere(p: Parsed, session: Session, read?: () => P
   if (found.kind === NO_KIND && !OWN_MACHINE.has(p)) throw noType();
   if (gpu) READ_HERE.set(p, gpu);
   const here = p.words[0] === "check" && ownRoadHere(), own = !bool(p, "ours");
-  const some = gpu && (own || here) ? someHere(gpu, use, catalog, p.flags.has("count") ? Number(p.flags.get("count")) : undefined, str(p, "between")) : null;
+  const some = gpu && (own || here) && !(own && TRIAL_HERE.has(p)) ? someHere(gpu, use, catalog, p.flags.has("count") ? Number(p.flags.get("count")) : undefined, str(p, "between")) : null;
   if (some) SOME_HERE.set(p, some);
   p.flags.set("gpu", p.flags.has("count") ? found.kind : `${found.kind}:${some?.asked?.asked ?? found.count}`);
-  const closed = closedToday(systemHere(), gpu?.vendor, namesRecord(p.flags)), refuses = !closed && gpu && (own || here) ? await ownRefusesToday(process.env, gpu) : [];
+  const closed = closedToday(systemHere(), gpu?.vendor, namesRecord(p.flags), TRIAL_HERE.has(p)), refuses = !closed && gpu && (own || here) ? await ownRefusesToday(process.env, gpu, { trial: TRIAL_HERE.has(p) }) : [];
   const shut = ofThisModel<Shut>(p, closed ?? (refuses[0] ? { reason: refuses[0].reason, says: refuses.flatMap(x => fitHint(lentBeside(x.says), 78).split("\n")) } : null));
   if (shut) CLOSED_HERE.set(p, shut);
   return [`This machine: ${found.count}x ${found.device}.`, ...(some?.asked?.says ?? []), ...(shut?.says ?? [])].join("\n");
@@ -1054,7 +1074,7 @@ const saysTheLink = (run: Command["run"]): Command["run"] => async (p, io) => {
   if (long) await nameLongGpu(p, long, io.signal);
   let result = besideLink(besideName(besideModel(await run(p, io), typed), p), p);
   const read = NAMED_HERE.get(p)?.gpu ?? READ_HERE.get(p) ?? null, setting = p.words[0] === "check" && hidesGpus(read);
-  if (read && p.words[0] === "check" && !obj(result.data).this_computer && !closedToday(systemHere(), read.vendor) && !obj(result.data).lent_press_by && !ALREADY_LENT.has(p)) {
+  if (read && p.words[0] === "check" && !obj(result.data).this_computer && !closedToday(systemHere(), read.vendor, false, TRIAL_HERE.has(p)) && !obj(result.data).lent_press_by && !ALREADY_LENT.has(p)) {
     const own_wall = ownCommand()?.wallBefore(process.env);
     if (own_wall) {
       const lines = (result.text ?? "").split("\n"), workspace = lines.findIndex(s => s.startsWith("Workspace: "));
@@ -1063,7 +1083,7 @@ const saysTheLink = (run: Command["run"]): Command["run"] => async (p, io) => {
     }
   }
   if (!setting) return result;
-  const data = obj(result.data), notice = hidesSays(setting, read?.count, read?.count === 1 || !!closedToday(systemHere(), read?.vendor) || !!data.lent_press_by || ALREADY_LENT.has(p));
+  const data = obj(result.data), notice = hidesSays(setting, read?.count, read?.count === 1 || !!closedToday(systemHere(), read?.vendor, false, TRIAL_HERE.has(p)) || !!data.lent_press_by || ALREADY_LENT.has(p));
   return { ...result, data: { ...data, gpu_says: [notice, data.gpu_says].filter(Boolean).join("\n") }, text: `${notice}\n${result.text ?? ""}` };
 };
 /** One answer with the name that RightNow's list has for the GPU above it, where another one was typed. */
@@ -1326,16 +1346,17 @@ function asListedHere(p: Parsed, list: Catalog | null | undefined, asks: Asks): 
   return renamed(asks, () => ({ gpu_kind: by.kind, gpu_count: by.count }));
 }
 /** Use the whole name wherever the driver supplied one, even when a listed type covers several cards. */
-const ownStarts = (p: Parsed, c: Catalog | undefined, kind: string | null): readonly number[] | undefined => { const gpu = READ_HERE.get(p); return gpu ? startsWith(c, sameCard(gpu.name, gpu.vendor)) : typeStarts(c, kind); };
+const ownStarts = (p: Parsed, c: Catalog | undefined, kind: string | null): readonly number[] | undefined => { const gpu = READ_HERE.get(p); return gpu ? TRIAL_HERE.has(p) ? undefined : startsWith(c, sameCard(gpu.name, gpu.vendor)) : typeStarts(c, kind); };
 /**
  * Whether the finished kit of this very GPU has its last start on the person's own (core/last-start.ts). `gpu`: the one that was read here, held
  * against the list as the question of the lend holds it, so that both read the same row. Else the type that was typed: each card that the list
  * has of it, or the card of that whole name, has to say so. Cards of one type that differ in it, and a list without the word, say nothing.
  * `said`: RightNow's word for exactly that GPU, which stands before all of these.
  */
-function lastStartOf(c: Catalog | null | undefined, spot: Spot, kind: string | null, gpu?: Gpu, said?: KitLastStart | "ours"): KitLastStart | undefined {
+function lastStartOf(c: Catalog | null | undefined, spot: Spot, kind: string | null, gpu?: Gpu, said?: KitLastStart | "ours", trial = false): KitLastStart | undefined {
   if (spot.runs_on !== "theirs") return undefined;
   if (said) return kitLastStart(said);
+  if (gpu && trial) return undefined;
   if (!c) return undefined;
   const rows = c.ownLast ?? [];
   const says = (is: (card: string) => boolean): KitLastStart | undefined => {
@@ -1359,7 +1380,7 @@ function lastStartOf(c: Catalog | null | undefined, spot: Spot, kind: string | n
   return last.every(word => word === last[0]) ? last[0] : undefined;
 }
 /** The same for a command that may have read the GPU here itself. */
-export const lastStartFor = (p: Parsed, c: Catalog | null | undefined, spot: Spot, kind: string): KitLastStart | undefined => lastStartOf(c, spot, kind, READ_HERE.get(p));
+export const lastStartFor = (p: Parsed, c: Catalog | null | undefined, spot: Spot, kind: string): KitLastStart | undefined => lastStartOf(c, spot, kind, READ_HERE.get(p), undefined, TRIAL_HERE.has(p));
 /** Asked about one setup that starts on no such computer, a smaller number of its GPUs that does. */
 const fewerOf = (asked: readonly Candidate[], starts: readonly number[] | undefined): number | undefined => {
   const count = asked.length === 1 ? asked[0]!.gpu_count : null;
@@ -1869,7 +1890,7 @@ export function withBrief(c: Command): Command {
     const result = await c.run(expanded, io);
     const data = result.data as Record<string, unknown>;
     const preview = data?.dry_run === true;
-    const say = (line: string) => requested ? line.replace("Local preview. Nothing sent.", "The catalog was requested. No model details were sent.")
+    const say = (line: string) => requested ? line.replace("Local preview. No details sent.", "The catalog was requested. No model details were sent.")
       .replace("nothing sent:", "no GPU details sent:").replace("Nothing was looked up.", "Only the catalog was requested for the suggestions.")
       .replace("Nothing but the workspace was looked up.", "The catalog and workspace were looked up.") : line;
     const step = say(String(data?.next_step))
@@ -2116,9 +2137,11 @@ function changedApproval(p: Parsed): CliError {
  */
 function partOfCard(p: Parsed, list: Catalog): CliError {
   if (listNames() !== null) return changedApproval(p);
-  const { gpu } = NAMED_HERE.get(p)!, listed = list.gpus.find(g => g.kind === gpuHere(list, gpu, p).kind)?.memory_gb, line = ownLine("check", p.words[1]!, "--gpu", "here");
+  const { gpu } = NAMED_HERE.get(p)!, listed = list.gpus.find(g => g.kind === gpuHere(list, gpu, p).kind)?.memory_gb;
+  // A folder is checked beside the model that it was made from, on the person's terminal too.
+  const from = str(p, "made-from"), line = scopedLine(checkLine(p, hereSettings(p), { ...(from && { "made-from": from }), "dry-run": true }));
   return new CliError("usage", `This GPU has ${gpuMemoryGiB(gpu.memory_gb)} GB here, and RightNow lists its type with ${listed} GB.`, "usage",
-    `Nothing was submitted. It counts as a part of a card, and only a person's own terminal can check one today. Ask the person to run there: ${line}`, { data: { sent: false } });
+    `Nothing was submitted. Ask the person to preview the measured capacity in a separate terminal on this computer: ${line}`, { data: { sent: false } });
 }
 /**
  * The target goes, every other setting stays, and it is a check again: a changed ask has its own cost and needs its own yes.
@@ -2335,7 +2358,7 @@ function checkPreviewOf(p: Parsed, io?: Io): Result {
       ...((p.flags.has("answers") || p.flags.has("usual-load") || p.flags.has("why") || spot.between) && { for_start_page: { ...(spot.between && { between: spot.between }), ...(p.flags.has("answers") && { answers: str(p, "answers") }), ...(p.flags.has("usual-load") && { usual_load: Number(str(p, "usual-load")) }), ...(p.flags.has("why") && { why }) } }),
       ask: io?.agentOrder ? sends(body, undefined, mayTakeFewer(p)) : checkQuestion({ body, agent: hostLabel(), fewer: mayTakeFewer(p), workspace }), next_step: namesUnchecked(ask.target?.at_load, undefined, !!workspace) },
     text: [
-      prose("Local preview. Nothing sent."),
+      prose("Local preview. No details sent."),
       ...rows([
         ["Hardware", hardware],
         ...(OWN_MACHINE.get(p)?.memory_gb ? [["Memory", `${OWN_MACHINE.get(p)!.memory_gb} GB per GPU`] as [string, string]] : []),
@@ -3561,7 +3584,7 @@ const factsSaid = (c: Pick<CheckData, "shared_card" | "half_precision">): string
  * A run starts today on the person's own GPU, and RightNow does not list its type. No page carries such a GPU in its address:
  * it learns of it from the computer that is lent, by its code. So the total, that step and the plain page, and no registered press.
  */
-function ownCardAnswer(c: CheckData, places: readonly Place[], o: { rule?: AnswerRule; rules?: AnswersOffer; model: string; card: string; count: number; spot: Spot; target: Target | null; usual?: number; sizes?: Size[]; /** So many sizes are taken, with no word of the place. */ most?: number; /** By RightNow's own word for this place. */ own?: number; /** Whether it takes texts, by RightNow's own word. */ texts?: boolean; /** How their program loads the model is still to be asked. */ half?: boolean; /** RightNow has the record of a call. */ recorded?: boolean; again: Record<string, string | number | true | undefined>; io: Io; head: (string | null)[]; connect: string; already: boolean; body: Record<string, unknown>; some?: SomeHere; /** What ends an offer of before on this computer. */ stop: string | null }, memoryDiffers: boolean): Result {
+function ownCardAnswer(c: CheckData, places: readonly Place[], o: { rule?: AnswerRule; rules?: AnswersOffer; model: string; card: string; count: number; spot: Spot; target: Target | null; usual?: number; sizes?: Size[]; /** So many sizes are taken, with no word of the place. */ most?: number; /** By RightNow's own word for this place. */ own?: number; /** Whether it takes texts, by RightNow's own word. */ texts?: boolean; /** How their program loads the model is still to be asked. */ half?: boolean; /** RightNow has the record of a call. */ recorded?: boolean; again: Record<string, string | number | true | undefined>; io: Io; head: (string | null)[]; connect: string; already: boolean; body: Record<string, unknown>; some?: SomeHere; /** What ends an offer of before on this computer. */ stop: string | null }, memoryDiffers: boolean, trial: boolean): Result {
   const { reach: _reach, why: _why, step: _step, unquoted: _unquoted, start_url: _url, ...rest } = c;
   const copy = c.model_public && c.converted_copy ? c.converted_copy : undefined;
   const selected = copy ? { model: o.model, model_public: true, gpu: null, count: null } : null;
@@ -3569,7 +3592,7 @@ function ownCardAnswer(c: CheckData, places: readonly Place[], o: { rule?: Answe
   const folder = RECORD.folder(o.body), gets = folder ? FOLDER_HERE : FETCHES_MODEL;
   const payment = paysAtStart(c);
   const one = noText && !o.target && !o.sizes, first = o.recorded ? `${recordedStep} ${o.half ? `${HALF_STEP} ` : ""}` : `${one ? `${o.own ? ownCallQuestion(o.usual, false, o.texts) : o.most ? callQuestion(o.most) : oneOnOwnStep(o.usual)} ` : ""}${noText ? `${PYTHON_ASK} ${o.half ? `${HALF_STEP} ` : ""}` : ""}`, about = [...(o.rule && o.rules ? [answersSay(o.rules, o.rule)] : []), ...ownTakes(c.card_hours, c.lent_press_by), ...(o.some ? [someLook()] : []), ...(c.lent_too_short ? [lentShortSay(c.lent_too_short, o.count), ...lendLonger()] : []), ...kitLengths(c.reads, !c.no_kit), ...lentNeeds(), ...(c.sizes ? [c.sizes.says, ...(c.sizes.kit_says ? [c.sizes.kit_says] : [])] : []), ...factsSaid(c), ...(o.recorded ? [CALL_MEASURED] : !one || o.most ? [] : [o.own ? oneNamed() : oneOnOwn()]), ...besideOriginal()];
-  const fact = memoryDiffers ? CARD_DIFFERENCE.memory : CARD_DIFFERENCE.type;
+  const fact = memoryDiffers ? CARD_DIFFERENCE.memory : trial ? ownCommand()!.CHIP_WORDS.describe.text : CARD_DIFFERENCE.type;
   const choose = copy ? "On the Start page, choose the lent computer." : "On the Start page, name the model and choose the lent computer.";
   const steps = o.already ? [TEST_DATA, choose, link, "Press Start only if At most there is no more than the total above."]
     : o.some?.busy ? [NONE_FREE, "Check again when a GPU is free."] : [o.stop ? `This computer is offered already. Run ${o.stop} on it, then ${o.connect}, and leave that one open. It shows a code.` : `Run ${o.connect} on this computer and leave it open. It shows a code.`, gets, TEST_DATA, copy ? "The owner of the workspace opens the Start page and chooses the computer with that code." : "The owner of the workspace opens the Start page, names the model and chooses the computer with that code:", link,
@@ -3828,7 +3851,11 @@ const END_FACE = Symbol("end face");
 /** The same for a run whose versions fell for their answers. Only its sentence is taken: title and next step are this command's own (run-agent.ts CHECK_NOT_PASSED). */
 const END_FACT = Symbol("end fact");
 const KIT_WHERE = Symbol("last start location");
-interface OrderWords { [END_FACE]?: Face; [END_FACT]?: Face; [KIT_WHERE]?: "theirs" | "ours"; says?: Says; kit_waits?: KitWaits }
+export const RUN_KIT_CHECKS = ["none", "unfinished", "passed", "slower", "do_not_use", "pull_again"] as const;
+// Carry a disagreement across the two reads without adding a seventh public check.
+const CHECK_UNCLEAR = Symbol("unclear kit check");
+type RunKitCheck = (typeof RUN_KIT_CHECKS)[number];
+interface OrderWords { [END_FACE]?: Face; [END_FACT]?: Face; [KIT_WHERE]?: "theirs" | "ours"; [CHECK_UNCLEAR]?: true; says?: Says; kit_waits?: KitWaits; kit_check?: RunKitCheck }
 export interface RunRow extends OrderWords {
   id: string;
   /** Resolved model commit only. A list row cannot establish a requested pin. */
@@ -4715,6 +4742,8 @@ async function signedIn(base: string, signal?: AbortSignal): Promise<{ session: 
   }
 }
 
+type IncludedStep = "pull_kit" | "verify_kit" | "check_below" | "done";
+
 // Keep the validated owner address and detail state private to this one read.
 // Neither the MCP handler's structured result nor terminal JSON should carry them.
 type RunAccess = {
@@ -4756,13 +4785,16 @@ type RunAccess = {
   kitMaking?: "said" | "step";
   /** Every read so far says that nobody may pull the included kit (includedShut). */
   kitShut?: "called_back" | "locked";
-  includedCandidate?: { id: string; step: NonNullable<Step>; gpu?: string; /** What the first read said of that kit and the page's read does not say again. */ facts?: { inputs?: KitInput[]; last_look?: LastLook["last_look"]; last_look_at?: string } };
+  includedCandidate?: { id: string; step: NonNullable<Step> & { code: IncludedStep }; gpu?: string; /** What the first read said of that kit and the page's read does not say again. */ facts?: { inputs?: KitInput[]; last_look?: LastLook["last_look"]; last_look_at?: string } };
+  /** Only matching reads can offer another copy of an already verified kit. */
+  verifiedCopy?: true;
+  checkNote?: string;
   costWithheld?: true;
   /** The order itself says that the run is paid and that its kit is to come. */
   kitPaid?: true;
   /** That read had it settled already, with its included kit still on its way (kitOnItsWay). */
   onItsWay?: true;
-  orderState?: "kit_paid" | "kit_delivered" | "result_confirmed" | "run_failed" | null;
+  orderState?: "kit_paid" | "kit_delivered" | "verified" | "result_confirmed" | "run_failed" | null;
   noGainOrder?: boolean;
   excludeNoGainReason?: true;
   /** The step that the run's own events have under way, and since when (run-usual.ts). */
@@ -4989,7 +5021,8 @@ function rememberOrderSettings(scope: RunScope, now: RunData): void {
 // A payment or download step may be vetoed by the current GPU's sale row.
 // Check it before the first terminal line, progress event or tool result.
 // Ordinary polls, log filtering and withdrawal checks need no extra read.
-const needsKitDetail = (d: RunData) => d.step?.code === "buy_kit" || d.step?.code === "pull_kit" || d.step?.code === "verify_kit";
+const needsKitDetail = (d: RunData) => d.step?.code === "buy_kit" || d.step?.code === "pull_kit" || d.step?.code === "verify_kit" ||
+  (previouslyVerified(d) && d.kit?.state === "ready" && d.kit_state === "ready");
 interface ForAction { timeoutMs?: number; signal?: AbortSignal; settings?: string; detail?: boolean; opening?: boolean; sameSignIn?: () => void }
 const readForAction = (session: Session, id: string, o: ForAction = {}): Promise<RunData> =>
   o.detail ? besideDetail(session, id, o, beside => runForAction(session, id, { ...o, ...beside })) : runForAction(session, id, o);
@@ -5194,9 +5227,10 @@ function runFrom(id: string, sent: Record<string, unknown>): RunData {
   if (needsKitDetail(d) && ((b.order_state !== undefined && b.id !== id) || (obj(b.kit).kit_id != null && !d.kit))) {
     markAccess(d, { incompleteKitIdentity: true });
   }
-  if (b.order_state !== undefined && (d.kit_not_taken || needsKitDetail(d) || includedShut(b))) {
+  const checkedKit = d.step?.code === "check_below" || d.step?.code === "done";
+  if (b.order_state !== undefined && (d.kit_not_taken || needsKitDetail(d) || includedShut(b) || checkedKit)) {
     const state = b.order_state;
-    markAccess(d, { orderState: state === "kit_paid" || state === "kit_delivered" || state === "result_confirmed" || state === "run_failed" ? state : null });
+    markAccess(d, { orderState: state === "kit_paid" || state === "kit_delivered" || state === "result_confirmed" || state === "run_failed" || (checkedKit && state === "verified") ? state : null });
   }
   if (b.order_state === "kit_paid") markAccess(d, { kitPaid: true, ...(onItsWay && { onItsWay: true as const }) });
   checkUnsoldReturn(d, b.cost);
@@ -5634,7 +5668,7 @@ function finalReading(d: RunData): RunData {
 export const hideComparison = (d: RunData) => runAccess.get(d)?.hideComparison === true || conflictingKitEnd(d);
 const offerSuppressed = (d: RunData) => runAccess.get(d)?.offerSuppressed === true;
 const disputedOffer = (d: RunData) => offerSuppressed(d) &&
-  (runAccess.get(d)?.separateSaleExcluded === true || runAccess.get(d)?.costConflict === true || hideComparison(d));
+  (!!runAccess.get(d)?.checkNote || runAccess.get(d)?.separateSaleExcluded === true || runAccess.get(d)?.costConflict === true || hideComparison(d));
 /** Nothing here moves by waiting: the page has what is next. */
 const nothingToWait = (d: RunData) => disputedOffer(d) || runAccess.get(d)?.saleUnread === true;
 
@@ -5785,9 +5819,9 @@ function consistentKitAdvice(summary: RunData, detail: RunData): boolean {
 
 // The two reads can straddle a payment, lock or return. A detail can rule
 // out the earlier action, never supply a new one. Old readers omitted live.
-function agreesWithKit(d: RunData, raw: unknown, action: "buy_kit" | "pull_kit" | "verify_kit", detail?: Record<string, unknown>): boolean {
+function agreesWithKit(d: RunData, raw: unknown, action: "buy_kit" | IncludedStep, detail?: Record<string, unknown>): boolean {
   const state = runAccess.get(d)?.orderState;
-  const required = action === "buy_kit" ? "result_confirmed" : action === "pull_kit" ? "kit_paid" : "kit_delivered";
+  const required = action === "buy_kit" ? "result_confirmed" : action === "pull_kit" ? "kit_paid" : action === "done" ? "verified" : "kit_delivered";
   if (state !== undefined && state !== required) return false;
   if (detail?.state !== undefined && detail.state !== required) return false;
   const current = readStep(detail?.step);
@@ -5832,16 +5866,16 @@ const keptWithGain = (d: RunData): boolean => d.agent_end === "kept" && (d.agent
 // validated identity and role while reading detail, out of display data.
 function rememberIncluded(d: RunData, b: Record<string, unknown>) {
   const access = runAccess.get(d), step = d.step;
+  if (!step || (step.code !== "pull_kit" && step.code !== "verify_kit" && step.code !== "check_below" && step.code !== "done")) return;
   if (d.kit?.state !== "ready" || !includedReady(b, d.kit.kit_id, d.hf_revision) ||
       !noIncludedConflict(obj(b.kit), d.kit.kit_id, d.hf_revision) ||
-      b.id !== d.id || d.state !== "confirmed" || d.kit_state !== "ready" ||
+      b.id !== d.id || d.state !== (step.code === "done" ? "verified" : "confirmed") || d.kit_state !== "ready" ||
       !(d.result ? d.result.end === "gain_confirmed" : keptWithGain(d) && b.result == null) || hideKitSteps(d) ||
-      access?.incompleteKitIdentity || access?.invalidSelection || step?.who !== "customer" ||
+      access?.incompleteKitIdentity || access?.invalidSelection || step.who !== STEP_WHO_OF[step.code] ||
       !includedCost(b.cost, d.one_job?.cost)) return;
-  if (step.code !== "pull_kit" && step.code !== "verify_kit") return;
   if (!access?.orderState || !agreesWithKit(d, b.kits, step.code)) return;
   if (Array.isArray(b.kits) && !noIncludedConflict(obj(b.kits[0]), d.kit.kit_id, d.hf_revision)) return;
-  markAccess(d, { includedCandidate: { id: d.kit.kit_id, step, gpu: d.one_job?.kits[0]?.gpu_kind, facts: { ...(d.kit.inputs && { inputs: d.kit.inputs }), ...readLastLook({ ...d.kit }) } } });
+  markAccess(d, { includedCandidate: { id: d.kit.kit_id, step: { ...step, code: step.code }, gpu: d.one_job?.kits[0]?.gpu_kind, facts: { ...(d.kit.inputs && { inputs: d.kit.inputs }), ...readLastLook({ ...d.kit }) } } });
 }
 
 function includedAdvice(summary: RunData, d: RunData, body: Record<string, unknown>, job: RunOneJob | null): RunData {
@@ -5870,13 +5904,53 @@ function includedAdvice(summary: RunData, d: RunData, body: Record<string, unkno
     kit: { kit_id: prior.id, state: "ready", ...prior.facts, ...(d.kit?.kit_id === prior.id && d.kit.inputs && { inputs: d.kit.inputs }) }, kit_state: "ready", step: prior.step,
     compiled_kit_included: true, kit_delivery: { state: "ready", reason: null } },
     { ...access, pending: undefined, offerSuppressed: undefined, separateSaleExcluded: undefined });
-  return agreesWithKit(ready, order.kits, prior.step.code === "pull_kit" ? "pull_kit" : "verify_kit", body) &&
-    consistentKitAdvice(summary, ready) ? ready : d;
+  if (!agreesWithKit(ready, order.kits, prior.step.code, body) || !consistentKitAdvice(summary, ready)) return d;
+  if (prior.step.code === "check_below" || checkWarning(d)) return withholdKit(d);
+  return prior.step.code === "done" ? markAccess(ready, { verifiedCopy: true }) : ready;
+}
+
+// The service can retain a standing pass while warning against the current copy.
+// Neither an absent check nor a positive word on its own can grant access.
+function readKitCheck(d: RunData | RunRow, source: Record<string, unknown>) {
+  if (source.kit_check === undefined || !atResult(d) || hideKitSteps(d)) return;
+  const code = d.step?.code ?? ("kit" in d ? runAccess.get(d)?.includedCandidate?.step.code : undefined);
+  const value = word(source.kit_check, RUN_KIT_CHECKS), earlier = d.kit_check;
+  if (earlier === "do_not_use" || earlier === value) return;
+  const valid = code === "done" ? value === "passed" : code === "verify_kit" ? value === "none" || value === "unfinished"
+    : code === "check_below" && (value === "slower" || value === "pull_again");
+  if (value === "do_not_use" || (value !== "unknown" && valid && !earlier && !d[CHECK_UNCLEAR])) {
+    d.kit_check = value;
+  } else {
+    delete d.kit_check;
+    d[CHECK_UNCLEAR] = true;
+  }
+}
+
+const READ_CHECK = "Read the kit check on the run page.";
+const NO_PASS = "No check of this kit has passed yet.";
+function checkWarning(d: OrderWords): string | undefined {
+  switch (d.kit_check) {
+    case "do_not_use": return "Do not use this kit.";
+    // A run can have another kit by now. A warning alone cannot select the copy to download.
+    case "pull_again": return "A file of this kit differs from what was shipped. Read the kit check on the run page before downloading a fresh copy.";
+    case "slower": return "This check did not show that the kit is faster here. Read the numbers on the run page.";
+    default: return d[CHECK_UNCLEAR] ? READ_CHECK : undefined;
+  }
+}
+
+function withholdKit(d: RunData): RunData {
+  if (!checkWarning(d)) delete d.kit_check;
+  if (d.state === "verified") d.state = "confirmed";
+  d.kit = null;
+  if (d.live) d.live = { ...d.live, kit: null };
+  if (d.one_job) d.one_job = { ...d.one_job, kits: [] };
+  return markAccess(pendingKit(d), { offerSuppressed: true, checkNote: checkWarning(d) ?? READ_CHECK });
 }
 
 /** Normalize one response before deriving terminal, progress, JSON and MCP output. */
 function currentKit<T extends RunRow | RunData>(d: T, source: Record<string, unknown>, second = false): T {
   if (source.id === undefined || source.id === d.id) {
+    readKitCheck(d, source);
     const delivery = obj(source.kit_delivery).state;
     if (delivery !== undefined && delivery !== "pending") { delete d.kit_waits; delete d[KIT_WHERE]; }
     else if (source.kit_waits !== undefined) {
@@ -5995,6 +6069,11 @@ function currentKit<T extends RunRow | RunData>(d: T, source: Record<string, unk
   }
   if (!("kit" in d)) {
     // List entries have neither the exact kit nor the payment link. Read the run first.
+    if (checkWarning(d)) {
+      if (d.state === "verified") d.state = "confirmed";
+      d.kit_state = "unknown";
+      d.step = null;
+    }
     if (code === "pull_kit" || (code === "verify_kit" && d.kit_state === "locked")) d.step = null;
     if (code === "buy_kit" && d.kit_state === "ready") d.kit_state = "unknown";
     return d;
@@ -6012,6 +6091,27 @@ function currentKit<T extends RunRow | RunData>(d: T, source: Record<string, unk
     // check alone has never decided an explicit download request.
     markAccess(d, { deliveryLocked: true, ...(code === "verify_kit" && { pending: true }) });
     return d;
+  }
+  // The two reads can straddle a measured failure, including on a service
+  // that does not report kit_check yet. Never carry a pass across that change.
+  const first = code ?? runAccess.get(d)?.includedCandidate?.step.code;
+  const checkedAgain = (first === "done" || first === "verify_kit") && detail?.id === d.id && detail.state === "kit_delivered"
+    ? readStep(detail.step) : null;
+  if ((checkedAgain?.code === "check_below" && checkedAgain.who === "customer") ||
+      (!runAccess.get(d)?.separateSaleExcluded && checkWarning(d))) {
+    withholdKit(d);
+    return d;
+  }
+  // Older replies can confirm a check without identifying a copy in the live view.
+  // Offer Deploy only if both reads identify this exact kit on the same GPU.
+  if (previouslyVerified(d) && d.kit?.state === "ready" && d.kit_state === "ready" && runAccess.get(d)?.orderState === "verified") {
+    const id = d.kit.kit_id;
+    const matches = source.id === d.id && d.step?.who === "nobody" && agreesWithKit(d, rawKits, "done", detail) &&
+      (source.kit === undefined || (obj(source.kit).kit_id === id && obj(source.kit).state === "ready")) &&
+      [obj(source.kit), obj(Array.isArray(rawKits) && rawKits[0])].every(part => noIncludedConflict(part, id, d.hf_revision));
+    if (!second && !matches) markAccess(d, { incompleteKitIdentity: true });
+    if (second && matches && d.live?.kit === "ready" && Array.isArray(rawKits) && !runAccess.get(d)?.incompleteKitIdentity)
+      markAccess(d, { verifiedCopy: true });
   }
   if (code === "buy_kit" || code === "pull_kit" || (code === "verify_kit" && runAccess.get(d)?.orderState !== undefined)) {
     if (!d.step || d.state !== "confirmed" || !agreesWithKit(d, rawKits, code, detail)) {
@@ -6042,6 +6142,9 @@ function latestKitPending(d: RunRow | RunData): boolean {
 }
 
 function readyKit(d: RunRow | RunData): boolean {
+  // An older run can still finish its wait with a kit to review. A list
+  // must never use that as the newest kit to download.
+  if (!("kit" in d) && d.step?.code === "check_below") return false;
   return atResult(d) && d.kit_state === "ready" && !hideKitSteps(d) && !unpaid(d) && !latestKitPending(d);
 }
 
@@ -6057,7 +6160,8 @@ function pullNext(d: RunData, here = true): Next[] {
 function kitSteps(d: RunData, here: boolean): Next[] {
   if (!d.kit || d.kit.kit_id === "KIT_ID" || !readyKit(d)) return [];
   const copy = d.step?.code === "verify_kit" && runAccess.get(d)?.orderState === "kit_delivered" && runAccess.get(d)?.detailed;
-  if (!copy && d.step?.code !== "pull_kit") return [];
+  const verified = previouslyVerified(d) && runAccess.get(d)?.verifiedCopy && !runAccess.get(d)?.measurementReview;
+  if (checkWarning(d) || (!copy && !verified && d.step?.code !== "pull_kit")) return [];
   // Reading a run gives no permission to share measurements or download errors.
   const run = { name: "id", value: d.id };
   const selection = { "expect-kit": d.kit.kit_id, "no-send": true } as const;
@@ -6469,7 +6573,7 @@ export function rowSign(x: RunRow): RunSign {
     if (result.kind === "settings" || !x.agent_end && x.end_name === "settings") return "gain";
     return "without";
   }
-  if (atResult(x)) return x.kit_not_taken ? "without" : unpaid(x) ? "yours" : "gain";
+  if (atResult(x)) return x.kit_not_taken ? "without" : unpaid(x) || kitNow(x) === "check" ? "yours" : "gain";
   if (unpaid(x) || x.asks) return "yours";
   const word = goingWords(x);
   return word === "stopping" ? "stopped" : waitsForMachine(x) && x.own_run?.state !== "resting" ? "yours" : word === workedWords("measuring") ? "works" : "waits";
@@ -7248,7 +7352,7 @@ const STEP_WORDS: Readonly<Record<StepCode, string>> = {
   buy_kit: "buy the kit on the run's page",
   pull_kit: "pull the kit",
   verify_kit: "check, warm and verify the kit on your GPUs",
-  check_below: "your last check came out below our measure. Read its numbers on the run page",
+  check_below: "read the kit check on the run page",
   done: "none: the kit is verified",
   no_kit: "none: no kit (the run page says what happens to the payment)",
   ended: "none: the run ended",
@@ -7418,7 +7522,7 @@ function visibleStep(d: RunData, st: Step): string | null {
  * THE KIT'S STATE, for `runs` and for `run`: one function reads it, so the two never say different things of one run. A row of
  * the list carries less than the run, so what only a run says (its delivery, its two reads) is asked of a run alone.
  */
-type KitNow = "none" | "not_yet" | "held" | "not_for_sale" | "making" | "taken_back" | "shut" | "unconfirmed" | "ready" | "locked" | "clearing" | "unpaid" | "unknown";
+type KitNow = "none" | "not_yet" | "held" | "not_for_sale" | "making" | "taken_back" | "shut" | "unconfirmed" | "ready" | "check" | "locked" | "clearing" | "unpaid" | "unknown";
 function kitNow(d: RunRow | RunData): KitNow {
   const run = "kit" in d ? d : null, access = run ? runAccess.get(run) : undefined;
   if (noKitEnd(d)) return "none";
@@ -7428,8 +7532,9 @@ function kitNow(d: RunRow | RunData): KitNow {
   if (run && kitMaking(run)) return "making";
   if (access?.kitShut === "called_back") return "taken_back";
   if (access?.kitShut || (run && deliveryLocked(run))) return "shut";
+  if (access?.checkNote || (!run && (checkWarning(d) || d.step?.code === "check_below"))) return "check";
   if (access?.pending || (run && reviewResultOnly(run) && coarseReady(run))) return "unconfirmed";
-  if (readyKit(d)) return "ready";
+  if (readyKit(d)) return d.step?.code === "check_below" ? "check" : "ready";
   if (kitComes.has(d)) return "not_yet";
   if (atResult(d) && d.kit_state === "locked" && (!d.step || d.step.code === "done")) return "locked";
   if (d.step?.code === "kit_clearing") return "clearing";
@@ -7439,9 +7544,9 @@ function kitNow(d: RunRow | RunData): KitNow {
   return d.kit_state === "unknown" || (run && (d.kit_state !== "locked" || (!atResult(run) && access?.separateSaleExcluded))) ? "unknown" : "not_yet";
 }
 /** A cell stays short, and says nothing of a kit that is only on its way. */
-const KIT_CELL: Partial<Record<KitNow, string>> = { none: "none", not_for_sale: "not for sale", ready: "ready", locked: "locked", clearing: "clearing", unpaid: "pending", unknown: "unknown" };
+const KIT_CELL: Partial<Record<KitNow, string>> = { none: "none", not_for_sale: "not for sale", ready: "ready", check: "read check", locked: "locked", clearing: "clearing", unpaid: "pending", unknown: "unknown" };
 const KIT_WORDS: Record<Exclude<KitNow, "held">, string> = { none: "none", not_yet: "not ready", not_for_sale: "not for sale", making: "being made", taken_back: "taken back",
-  shut: "access locked. Check it on the run page. Do not pay again.", unconfirmed: "access unconfirmed", ready: "ready", locked: "not ready", clearing: "clearing", unpaid: "access unconfirmed", unknown: "unknown" };
+  shut: "access locked. Check it on the run page. Do not pay again.", unconfirmed: "access unconfirmed", ready: "ready", check: "read check", locked: "not ready", clearing: "clearing", unpaid: "access unconfirmed", unknown: "unknown" };
 
 /** The kit as a word or two: ready, clearing (paid), none on a run that ended, not ready, or unknown. */
 function kitWords(d: RunData): string {
@@ -7478,6 +7583,7 @@ function pullLine(d: RunData, here = true, width?: number): string | null {
   }
   if (d.step?.code === "verify_kit" && d.kit) {
     return [
+      prose(NO_PASS),
       prose(`Use the folder for kit ${d.kit.kit_id} on the Linux machine with the GPUs.`),
       prose(here ? "If you need a copy, download and check it with" : "If you need a copy there, download and check it with") + (width ? "\n" : " ") + personLine(next[0]!),
       prose("Use that exact kit folder for KIT and the approved model folder for MODEL_DIR."),
@@ -7622,7 +7728,7 @@ function runBlock(d: RunData, view = true, here = true, fixed = false, watch?: {
   // Do not merge a stale gain or parity claim into a conflicting live result.
   // Keep the two readings separate in structured output for a subsequent read.
   const measurement = runAccess.get(d)?.measurementReview;
-  const costConflict = runAccess.get(d)?.costConflict;
+  const costConflict = runAccess.get(d)?.costConflict, checkNote = runAccess.get(d)?.checkNote;
   const conflict = !!measurement || (runAccess.get(d)?.pending && resultContradictsKit(d));
   const visibleLive = reportedLive(d);
   const live = conflict && visibleLive ? { ...visibleLive, best: null, target_verdict: null } : visibleLive ?? null;
@@ -7703,8 +7809,7 @@ function runBlock(d: RunData, view = true, here = true, fixed = false, watch?: {
     repeat = report !== "" && report === watch.shown;
     if (repeat && oneJob) oneJob.rows = oneJob.rows.filter(row => !settlement.includes(row));
   }
-  // A step the state or the end's own sentence already says (the order ended, its quote ended, no kit, the kit is
-  // verified, or a result under review, which its marked line says: its held step or its review).
+  // The state already names the pass. Do not repeat it as a next step.
   const quietStep = st !== null && ((ended && (st.code === "ended" || st.code === "quote_ended" || st.code === "no_kit")) || st.code === "done" || st.code === "sale_not_open"
     || (d.state === "measuring" && st.code === "measuring" && !st.until_utc && !whoSuffix(st.who))
     || (review && (st.code === "held" || st.code === "in_review")));
@@ -7730,8 +7835,7 @@ function runBlock(d: RunData, view = true, here = true, fixed = false, watch?: {
     ["settings", invalidSelection ? "Check the recorded settings on the original run." : null],
     ["waiting on", !person && !review && st === null && d.waiting_on && d.waiting_on !== "none" && d.waiting_on !== "unknown" && d.waiting_on !== "payment" ? WAITING_WORDS[d.waiting_on] : null],
     // The Your step block names the action. Keep its deadline here.
-    // A newest verify below RightNow's numbers (check_below) is said beside the pull: the kit is there, and its numbers
-    // here are the person's to read.
+    // A check can need attention even when there was no measurement.
     ["next step", person || (pull && st?.code !== "check_below") || quietStep || step === null ? null : step.replace(/^\s*next step: /, "")],
     [review ? "under review since" : "on hold since", d.held_at ? whenHere(d.held_at) : null],
     [byWord(st?.code), until],
@@ -7766,8 +7870,8 @@ function runBlock(d: RunData, view = true, here = true, fixed = false, watch?: {
     ...(shown === null && gainUnread(d) ? [`  ${gainUnreadSay(d)}`] : []),
     ...takenBackSay(d).map(line => `  ${line}`),
     ...lastLookOf(d).map(line => fitHint(`  ${line}`, 80)),
-    ...(runAccess.get(d)?.kitShut ? [] : offerSuppressed(d) && runAccess.get(d)?.separateSaleExcluded
-      ? ["Kit status is unavailable. Check the original run."] :
+    ...(runAccess.get(d)?.kitShut ? [] : checkNote ? [fitHint(checkNote, 80)]
+      : offerSuppressed(d) && runAccess.get(d)?.separateSaleExcluded ? ["Kit status is unavailable. Check the original run."] :
       runAccess.get(d)?.saleUnread || (offerSuppressed(d) && !measurement && !costConflict && runAccess.get(d)?.omittedResult)
       ? ["Check the run page for kit availability."] : []),
     ...(repeat ? [] : liveLines),
@@ -8113,7 +8217,7 @@ function askedBefore(d: RunData, model: string, here: boolean, stored: OrderData
   const order = orderNow(stored, d);
   return {
     command: "optimize",
-    data: { ...order, already_asked: true, run_state: d.state, ...(pull !== null && next.length > 1 && { next_step: kitStep(next) }) },
+    data: { ...order, already_asked: true, run_state: d.state, ...(pull !== null && next.length > 1 && { next_step: kitStep(d, next, "receipt") }) },
     text: [`View the run at ${d.run_url}`, `${marks().done} A run for ${model} was already asked: ${d.id}. No second run was made.`, runBlock(d, false, here), ...tail].join("\n"),
     ...(person ? { human: payFor(d) } : {}),
     ...(next.length ? { next } : {}),
@@ -8339,7 +8443,7 @@ async function startHandoff(o: {
   again: OrderFlags; refusal: CliError | null; window: ReturnType<typeof startWindow>;
   workspaceId: string | undefined; addressHash: string | undefined;
   /** The GPU that this very command read here. */
-  here?: Gpu | undefined;
+  here?: Gpu | undefined; trial?: boolean;
   checkedHere?: boolean;
 }): Promise<Result> {
   o.io.order = o.startOnly ? "registering" : "checking";
@@ -8575,7 +8679,7 @@ async function startHandoff(o: {
       next_step: "The latest check could not confirm the same Start page, fit and amount. Review the settings in the original workspace. Do not submit again." } };
   }
   const lastNow = async (): Promise<KitLastStart | undefined> => o.spot.runs_on !== "theirs" ? undefined
-    : lastStartOf(PLACE_LIST.get(o.session) ?? await listOnce(o.session, o.sameSignIn, o.io.signal), o.spot, o.ask.candidates[0]!.gpu_kind, o.here, first?.saidHere);
+    : lastStartOf(PLACE_LIST.get(o.session) ?? await listOnce(o.session, o.sameSignIn, o.io.signal), o.spot, o.ask.candidates[0]!.gpu_kind, o.here, first?.saidHere, o.trial);
   // The page asks by the type alone, so it goes on with what the check said of this very GPU. Another word of the list since then is a changed term.
   const heard = o.io.agentOrder?.last, now = heard && await lastNow();
   if (heard && now && now !== heard.listed && now !== heard.told) {
@@ -8960,7 +9064,7 @@ async function startHandoff(o: {
 
 /** What marks a run's progress: its state, its kit's state, who it waits on and since when it is held, its trace, its result's end, grade, rows and yes on identical outputs, its newest kit, its next step, and whether no kit is sold for it. */
 export function progressKey(d: RunData): string {
-  return JSON.stringify([d.state, d.kit_state, d.waiting_on, d.held_at, d.trace?.accepted ?? null, d.trace?.rows ?? null, d.result?.end ?? null, d.result?.grade ?? null, d.result?.rows.map((r) => r.state) ?? null, d.result?.identical_on_tested ?? null, d.kit?.kit_id ?? null, d.kit?.state ?? null, d.step?.code ?? null, d.step?.until_utc ?? null, d.kit_not_taken ?? null, d.buyer_stopped ?? null, d.run_cancelled ?? null, ...(d.question ? [d.question.id] : []), ...(ownMove(d.own_run) !== null ? [ownMove(d.own_run)] : [])]);
+  return JSON.stringify([d.state, d.kit_state, d.kit_check ?? null, d.waiting_on, d.held_at, d.trace?.accepted ?? null, d.trace?.rows ?? null, d.result?.end ?? null, d.result?.grade ?? null, d.result?.rows.map((r) => r.state) ?? null, d.result?.identical_on_tested ?? null, d.kit?.kit_id ?? null, d.kit?.state ?? null, d.step?.code ?? null, d.step?.until_utc ?? null, d.kit_not_taken ?? null, d.buyer_stopped ?? null, d.run_cancelled ?? null, ...(d.question ? [d.question.id] : []), ...(ownMove(d.own_run) !== null ? [ownMove(d.own_run)] : [])]);
 }
 
 /**
@@ -9762,18 +9866,25 @@ export function outcomeOf(w: Waited): Exclude<Outcome, "stopped"> {
   return "timeout";
 }
 
-/** How a wait that is over ended, as a person reads it after "Done after 5 s:" or "Ended after 5 s:". */
-const OUTCOME_TEXT: Readonly<Record<"kit_ready" | "verified", string>> = {
-  kit_ready: "the kit is ready.",
-  verified: "the kit is verified.",
-};
+function kitOutcomeText(d: RunData, outcome: "kit_ready" | "verified"): string {
+  if (d.step?.code === "check_below") return READ_CHECK;
+  if (outcome === "verified") return "the kit is verified.";
+  return d.step?.code === "verify_kit" ? NO_PASS : "the kit is ready.";
+}
 
 /** The two steps of an agent at such an end. The kit's own command stands in `next`, and it is the person who wants it or not. */
-const KIT_STEP = "Tell the person data.say word for word and show them the result. Ask before you go on with the kit: after a yes, run next.";
+const KIT_STEP = "Ask before you go on with the kit: after a yes, run next.";
 /** One question for both choices. Only deploy needs the machine with the GPUs. */
-const KIT_TWO_WAYS = "Tell the person data.say word for word and show them the result. Then ask once which of the two in next they want, and run only that one. The first is for the machine with the GPUs. It downloads and checks the kit with deploy. If they type it there themselves, give them the short line, rightnow deploy RUN with this run's ID: the long one is yours. The second is kit pull for download only. It starts nothing and shows any lines for their program (data.after_check).";
+const KIT_TWO_WAYS = "Then ask once which of the two in next they want, and run only that one. The first is for the machine with the GPUs. It downloads and checks the kit with deploy. If they type it themselves, keep every option from next, including --expect-kit, --no-send and any workspace or file checks. The second is kit pull for download only. It starts nothing and shows any lines for their program (data.after_check).";
 const PLAN_HERE = "It fetches the kit here, starts nothing and shows any lines for your program.";
-const kitStep = (next: readonly Next[]): string => next[1]?.tool === "rightnow_kit_pull" ? KIT_TWO_WAYS : KIT_STEP;
+function kitStep(d: RunData, next: readonly Next[], source: "run" | "receipt" = "run"): string {
+  const options = next[1]?.tool === "rightnow_kit_pull" ? KIT_TWO_WAYS : KIT_STEP;
+  // A repeated order receipt has no data.say.
+  const copy = d.step?.code === "verify_kit";
+  const show = source === "receipt" ? "Show the person the original run at data.run_url."
+    : "Tell the person data.say word for word and show them the result" + (copy ? " and data.run_url." : ".");
+  return [show, options].join(" ");
+}
 const KIT_NO_STEP = "Tell the person data.say word for word and show them the result and data.run_url. Then stop.";
 /** What an agent does after any other end, once its words are said: with a command in `next`, with a check that only the person can name, or nothing. */
 const AGAIN_STEP = "Ask whether they want another run. After a yes, run next: it shows a check, and it orders nothing.";
@@ -9799,9 +9910,11 @@ function endTold(d: RunData, told: ReturnType<typeof reportedRun>, next: readonl
   // Before what keeps the rest of an end back: a kit that we took back is no open question, whatever else is unread beside it.
   if (calledBack(d)) return { say: takenBackSay(d).join(" "), next_step: next.length
     ? "Tell the person data.say word for word and show them the result and data.run_url. Use next only if they ask to read the status again." : KIT_NO_STEP };
+  const check = access?.checkNote;
+  if (check) return { say: check, next_step: KIT_NO_STEP };
   if (underReview(d) || kitOnHold(d) || reviewResultOnly(d) || nothingToWait(d) || awaitingSettlement(d) || access?.measurementReview) return null;
   const outcome = outcomeOf({ data: d, changed: false, previous_state: d.state, waited_s: 0, settled: settled(d) });
-  if (outcome === "kit_ready" || outcome === "verified") return { say: OUTCOME_TEXT[outcome].replace(/^the /, "Your "), next_step: next.length ? kitStep(next) : KIT_NO_STEP };
+  if (outcome === "kit_ready" || outcome === "verified") return { say: kitOutcomeText(d, outcome).replace(/^the /, "Your "), next_step: next.length ? kitStep(d, next) : KIT_NO_STEP };
   if (outcome !== "no_gain" && outcome !== "failed" && outcome !== "ended") return null;
   const kind = endedKind(d), ours = ourEnd(d), money = told.money_note ?? null, first = noGainNext(d), again = whose || next.length > 0;
   const settings = told.live?.agent_work?.settings;
@@ -9956,7 +10069,10 @@ function waitedResult(w: Waited, until = false, shown: { viewed?: boolean; watch
   // A run that ended before a result (withdrawn, stopped, its quote ended) and no gain are ends with an outcome: both end
   // neutral, never under the failed mark, and the end says which.
   const kind = endedKind(w.data);
-  const ending = outcome === "kit_ready" || outcome === "verified" ? `${m.done} Done after ${after}: ${OUTCOME_TEXT[outcome]}`
+  const pullAfter = pullLine(w.data, here);
+  // For a delivered copy the instructions below already say that no check passed.
+  const ending = outcome === "kit_ready" && w.data.step?.code === "verify_kit" && pullAfter ? `${m.done} Done after ${after}.`
+    : outcome === "kit_ready" || outcome === "verified" ? fitHint(`${m.done} Done after ${after}: ${kitOutcomeText(w.data, outcome)}`, 80)
     : kind !== null ? `${m.going} ${ended}: ${endedWord(w.data, kind)}.${itRan}`
     : outcome === "ended" && w.data.kit_not_taken === true ? `${m.going} ${ended}: no kit is sold for this result.${itRan}`
     : outcome !== null && w.data.state === "no_gain" ? `${m.going} ${ended}: ${endHeading(w.data) ?? END_NAMES.no_gain.toLowerCase()}.${itRan}`
@@ -9984,7 +10100,6 @@ function waitedResult(w: Waited, until = false, shown: { viewed?: boolean; watch
         ? [`${runMark(w.data, m)} Nothing left to wait for on RightNow's side.`]
         : [`${m.going} Did not move in ${after}. ${WAIT_ENDED}`, ...waitAgainLine];
   const pageAgain = shown.watched && over ? [`View the run at ${w.data.run_url}`] : [];
-  const pullAfter = pullLine(w.data, here);
   // An unpaid kit moves only once the person pays on the run's page: the agent shows them that page, then waits again.
   return {
     command: "run",
@@ -11385,7 +11500,7 @@ export const REMOTE_COMMANDS: Command[] = [
             "start-attempt": prepared.attempt, "payment-shown": paid, wait: true }) : undefined;
         const resume = (paid: true | undefined) => { const step = plain(paid); return step && watch ? startWatch(step) : step; };
         const paymentShown = bool(p, "payment-shown");
-        return watchReads(registered, () => startHandoff({ session, io, spot, model, body, ask, again, workspaceId, addressHash, sameSignIn, here: READ_HERE.get(p), refusal: null,
+        return watchReads(registered, () => startHandoff({ session, io, spot, model, body, ask, again, workspaceId, addressHash, sameSignIn, here: READ_HERE.get(p), trial: TRIAL_HERE.has(p), refusal: null,
           window, attempt: prepared.attempt, startOnly: prepared.startOnly, checkedHere: prepared.checkedHere, prepared: prepared.prepared, resumeRead: resume(paymentShown || undefined), resumePaid: resume(true), paymentShown, watch }));
       }
       if (io.agentOrder) throw usage("Preparation cannot submit an order.");
@@ -11428,7 +11543,7 @@ export const REMOTE_COMMANDS: Command[] = [
         if (e instanceof CliError && explained(e.data)) throw e;
         // RightNow starts runs on the Start page (2.6.17): nothing was stored, and the person gets that page filled in.
         if (!again.revision && e instanceof CliError && e.code === "start_open") {
-          return startHandoff({ session, io, spot, model, body, ask, again, workspaceId, addressHash, sameSignIn, here: READ_HERE.get(p), refusal: e, window });
+          return startHandoff({ session, io, spot, model, body, ask, again, workspaceId, addressHash, sameSignIn, here: READ_HERE.get(p), trial: TRIAL_HERE.has(p), refusal: e, window });
         }
         if (e instanceof CliError && e.code === "target_not_taken") throw checkedError(withoutTarget(RECORD.folder(body) ?? model, again, io), checkedOf(e.data));
         throw closedFor(e, again.revision);
@@ -11507,8 +11622,8 @@ export const REMOTE_COMMANDS: Command[] = [
             access?.separateSaleExcluded ? "Kit status is unavailable. Check the original run." : "Confirm the target and load on the original run.";
           return { command: "optimize", exit: "refused",
             data: { id: order.id, ...requested, run_state: now.state, review_required: true, start_review: review,
-              ...(measurement && { measurement_review: measurement }) },
-            text: [runNotice(review), confirm + " Do not submit again.", "View the run at " + now.run_url].join("\n"),
+              ...(measurement && { measurement_review: measurement }), ...(access?.checkNote && { next_step: access.checkNote }) },
+            text: [runNotice(review), access?.checkNote, confirm + " Do not submit again.", "View the run at " + now.run_url].filter(Boolean).join("\n"),
             next: [reviewRead()] };
         }
         const stale = !unpaid(now) && OWNER_PRESSES.includes(order.step?.code ?? "");
@@ -12037,7 +12152,7 @@ export const REMOTE_COMMANDS: Command[] = [
       const byTheirPage = own && theirs && !arrived && !noRun && !closed && openPlace?.where === "theirs";
       const payersOwn = !byPlace && closed && read.start_stop === "payer_only" && payersPage();
       const toPay = eligible || byTheirPage || !!keeps || !!pay || !!payerWaits || payersOwn;
-      const last = toPay && !noRun && ask.candidates.length === 1 ? lastStartOf(catalog, startSpot, ask.candidates[0]!.gpu_kind, local, saidHere) : undefined;
+      const last = toPay && !noRun && ask.candidates.length === 1 ? lastStartOf(catalog, startSpot, ask.candidates[0]!.gpu_kind, local, saidHere, TRIAL_HERE.has(p)) : undefined;
       if (last) c.last_start = last;
       const firstThere = !!r.weRent && last !== "theirs" && (saidHere ? saidHere !== "theirs" : !(local && catalog?.firstHere));
       // An answer that ends before the money sentence below hands an agent these words alone.
@@ -12090,9 +12205,9 @@ export const REMOTE_COMMANDS: Command[] = [
       const folder = RECORD.folder(body);
       const lend = byTheirPage ? folder ? folderLine(spot, model, some?.choose ? gpuForm(some.choose) : some?.gpus) : lendLine(spot, some?.choose ? gpuForm(some.choose) : some?.gpus, model, revision ?? read.model_revision) : null;
       if (lend !== null && places) {
-        const memoryDiffers = !!catalog && !!local && onNoList(catalog, gpuHere(catalog, local), local) === "memory";
-        const answer = ownCardAnswer({ ...c, ...facts, ...(here.own && { own_sizes_most: here.own, ...(saidSizes && { sizes: saidSizes }) }) }, places, { rule, rules: rules ?? undefined, model, card: card!, count: ask.candidates[0]!.gpu_count ?? 1, spot: startSpot, target: ask.target, usual: kept["usual-load"], ...(here.most && { most: here.most }), ...(here.own && { own: here.own }), ...((texts => texts !== undefined && { texts })(takesText(r.body))), half: halfOpen, recorded: RECORD.took(body), ...(body.sizes ? { sizes: body.sizes as Size[] } : {}), again, io, head: [machineLine, workspaceLine, requestLine(revision)], connect: lend, body, some, already, stop: stopFirst(some?.gpus) }, memoryDiffers);
-        if (io.agentOrder?.described && typeof openPlace?.at_most_cents === "number") io.agentOrder.plainPage = { ...(memoryDiffers && { otherMemory: true as const }), at_most_cents: openPlace.at_most_cents, count: ask.candidates[0]!.gpu_count ?? 1, kind: ask.candidates[0]!.gpu_kind, link: String((answer.data as { start_url: string }).start_url), card: card!, connect: lend, ...(some?.gpus && { gpus: some.gpus }), ...(revision && { revision }), ...(kitPayment(r.body) && { kit: kitPayment(r.body) }), fixed: fixedPart(r.body?.fixed_share, r.body?.no_fixed_part), until: priceUntil(read, r.body) };
+        const memoryDiffers = !TRIAL_HERE.has(p) && !!catalog && !!local && onNoList(catalog, gpuHere(catalog, local), local) === "memory";
+        const answer = ownCardAnswer({ ...c, ...facts, ...(here.own && { own_sizes_most: here.own, ...(saidSizes && { sizes: saidSizes }) }) }, places, { rule, rules: rules ?? undefined, model, card: card!, count: ask.candidates[0]!.gpu_count ?? 1, spot: startSpot, target: ask.target, usual: kept["usual-load"], ...(here.most && { most: here.most }), ...(here.own && { own: here.own }), ...((texts => texts !== undefined && { texts })(takesText(r.body))), half: halfOpen, recorded: RECORD.took(body), ...(body.sizes ? { sizes: body.sizes as Size[] } : {}), again, io, head: [machineLine, workspaceLine, requestLine(revision)], connect: lend, body, some, already, stop: stopFirst(some?.gpus) }, memoryDiffers, TRIAL_HERE.has(p));
+        if (io.agentOrder?.described && typeof openPlace?.at_most_cents === "number") io.agentOrder.plainPage = { ...(TRIAL_HERE.has(p) && { trial: true as const }), ...(memoryDiffers && { otherMemory: true as const }), at_most_cents: openPlace.at_most_cents, count: ask.candidates[0]!.gpu_count ?? 1, kind: ask.candidates[0]!.gpu_kind, link: String((answer.data as { start_url: string }).start_url), card: card!, connect: lend, ...(some?.gpus && { gpus: some.gpus }), ...(revision && { revision }), ...(kitPayment(r.body) && { kit: kitPayment(r.body) }), fixed: fixedPart(r.body?.fixed_share, r.body?.no_fixed_part), until: priceUntil(read, r.body) };
         return answer;
       }
       // One word of RightNow's covers an engine too. Where the reason is not the GPU type, or may not be, no answer names it alone.

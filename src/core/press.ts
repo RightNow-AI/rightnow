@@ -20,10 +20,12 @@ export interface PressDeps {
   /** A clock that nobody sets, in milliseconds. */
   now?(): number;
 }
+/** A terminal can also supply its own counter to the questions it hosts. */
+export type PressCounter = (() => boolean) & { reset?(): void };
 /** The call for one press. True: it counts, and what works here ends. */
-export function pressCounts({ paid, says, now = () => performance.now() }: PressDeps): () => boolean {
+export function pressCounts({ paid, says, now = () => performance.now() }: PressDeps) {
   let first: number | null = null;
-  return () => {
+  const count = () => {
     if (!paid()) return true;
     const at = now();
     if (first !== null && at - first <= AGAIN_MS) return true;
@@ -32,6 +34,7 @@ export function pressCounts({ paid, says, now = () => performance.now() }: Press
     try { says(); } catch { /* the next press counts all the same */ }
     return false;
   };
+  return Object.assign(count, { reset() { first = null; } });
 }
 
 /**
