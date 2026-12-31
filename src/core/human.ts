@@ -474,17 +474,24 @@ function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, 
       status || !["check", "runs", "run", "logs"].includes(words[0]!) ? keep : "Then run the same command again.",
     ].join("\n");
     const asked = signIn(!read, pin);
-    return Object.assign(new CliError(e.code, e.message, e.exit, `${hint} ${check}`, {
+    return computerFirst(Object.assign(new CliError(e.code, e.message, e.exit, `${hint} ${check}`, {
       data: { ...e.data, ...(log && { id: log.id, next: log.next }), requested_workspace: { id: original, ...(pin && { slug: pin }) } },
       human: { ...asked, say: `Sign in to workspace ${named}. ${asked.say}${status ? " " + keep : ""}` },
-    }), { person: log && terminal ? person + "\nOnly after confirming the same account and workspace, resume here.\n" + log.line : person });
+    }), { person: log && terminal ? person + "\nOnly after confirming the same account and workspace, resume here.\n" + log.line : person }));
   }
   const again = new CliError(e.code, e.message, e.exit, hint, {
     data: e.data,
     human: signIn(!read, pin),
     next: namedRead ? undefined : [nextStep(["login"], null, { request: read ? undefined : true, workspace: pin })],
   });
-  return signedOut(again, e, login);
+  return computerFirst(signedOut(again, e, login));
+}
+
+/** The check's own no for this very computer (data.this_computer) stands before the way to sign in: at a terminal, and in what an agent shows. */
+function computerFirst<E extends CliError & { person?: unknown }>(e: E): E {
+  const no = (e.data?.this_computer as { says?: unknown } | undefined)?.says, way = /^(Not signed in\.) (Run: .+)$/.exec(e.title ?? "");
+  return typeof no !== "string" || !no || !e.human ? e : Object.assign(e, { ...(way && { title: way[1] }),
+    person: [no, way?.[2], e.person].filter(Boolean).join("\n"), human: { ...e.human, say: `${no} ${e.human.say}` } });
 }
 
 /**

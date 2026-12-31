@@ -12,7 +12,20 @@ import { reached } from "./stderr.ts";
  * too, where the question says so ([Y/n]) and a yes commits to nothing. null is Ctrl-C at the question, which is no answer.
  */
 export const answeredYes = (question: string, signal?: AbortSignal, enter = false, at?: Keyboard, press?: QuestionPress): Promise<boolean | null> =>
-  answered(question, a => (enter && a.trim() === "") || /^\s*y(?:es)?\s*$/i.test(a), signal, at, press);
+  answered(question, a => (enter && a.trim() === "") || YES(a), signal, at, press);
+const YES = (a: string): boolean => /^\s*y(?:es)?\s*$/i.test(a);
+/** Nobody reads a question in this time. A yes that comes sooner was meant for something else. */
+const READING_MS = 1_500;
+export const TOO_SOON = "That yes came before the question could be read, so it does not count.\nTake a moment, then answer again.";
+/** The same for a yes that lends this computer or orders something: it counts once the question could be read. One before that is not taken, and the question stands again. Every other answer counts at once. */
+export async function answeredYesRead(question: string, signal?: AbortSignal, at?: Keyboard, press?: QuestionPress, now: () => number = () => performance.now()): Promise<boolean | null> {
+  for (;;) {
+    let stood = Infinity;
+    const answer = await answered(question, YES, signal, at, press, () => { stood = now(); });
+    if (answer !== true || now() - stood >= READING_MS) return answer;
+    (at?.output ?? process.stderr).write(`${TOO_SOON}\n`);
+  }
+}
 /** The same where only `words` are a yes. The question shows them, and they are new each time: an answer written before it is none. */
 export const answeredWith = (question: string, words: string, signal?: AbortSignal): Promise<boolean | null> => answered(question, a => a.trim() === words, signal);
 
@@ -20,20 +33,22 @@ export const answeredWith = (question: string, words: string, signal?: AbortSign
 export interface Keyboard { input: NodeJS.ReadableStream; output: NodeJS.WritableStream }
 
 interface QuestionPress { counts(): boolean; paid(): boolean; answered(): void; gone(): void }
-async function answered(question: string, yes: (answer: string) => boolean, signal?: AbortSignal, at?: Keyboard, press?: QuestionPress): Promise<boolean | null> {
-  const answer = await questionLine(question, signal, at, press);
+async function answered(question: string, yes: (answer: string) => boolean, signal?: AbortSignal, at?: Keyboard, press?: QuestionPress, stands?: () => void): Promise<boolean | null> {
+  const answer = await questionLine(question, signal, at, press, stands);
   return answer === null ? null : answer !== undefined && yes(answer);
 }
 
+/** For a reader that shows its question once more. `show`: from here on no key counts until those words stand too. `stands`: they do. */
+export interface Again { show(): void; stands(): boolean }
 /** Draw the question straight away, with the keyboard to itself. Only pass keys to its reader once
  * every write, including the last prompt, has finished. A partial line typed earlier stays outside too. */
-export async function afterQuestion<T>(ask: (keys: NodeJS.ReadableStream) => Promise<T>, signal?: AbortSignal,
-  { input, output }: Keyboard = { input: process.stdin, output: process.stderr }, press?: QuestionPress): Promise<T | null | undefined> {
+export async function afterQuestion<T>(ask: (keys: NodeJS.ReadableStream, again: Again) => Promise<T>, signal?: AbortSignal,
+  { input, output }: Keyboard = { input: process.stdin, output: process.stderr }, press?: QuestionPress, stands?: () => void): Promise<T | null | undefined> {
   if (signal?.aborted) return null;
   return await alone(async () => {
     const tty = input as NodeJS.ReadStream, keys = new PassThrough();
     const ended = Promise.withResolvers<null | undefined>();
-    let ready = false, raw = false, gone = false;
+    let ready = false, raw = false, gone = false, plain = false, told = false, shown = 0;
     const stop = () => ended.resolve(null), closed = () => { gone = true; ended.resolve(undefined); };
     // Ending a stream can close its reader after the next question already owns the terminal.
     const mode = (on: boolean) => {
@@ -58,21 +73,30 @@ export async function afterQuestion<T>(ask: (keys: NodeJS.ReadableStream) => Pro
       input.on("data", forward);
       input.resume();
       input.read();
-      let answer!: Promise<T>;
-      atOnce(() => { answer = ask(keys); });
-      // Even a plain numbered menu must discard a partial line while its last write waits.
-      const plain = tty.isTTY && !raw;
-      if (plain) mode(true);
-      const visible = (ok: boolean) => {
-        if (plain) mode(false);
-        if (ok) ready = true;
-        else closed();
+      const show = () => {
+        const mine = ++shown;
+        ready = false;
+        if (plain) mode(true);
+        const visible = (ok: boolean) => {
+          if (mine !== shown) return;
+          if (plain) mode(false);
+          if (!ok) return closed();
+          ready = true;
+          if (!told) stands?.();
+          told = true;
+        };
+        if (output === process.stderr) void reached().then(visible);
+        else if (output instanceof Writable && output.writableLength === 0) visible(!output.errored);
+        else output.write("", error => visible(!error));
       };
-      if (output === process.stderr) void reached().then(visible);
-      else if (output instanceof Writable && output.writableLength === 0) visible(!output.errored);
-      else output.write("", error => visible(!error));
+      let answer!: Promise<T>;
+      atOnce(() => { answer = ask(keys, { show, stands: () => ready }); });
+      // Even a plain numbered menu must discard a partial line while its last write waits.
+      plain = tty.isTTY === true && !raw;
+      show();
       return await Promise.race([answer, ended.promise]);
     } finally {
+      shown = NaN;
       signal?.removeEventListener("abort", stop);
       input.off("data", forward).off("error", closed).off("end", closed).off("close", closed);
       output.off("error", closed).off("close", closed);
@@ -84,9 +108,10 @@ export async function afterQuestion<T>(ask: (keys: NodeJS.ReadableStream) => Pro
 }
 
 /** An empty line is Enter. Ctrl-C or cancellation is null. A closed terminal is neither. */
-export async function questionLine(question: string, signal?: AbortSignal, at?: Keyboard, press?: QuestionPress): Promise<string | null | undefined> {
+/** `stands`: every word of it has reached the terminal, and from here on an answer is taken. */
+export async function questionLine(question: string, signal?: AbortSignal, at?: Keyboard, press?: QuestionPress, stands?: () => void): Promise<string | null | undefined> {
   const output = at?.output ?? process.stderr;
-  const answer = await afterQuestion(input => new Promise<string | null | undefined>(done => {
+  const answer = await afterQuestion((input, again) => new Promise<string | null | undefined>(done => {
     const line = createInterface({ input, output, terminal: true, historySize: 0 });
     line.on("error", () => line.close());
     line.on("close", () => done(undefined));
@@ -96,9 +121,16 @@ export async function questionLine(question: string, signal?: AbortSignal, at?: 
       // One press warns during a paid run. Discard any part of the answer and ask again.
       for (const name of ["e", "u"]) line.write(null as unknown as string, { ctrl: true, name });
       line.prompt();
+      again.show();
     });
-    line.question(question, value => { done(value); line.close(); });
-  }), signal, at, press);
+    const asks = () => line.question(question, value => {
+      // It came in one piece with that Ctrl-C, before the question stood again.
+      if (!again.stands()) { asks(); return again.show(); }
+      done(value);
+      line.close();
+    });
+    asks();
+  }), signal, at, press, stands);
   if (!signal?.aborted) {
     if (answer === undefined) press?.gone();
     else if (answer !== null) press?.answered();
@@ -193,13 +225,16 @@ export async function typedLine(input: NodeJS.ReadableStream = process.stdin, ou
 /**
  * Enter, while a line below draws itself: true for Enter, null for Ctrl-C, false where nothing can be typed any more. No key is
  * echoed, neither before Enter nor after it, since each one would break that line in two. The keys come back when `signal` ends.
+ * `stands`: the words that say what Enter does are on the screen. Before that no Enter counts, and Ctrl-C does.
  */
-export async function quietEnter(signal: AbortSignal, input: NodeJS.ReadableStream = process.stdin, stop: () => void = () => pressed(input)): Promise<boolean | null> {
+export async function quietEnter(signal: AbortSignal, input: NodeJS.ReadableStream = process.stdin, stop: () => void = () => pressed(input), stands: Promise<boolean> = reached()): Promise<boolean | null> {
   if (signal.aborted) return null;
+  let shown = false;
+  void stands.then(ok => { shown = ok; });
   return await new Promise<boolean | null>((done) => {
     let entered = false;
     const back = muted(input, rl => {
-      rl.on("line", () => { entered = true; done(true); });
+      rl.on("line", () => { if (shown) { entered = true; done(true); } });
       // While the keys are read here no signal comes from them, so a Ctrl-C after Enter is handed on as one.
       rl.on("SIGINT", () => { if (entered) stop(); else done(null); });
     }, () => done(false));

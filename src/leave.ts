@@ -72,7 +72,7 @@ export interface LeaveDeps {
   out?: (env: Env) => ReturnType<typeof signOut>;
 }
 
-type What = "offer" | "python" | "agent" | "sign_in" | "profiles" | "notes" | "settings" | "cache" | "kit" | "program" | "shell_line";
+type What = "offer" | "python" | "agent" | "sign_in" | "profiles" | "notes" | "settings" | "cache" | "kit" | "program" | "shell_line" | "program_files";
 type StayWhat = What | "kits" | "kit_cache" | "models" | "record" | "token" | "project_skill" | "runs" | "other";
 type Why = KitWhy | "only_by_its_word" | "kits_use_it" | "not_told" | "others_use_it" | "kept_by_setup" | "yours" | "goes_on" | "its_own_tool" | "after_this" | "not_used" | "ends_the_sign_in" | "not_ended_there" | "not_removed" | "with_the_program" | "not_this_one";
 interface Goes { what: What; says: string; path?: string; bytes?: number; at_least?: true; how?: string }
@@ -389,6 +389,7 @@ async function look(io: Io, env: Env, sys: SetupSystem, d: LeaveDeps, withKits: 
   for (const f of reports) if (files(f).length) goes.push({ what: "cache", says: "Local fault reports from rightnow", path: f.dir });
   const notes = own && here ? own.notesHere(env) : null;
   if (own && here && notes?.ours) goes.push({ what: "notes", says: own.SAYS.notes, path: here.root });
+  if (notes?.cases) goes.push({ what: "program_files", ...notes.cases });
 
   // One of our folders in another one of ours is no stranger there.
   const inner = [...homes, ...prepared].filter(f => stat(f.dir)?.isDirectory()).map(f => f.dir);
@@ -590,8 +591,16 @@ async function take(s: Seen, io: Io, env: Env, sys: SetupSystem, d: LeaveDeps): 
   // The sign-in's own folder is empty by now, and goes before the one around it.
   for (const f of [...prepared, ...(mine ? homes : []), ...(s.resumes ? [s.resumes] : []), ...caches(cacheRoot(env)), faults(faultFolder(env))]) wipe(f);
   if (s.own && s.here) {
+    const cases = of("program_files")[0];
+    if (cases) {
+      if (await s.own.clearPrograms(s.here.root)) {
+        if (cases.path && stat(cases.path)) stays.push({ ...cases, why: "yours", says: "Local program copies you chose to keep", how: "Delete the copies when you no longer need them." });
+        else gone.push(cases);
+      }
+      else leave("program_files", cases.says, "not_removed", "End the program check and try again.", cases.path);
+    }
     const notes = s.own.clearNotes(env);
-    others.push(...notes.left);
+    others.push(...notes.left.filter(path => path !== cases?.path));
     for (const path of notes.stuck) leave("notes", "A note from rightnow", "not_removed", "It could not be deleted. Delete it yourself.", path);
     if (!notes.stuck.length) done("notes");
     for (const at of [s.here.python, dirname(s.here.root)]) try { removeEmpty(at); } catch { /* it still holds something, or it is a link to where the person moved it */ }

@@ -3,7 +3,7 @@ import { Writable } from "node:stream";
 import { clipFrame, motionOn, STDERR, type LiveTerminal } from "./live.ts";
 import { commandLine, personsScreen, typedBin, type Io } from "./output.ts";
 import { boldLine, colourOn, dimLine } from "./style.ts";
-import { inFront } from "./yes.ts";
+import { inFront, type Again } from "./yes.ts";
 
 /** Every word that a list says by itself. */
 const SAYS = {
@@ -33,6 +33,8 @@ export interface PickList {
   late?: Promise<unknown>;
   signal?: AbortSignal | undefined;
   env?: Record<string, string | undefined>; input?: NodeJS.ReadableStream; term?: LiveTerminal;
+  /** Where the keys wait for the screen (afterQuestion): a question that is shown again is waited for again. */
+  again?: Again;
   /** How long nobody presses a key before the list leaves by itself. */
   idleMs?: number;
   /** How long after it came up no key counts. */
@@ -91,11 +93,13 @@ export async function pick(io: Io, o: PickList): Promise<Picked> {
     say(...above(true), "", ...title, "", ...rows.flatMap((r, i) => whole(r, `${i + 1} `)), "");
     const rl = createInterface({ input, terminal: false }), ask = (): void => { if (!over) term.write(SAYS.number); };
     rl.on("line", said => {
+      // It came in one piece with a number that was none, before the question stood again.
+      if (o.again?.stands() === false) return;
       const n = Number(said);
       awake();
       if (said.trim() === "") end("left");
       else if (Number.isInteger(n) && n >= 1 && n <= rows.length) end(n - 1);
-      else ask();
+      else { ask(); o.again?.show(); }
     });
     rl.on("close", () => end("unanswered"));
     ask();

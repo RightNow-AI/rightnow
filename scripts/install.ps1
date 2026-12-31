@@ -33,11 +33,11 @@
 # OPTIONS. `irm | iex` cannot take parameters. Set an environment variable
 # first or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.43'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.43
+#   $env:RIGHTNOW_VERSION = '2.6.44'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.44
 #   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Connect -ConnectArgs @('--hours', '4')
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.43" or "v2.6.43".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.44" or "v2.6.44".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -230,7 +230,7 @@ Remove-Variable rightnowOptionError
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.43'
+	$MIN_RELEASE = '2.6.44'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -926,14 +926,14 @@ Remove-Variable rightnowOptionError
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.43'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.44'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,20})?$') {
 				# What came is never shown: it is not signed, and it can be a page of something in between.
 				if (-not $Version) { Fail 'could not work out the newest release. Nothing has been installed.' @($BLOCKED_HINT, $OTHER_WAY_HINT) }
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.43.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.44.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {

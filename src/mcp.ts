@@ -878,7 +878,8 @@ export const readTools = (): Command[] => COMMANDS.filter((c) => !c.shellOnly &&
  * GPUs: it downloads and checks, starts nothing, and its answer has the lines for the person's program. A host pays for each tool of a list in every session, so `rightnow mcp`
  * lists these alone.
  */
-const WAY: ReadonlySet<string> = new Set(["version", "guide", "catalog", "doctor", "brief", "check", "login", "whoami", "prepare", "optimize", "run", "runs", "deploy", "kit_pull", "kit_verify"].map(t => "rightnow_" + t));
+const WAY: ReadonlySet<string> = new Set(["version", "guide", "catalog", "doctor", "brief", "check", "login", "whoami", "prepare", "optimize", "run", "runs", "deploy", "kit_pull", "kit_verify",
+  ...(COMMANDS.some(c => c.words[0] === "program") ? ["program"] : [])].map(t => "rightnow_" + t));
 /** What `rightnow mcp` serves, by identity: it lists the tools of the way, and any other that only reads still answers. */
 export const WAY_LIST: readonly Command[] = COMMANDS.filter(c => WAY.has(toolName(c)));
 /** The tools that a registry shows its host, where it answers to more than it lists. */
@@ -899,7 +900,7 @@ function notListed(c: Command, args: unknown): CliError {
   let argv = [...c.words, "--help"];
   try {
     const given = argvOf(c, args as Record<string, unknown>), only = toolParams(c).filter(p => !c.params.includes(p));
-    if (!only.some(p => Object.hasOwn(args as object, argName(p)))) argv = [...given, "--json"];
+    if (!c.localOnly && !only.some(p => Object.hasOwn(args as object, argName(p)))) argv = [...given, "--json"];
   } catch { /* The arguments fit no line. */ }
   return new CliError("tool_not_listed", "This tool can change, send or cost something, and this server does not list it. Your host may not have asked the person first, so nothing was started.", "refused",
     `Ask the person first. With their yes, start this server as rightnow mcp --all, which lists it, or run this line in a shell: ${nextLine({ argv: ["rightnow", ...argv], tool: null, arguments: {} }, true)}`);
@@ -1238,7 +1239,7 @@ function typedStep(step: unknown, shown?: Shown): unknown {
  * A call that only reads, or a check: it creates no order and starts no run, so nobody is owed its end once the input is
  * closed. A check still needs a yes before it shares anything.
  */
-const endsWithInput = (cmd: Command): boolean => readsOnly(cmd) || toolName(cmd) === "rightnow_check" || toolName(cmd) === "rightnow_prepare";
+const endsWithInput = (cmd: Command): boolean => cmd.localOnly === true || readsOnly(cmd) || toolName(cmd) === "rightnow_check" || toolName(cmd) === "rightnow_prepare";
 
 /** The answer of a read or a check that the end of the input stopped: a host that closes its end first and then reads gets one for each call. */
 const inputEnded = (cmd: Command, shown: Shown): Json => toolResult(errorBody(cmd.words.join(" "), new CliError("call_cancelled",
@@ -1270,7 +1271,7 @@ export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {
     flags = parsed.flags;
     // Profile selection belongs to the parent shell. Restricted planning
     // cannot read the profile store, even when the parent named one.
-    const profile = command === "check" && cmd.sendsOut === false ? undefined : applyProfile(parsed, cmd, process.env, true);
+    const profile = cmd.localOnly || (command === "check" && cmd.sendsOut === false) ? undefined : applyProfile(parsed, cmd, process.env, true);
     const pin = parsed.flags.get("workspace");
     workspace = typeof pin === "string" ? pin : undefined;
     // The wait cap comes from code alone (waitCapOf): a tool's arguments become flags (argvOf), never a field of io.
@@ -1305,6 +1306,7 @@ export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {
     return answer(resultBody(await byDeadline(end, () => saysWhenSlow(command, parsed, io, () => runWithProfile(profile, io, () => cmd.run(parsed, io), parsed)), stop), true), false);
   } catch (e) {
     // Keep the call’s workspace when asking the person to sign in.
+    if (cmd.localOnly) return answer(errorBody(command, describeUnexpected(e), { retry: false }), true);
     const err = await withSide(describeUnexpected(e), { signal: ctx.signal });
     if (ctx.faults) await faultLog.record(command, e, err, { entry: "mcp", json: true, out: () => {}, err: toStderr });
     const named = command === "guide" && err.code === "usage"

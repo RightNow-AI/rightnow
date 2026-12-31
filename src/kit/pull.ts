@@ -16,6 +16,7 @@ import { liveLine, motionOn, STDERR, type LiveLine, type LiveTerminal, type Tick
 import { GB } from "../core/size.ts";
 import { marks } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
+import { deviceLabel, halfNamed, withoutLine, writtenAlike } from "../gpu-spelling.ts";
 import { besideRenewal } from "../renew.ts";
 import { authed, isKitKey, type Session } from "../auth/session.ts";
 import { ownerOnlyFolder, ownerOnlyProfilePath, withOneUser } from "../auth/store.ts";
@@ -59,11 +60,15 @@ export function shareLines(kitDir: string): string[] {
  * `kind` (as --gpu names it: b200, h100, a100-80gb, mi355x)? The rule --gpu here reads a device's name by: every part of
  * the kind (a100-80gb reads a100 and 80gb) is a whole word of the name, case aside. A kind is never a part of a word: b20
  * is not b200, and b200 is not gb200. What the name adds (a maker, a memory size, a form) does not count against it.
+ * A kind that is typed as one word (rtx4090) is held against the same name by the spellings that --gpu takes.
  */
 export function gpuNamed(name: string, kind: string): boolean {
   const words = new Set(name.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w !== ""));
   const parts = kind.toLowerCase().split(/[_-]+/).filter((w) => w !== "");
-  return parts.length > 0 && parts.every((w) => words.has(w));
+  if (parts.length > 0 && parts.every((w) => words.has(w))) return true;
+  const label = deviceLabel(name).replaceAll("_", "-"), asked = kind.trim().toLowerCase();
+  return label !== "" && asked !== "" && !halfNamed(asked) &&
+    writtenAlike(asked, [name, label, ...withoutLine(label.replace(/-gpu$/, "")).slice(0, 1)]).length > 0;
 }
 
 /** A download's size as a person reads it: kB under a megabyte, then MB, then GB, one decimal. */
@@ -1216,7 +1221,8 @@ export async function pullKit(o: PullOptions): Promise<Pulled> {
       const flags = typedHere(), named = o.dir !== "." || flags?.has("dir");
       // In one's own home and without a word on the folder nobody else is meant to read it, so nothing is said.
       const forOthers = named || (o.owner ?? SELF).uid === 0 || relative(homedir(), pulled.kit_dir).startsWith("..");
-      if (forOthers && ownerOnlyProfilePath(pulled.kit_dir, true)) {
+      // The pull has closed its folder by now, whatever its owner's own bits are.
+      if (forOthers && (process.platform === "win32" ? ownerOnlyProfilePath(pulled.kit_dir, true) : shareLines(pulled.kit_dir).length > 0)) {
         const line = nextStep(["kit", "pull"], { name: "id", value: o.id }, {
           dir: "SHARED_DIR", gpu: o.gpu, "expect-kit": o.expectKit, refresh: flags?.has("refresh") || undefined,
           ...(o.post ? { post: true } : { "no-send": true }), shared: true,

@@ -8,7 +8,7 @@ import { KIT_IN_PRICE, NO_KIT_LINES, usd, type KitPayment } from "./core/money.t
 import type { Next } from "./core/output.ts";
 import { diskShort, diskShortSay, type DiskShort } from "./disk.ts";
 import { whenHere } from "./core/clock.ts";
-import { halfNamed, sized, typedKind, type ListedGpu } from "./gpu-spelling.ts";
+import { factsWords, halfNamed, sized, typedKind, type ListedGpu } from "./gpu-spelling.ts";
 import { countWords, insteadFor, insteadWords, readInstead } from "./offer.ts";
 import { GATED } from "./signature.ts";
 import { clauseOf, exactFact, exactStep, MODEL_STEP, type WhyExact } from "./why-exact.ts";
@@ -479,7 +479,7 @@ export type KitFitCandidate = { gpu_kind: string | null; level?: string; not_yet
 export function kitFitWords(cands: readonly KitFitCandidate[] | null): string {
   const runs = (cands ?? []).filter((c) => c.level !== "not_yet" && (c.not_yet ?? null) === null);
   const kinds = [...new Set(runs.map((c) => c.gpu_kind).filter((k): k is string => k !== null))];
-  const gpus = kinds.length === 1 ? `${gpuName(kinds[0]!)} GPUs` : kinds.length > 1 ? "the GPU type you start with" : "the GPU type of this run";
+  const gpus = kinds.length === 1 && !unlisted(kinds[0]!) ? `${gpuName(kinds[0]!)} GPUs` : kinds.length > 1 ? "the GPU type you start with" : "the GPU type of this run";
   return `It runs on Linux with ${gpus}`;
 }
 
@@ -503,9 +503,14 @@ export function atMostRows(quote: Quote | null, runCents: number | null = null, 
 /**
  * RightNow's word for a GPU type as its catalogue writes the name: b200 is a B200, rtx_4090 an RTX 4090, m5_max an M5 Max.
  * A name is in capitals. In a name of several parts one that can be spoken, with a vowel and no digit, is written as a
- * word, but not behind letters that cannot be (an RTX PRO 6000). The JSON keeps RightNow's own word.
+ * word, but not behind letters that cannot be (an RTX PRO 6000). The JSON keeps RightNow's own word. A GPU that no list
+ * names has no name to show, so its memory is said.
  */
-export const gpuName = (kind: string | null): string => (kind === null ? "?" : kind.split("_").map((part, _, all) =>
+export const gpuName = (kind: string | null): string => (kind === null ? "?" : unlisted(kind) ?? typedGpu(kind));
+/** RightNow's word for a GPU of no list. One dash between its parts is also how a person types a card's name, so that stays a name. */
+const unlisted = (kind: string): string | null => /--|^chip-/.test(kind) ? factsWords(kind) : null;
+/** The same for a name that is said back to whoever typed it. */
+export const typedGpu = (kind: string): string => (kind.split("_").map((part, _, all) =>
   all.length > 1 && /^[a-z]*[aeiou][a-z]*$/.test(part) && !/^[b-df-hj-np-tv-z]+$/.test(all[0]!) ? part[0]!.toUpperCase() + part.slice(1) : part.toUpperCase()).join(" ")
   .replace(/\bpcie\b/gi, "PCIe").replace(/\blaptop\b/gi, "Laptop"));
 

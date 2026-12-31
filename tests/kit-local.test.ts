@@ -2790,7 +2790,9 @@ describe("a verify kept by a CLI before 2.6.11 names no model folder (U2 after a
     line: async (name) => ({ command: "x", data: name === "serve" ? { line: "serve-line", port: 8001, health_url: "http://127.0.0.1:8001/health", health_path: "/health" } : { line: "rollback-line" }, text: "" }),
   });
   const sys = (spawned: string[][]): StartSystem => ({
+    // This synthetic launch has its own process space and listening socket on every host.
     ...REAL_SYSTEM, platform: "linux", person: () => true, gpuPresent: () => true, isRoot: () => false, guardGpus: () => {}, answers: async () => true, sleep: async () => {}, portFree: async () => true, serveEnv: async () => ({}),
+    pidSpace: () => "pid:[12]", listener: () => "socket:[1]",
     spawnDetached: (argv) => { spawned.push(argv); return 4242; }, proc: () => ({ start: "1", session: 4242, cmdline: "sh serve.sh" }), bootId: () => "boot-1", writePrivate: () => {}, remove: () => {},
   });
   const shell: Io = { ...io, entry: "shell" };

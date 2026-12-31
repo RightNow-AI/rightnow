@@ -23,7 +23,7 @@ import { awayLine, awayStep, carriesYes, event, fitsAnswer, humanWaitLine, nextL
 import { LENT_GET } from "./core/packages.ts";
 import { checkedWorkspaceId, expectedWorkspace, pinOf, selectedRunModel, SLUG } from "./core/read-workspace.ts";
 import { typedKind } from "./gpu-spelling.ts";
-import { generalGpuAdvice, pciMaker, unreadAdvice, type Report } from "./machine/doctor.ts";
+import { generalGpuAdvice, gpuStandsHere, unreadAdvice, type Report } from "./machine/doctor.ts";
 import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { hubName, hubNameLine, sameModel } from "./model-check.ts";
 import { modelsCommand } from "./models/road.ts";
@@ -239,6 +239,9 @@ function no(r: Result): Result {
     return stopped("review_required", "This check cannot prepare a Start page. Nothing was submitted. Review the request in the original workspace.",
       { command: "prepare", data: { review_required: true, checked: checkedOf(c) } });
   }
+  // The model starts from the person's own program: that is a question to them, not an end.
+  const road = r.data as { program_road?: boolean; question?: string; next_step?: string } | undefined;
+  if (road?.program_road && road.question && r.ifYes) return { command: "prepare", text: r.text ?? "", ifYes: r.ifYes, data: { state: "ask", question: road.question, say: road.question, next_step: road.next_step } };
   const reason = c.start_stop ?? c.why_exact ?? c.why ?? c.not_yet ?? c.not_startable ??
     (c.start_unconfirmed ? "start_unconfirmed" : c.open_order_id ? "open_run" : c.review_required ? "review_required" : "unknown");
   // Prepare starts again at its own preview. Never offer the raw replacement check alongside it.
@@ -646,7 +649,7 @@ async function prepareCall(p: Parsed, io: Io, run: Run, model: string, watch: bo
 /** The first call reads this computer before it asks anything. */
 const LOOKS_HERE = "RightNow looks at this computer first. Nothing about it is sent.";
 const theirs = (p: Parsed): boolean => !bool(p, "ours");
-const plainPage = (page: PlainPage) => `${page.otherMemory ? CARD_DIFFERENCE.memory : page.trial ? ownCommand()!.CHIP_WORDS.describe.text : CARD_DIFFERENCE.type}. The page learns of it from this computer, so name the model there yourself. Press Start only if At most there is no more than the total above.`;
+const plainPage = (page: PlainPage) => `${page.otherMemory ? CARD_DIFFERENCE.memory : page.trial ? ownCommand()!.CHIP_WORDS.describe.text : CARD_DIFFERENCE.type}. The page learns of it from this computer${new URL(page.link).searchParams.has("model") ? "" : ", so name the model there yourself"}. Press Start only if At most there is no more than the total above.`;
 const PAGE_GONE = "The Start page from before has ended, and no press of Start is known here. If you did press it, say so, and I look at your runs first.";
 const OFFER_GONE = "The original GPU offer is gone. First check the original workspace for a run. Only agree to a fresh preparation if no run started.";
 /** How long the page's own status is asked for before anything on it is made again. */
@@ -683,7 +686,7 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
   let lookedHere = false, container = false;
   const preflight = async (): Promise<Result | undefined> => {
     lookedHere = true;
-    const machine = (await run(["doctor"], io)).data as Report & { own_wall?: string; setup?: ReturnType<typeof import("./machine/setup-text.ts").setupData> };
+    const machine = (await run(["doctor"], io)).data as Report & { own_wall?: string };
     const elsewhere = (reason: string, say: string, away: boolean): Result => {
       const stop = stopped(reason, say, { command: "prepare", data: { resume: again() } });
       return away ? onAnotherComputer(stop, lines.there) : stop;
@@ -692,13 +695,10 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
     // Doctor leaves out own_wall when a compiler is missing. No trial is needed to tell the person about a container.
     container = !!own && (machine.own_wall === own.IN_CONTAINER || (!!warning && own.wallWarning() === own.IN_CONTAINER));
     const wall = container && own?.IN_CONTAINER;
-    const setup = machine.setup, defaults = setup && "accelerator_defaults" in setup ? setup.accelerator_defaults : undefined;
-    const maker = machine.gpu_without_driver?.maker;
-    const driven = maker && setup?.accelerators.some(c =>
-      (c.driver_loaded ?? defaults?.driver_loaded) && (pciMaker(c.vendor_id ?? defaults?.vendor_id ?? null) ?? c.maker ?? defaults?.maker) === maker);
+    const standsHere = gpuStandsHere(machine);
     const noGpu = () => {
       const why = machine.checks?.find(c => c.id === "gpu")?.why ?? unreadAdvice(machine)?.join(" ");
-      if (why && (generalGpuAdvice(machine) || driven)) return why;
+      if (why && (generalGpuAdvice(machine) || standsHere)) return why;
       return ["No GPU was read on this computer.", why && why.replace(/^No GPU was read on this computer\.\s*/, ""),
         "Run the same line on the computer that has it.", RENT_GPU].filter(Boolean).join(" ");
     };
@@ -719,7 +719,7 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
       const other = await own?.refusesHere(process.env, null, { missingGpu: true, starts: "system" }) ?? [];
       return elsewhere("no_gpu", [noGpu(), wall, ...other.map(r => r.says),
         warning && !other.some(r => r.reason === "no_compiler") && warning.why].filter(Boolean).join(" "),
-        !driven && (p.flags.get("gpu") !== "here" || machine.gpu_driver?.state !== "no_access"));
+        !standsHere && (p.flags.get("gpu") !== "here" || machine.gpu_driver?.state !== "no_access"));
     }
     if (warning) return stopped("no_compiler", [wall, warning.why].filter(Boolean).join(" "), { command: "prepare", data: { resume: again(agreed) } });
     if (!own) return stopped("not_open", "This installation cannot lend a GPU. Use the released CLI on the computer with your GPUs.");

@@ -123,6 +123,8 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "data.card",
   // A local file name can contain arbitrary text, including terminal controls.
   "data.file",
+  "data.program_files.path",
+  "data.program_exception",
   "data.out",
   // Local paths of kits that still need this Python.
   "error.data.kit_folders",

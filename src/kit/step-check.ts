@@ -76,6 +76,14 @@ function resultFolders(kit: StepKit, env: Env): Set<string> {
   if (verifyWorkPrivate(id, env)) folders.add(verifyWork(id, env));
   return folders;
 }
+// Older checks could report a failure before reading the manifest digest.
+function reportsMismatch(text: string, kit: StepKit): boolean {
+  try {
+    const o = JSON.parse(text);
+    return o?.word === "different_answers" && (o.manifest_sha256 === ownSha(kit) ||
+      (o.schema === CHECK_SCHEMA && o.manifest_sha256 === null));
+  } catch { return false; }
+}
 // Before the separate marker, any of these results could be the only record of a wrong answer.
 function* mismatches(kit: StepKit, env: Env) {
   for (const work of resultFolders(kit, env)) {
@@ -85,10 +93,7 @@ function* mismatches(kit: StepKit, env: Env) {
       const path = join(work, name);
       if (!existsSync(path)) continue;
       try {
-        const o = JSON.parse(readFileSync(path, "utf8"));
-        // Older checks could report a failure before reading the manifest digest.
-        if (o.word === "different_answers" && (o.manifest_sha256 === ownSha(kit) ||
-          (o.schema === CHECK_SCHEMA && o.manifest_sha256 === null))) yield path;
+        if (reportsMismatch(readFileSync(path, "utf8"), kit)) yield path;
       } catch { /* An unread result is no evidence of a mismatch. */ }
     }
   }
@@ -485,7 +490,7 @@ export const beatWords = (seconds: number, about: CheckTime, what: string, late:
 /** The line that moves while the check runs: what goes on and for how long. What Ctrl-C does stands at its end until somebody pressed it. */
 export const movingWords = (sign: string, seconds: number, about: CheckTime, what: string, stopping: boolean): string =>
   `${sign} ${stopping ? "Stopping" : longerThanTold(seconds, about, "min") ? "Comparing, longer than usual" : `Comparing ${what}`}   ${clock(seconds)}`;
-export const CTRL_C_CHECK = "Ctrl-C stops it, no result is kept";
+export const CTRL_C_CHECK = "Ctrl-C stops it, a mismatch counts";
 /** What a kit's check holds the kit to, in the fewest words. */
 const heldTo = (kit: StepKit, server: boolean): string => server ? "with your server" : kit.step.judged.beside === "library" ? "with the original" : "with a tuned engine";
 
@@ -609,10 +614,18 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
     }, BEAT_S * 1000);
     let child: ReturnType<typeof spawn> | undefined, kill: ReturnType<typeof setTimeout> | undefined;
     const windows = windowsMeasurement();
+    // The signal handler can replace a completed answer with "stopped".
+    // This only selects a candidate. The usual reader must validate the whole file.
+    const readPending = () => plain ? plain.take(pending, theirs?.most) : takeAnswer(file, theirs?.most ?? 64 * 1024);
+    let written: string | undefined;
     // The check ends what it started and writes its answer: so it alone is asked, and its helpers only when it does not.
     const stop = (reason: "stopped" | "timeout") => {
       if (why !== null) return;
       why = reason;
+      try {
+        const text = readPending();
+        if (reportsMismatch(text, kit)) written = text;
+      } catch { /* The check may still be writing. */ }
       if (reason === "stopped" && !io.json) say("Stopping. The check has to free the GPU first. That can take a minute.");
       // Windows has no gentle stop for a program without a window, and would leave what the check started on the GPU.
       if (windows && child) return windows.stop(child);
@@ -661,29 +674,36 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
     }
     const held = left.length === 0 ? "" : ` ${left.length === 1 ? "Process" : "Processes"} ${left.join(", ")}, started by this check, still run and may hold the GPU. To end them: kill -9 ${left.join(" ")}`;
     const data = { ...(!theirs && { log }), ...(left.length > 0 && { still_running: left }) };
-    if (why === "stopped" || why === "timeout") {
-      discard();
+    const interrupted = (): never => {
       if (why === "timeout") throw new CliError("kit_step_timeout", `The kit's check ran past its limit of ${Math.round(limitMs / 1000)} s and was stopped.`, "machine", `${theirs ? "Nothing was kept. Give it fewer examples, or a GPU that is not in use." : itsLog}${held}`, { data });
       const e = cancelled();
       throw held ? new CliError(e.code, e.message, e.exit, `${e.hint}${held}`, { retry: false, data }) : e;
-    }
+    };
     const ended = end.signal ? `was stopped by ${end.signal}` : end.code === null ? "ended without an exit code" : `ended with exit code ${end.code}`;
     const requireZero = () => {
+      if (why !== null) interrupted();
       if (end.signal || end.code !== 0) throw new CliError("kit_step_failed", `The kit's check ${ended}.`, "machine", `No result was kept. ${itsLog || "Run the check again."}${held}`, { data });
     };
+    const cut = why !== null || end.signal !== null || end.code === null;
     let text: string;
     try {
-      text = plain ? plain.take(pending, theirs?.most) : theirs ? takeAnswer(file, theirs.most) : readFileSync(file, "utf8");
+      text = written ?? (cut || plain || theirs ? readPending() : readFileSync(file, "utf8"));
     } catch {
+      if (why !== null) interrupted();
       throw new CliError("verify_output_missing", `The kit's check ${end.code === 0 && !end.signal ? "ended" : ended} without writing its result.`, "machine", `Nothing was sent. ${itsLog && `${itsLog} `}Run the same check again on a GPU that is not in use.${held}`, { data });
     } finally {
       discard();
     }
-    if (end.signal || end.code === null) requireZero();
-    if (held) {
+    if ((cut || held) && !reportsMismatch(text, kit)) {
+      if (cut) requireZero();
       throw new CliError("kit_step_failed", "The kit's check left programs running.", "machine", `${itsLog || "Nothing was kept."}${held}`, { data });
     }
-    const got = a.read(text, work, requireZero);
+    let got: T;
+    try { got = a.read(text, work, requireZero); } catch (e) {
+      if (cut && e instanceof CliError && e.code === "verify_output_invalid") requireZero();
+      throw e;
+    }
+    if (held) throw new CliError("kit_step_failed", "The kit's check left programs running.", "machine", `${itsLog}${held}`, { data });
     if (name === ANSWERS) writeFileSync(join(work, LOG_OF), name, { mode: 0o600 });
     return { got, log, seconds: seconds() };
   }), () => new CliError("kit_busy", "A check of this kit is running already.", "refused", "Nothing was started. Read its result with --last once it has ended."));

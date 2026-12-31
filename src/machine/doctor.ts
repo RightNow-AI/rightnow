@@ -155,16 +155,19 @@ export interface GpuWithoutDriver { maker: string; count: number }
 /** A diagnosis from the tool or the system. The text they supplied stays here. */
 export interface DriverSays { maker: string; state: "versions_differ" | "not_running" | "no_right" | "gpu_lost" | "no_answer" | "no_access" | "compute_unknown" | "no_tool" | "needs_reset" | "did_not_answer" }
 /** What NVIDIA's tool ends with, and what it prints, for each state that has a known way out. Anything else is `no_answer`: no reason is guessed. */
-const TOOL_SAYS: readonly { state: DriverSays["state"]; code: number; words: RegExp }[] = [
+const TOOL_SAYS: readonly { state: DriverSays["state"]; code?: number; words: RegExp }[] = [
   { state: "versions_differ", code: 18, words: /driver\/library version mismatch/i },
   { state: "not_running", code: 9, words: /couldn't communicate with the NVIDIA driver|driver not loaded/i },
   { state: "no_right", code: 4, words: /insufficient permissions/i },
   { state: "gpu_lost", code: 15, words: /GPU is lost/i },
+  { state: "needs_reset", code: 16, words: /GPU requires (?:a )?reset/i },
+  // It names a GPU that it could not open, for a reason that it does not know either.
+  { state: "did_not_answer", words: /unable to determine the device handle/i },
 ];
 /** Undefined: the tool did not start, so it is not here. Its number is read first: it is that of NVIDIA's own list of errors, and older tools print the words with another one. */
 function stateSaid(q: RunOut): DriverSays["state"] | undefined {
   if (q.timedOut !== true && q.ok === false && typeof q.code !== "number") return undefined;
-  return (TOOL_SAYS.find(s => s.code === q.code) ?? TOOL_SAYS.find(s => s.words.test(q.out)))?.state ?? "no_answer";
+  return (TOOL_SAYS.find(s => s.code !== undefined && s.code === q.code) ?? TOOL_SAYS.find(s => s.words.test(q.out)))?.state ?? "no_answer";
 }
 
 /**
@@ -239,6 +242,13 @@ export function generalGpuAdvice(r: Pick<Report, "gpu_driver" | "gpu_without_dri
   const state = r.gpu_driver?.state;
   return state === "no_access" || state === "compute_unknown" || state === "no_tool" ||
     (!!r.gpu_without_driver && !toolOf(r.gpu_without_driver.maker));
+}
+
+/** A GPU stands in this very computer and does not answer, so no line may send its person to another one. In a container a tool that finds no driver says nothing of a GPU. */
+export function gpuStandsHere(r: Pick<Report, "gpu_driver" | "gpu_without_driver">, container = !!systemHere().container): boolean {
+  const state = r.gpu_driver?.state;
+  return !!r.gpu_without_driver || state === "versions_differ" || state === "gpu_lost" || state === "needs_reset" || state === "did_not_answer" ||
+    (!container && (state === "not_running" || state === "no_right"));
 }
 
 /** What one of the vendor's tools answered: ok when it exited 0. timedOut: it ran past its time limit and was stopped. code: what it exited with, null when it did not start or was stopped. */
@@ -846,7 +856,8 @@ function fromSystem(system: SystemDevices): Pick<Report, "gpu" | "gpu_driver" | 
     if (denied) return { gpu: null, gpu_driver: { maker: pciMaker(denied.vendor_id) ?? denied.maker ?? "unknown", state: "no_access" } };
     // A screen driver can leave a whole maker's devices without compute. Count just those devices, in tool order.
     for (const maker of new Set(GPU_TOOLS.values())) {
-      const ofMaker = cards.filter(d => d.driver_loaded && (pciMaker(d.vendor_id) ?? d.maker) === maker);
+      // A driver that tells its device's memory works with it: such a one is the maker's own, and no word of a missing driver fits it.
+      const ofMaker = cards.filter(d => d.driver_loaded && d.memory_bytes === null && (pciMaker(d.vendor_id) ?? d.maker) === maker);
       if (ofMaker.some(d => d.reachable !== false)) return { gpu: null, gpu_without_driver: { maker, count: ofMaker.length } };
     }
     const gpu_without_driver = gpuWithoutDriver(system);
