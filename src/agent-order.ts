@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { apiBase, byDeadline, onlyRoutes } from "./api/client.ts";
 import { authorizeWords, bodySha, sureFit } from "./ask-first.ts";
 import { LAST_SECONDS_MS } from "./auth/login.ts";
+import { current } from "./auth/session.ts";
 import { store, type Pending } from "./auth/store.ts";
 import { chosenCopy, COPY_GONE, COPY_QUESTION, copyFlags, copyIsGone, copyOffered, type ConvertedCopy } from "./converted-copy.ts";
 import { copyTaken } from "./copy-taken.ts";
@@ -18,21 +19,24 @@ import { CliError, SIGNED_OUT, usage } from "./core/errors.ts";
 import { lastStartWords, saysLastStart, withoutLastStart, type LastSaid } from "./core/last-start.ts";
 import { ONCE_PRESSED, signInSay, startPageSay, unseenSay } from "./core/human.ts";
 import { usd } from "./core/money.ts";
-import { awayLine, carriesYes, event, fitsAnswer, humanWaitLine, nextLine, nextStep, ownLine, runnable, waitFor, type AgentEvent, type Io, type Next, type PlainPage, type Result } from "./core/output.ts";
+import { awayLine, awayStep, carriesYes, event, fitsAnswer, humanWaitLine, nextLine, nextStep, ownLine, runnable, waitFor, type AgentEvent, unreadSignIn, type Io, type Next, type PlainPage, type Result } from "./core/output.ts";
+import { LENT_GET } from "./core/packages.ts";
 import { checkedWorkspaceId, expectedWorkspace, pinOf, selectedRunModel, SLUG } from "./core/read-workspace.ts";
 import { typedKind } from "./gpu-spelling.ts";
-import { generalGpuAdvice, unreadAdvice, type Report } from "./machine/doctor.ts";
+import { generalGpuAdvice, pciMaker, unreadAdvice, type Report } from "./machine/doctor.ts";
 import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { hubName, hubNameLine, sameModel } from "./model-check.ts";
 import { modelsCommand } from "./models/road.ts";
+import { RECORD_PAIR } from "./one-face.ts";
 import { candidateWords, fitWords, GPU_KIND, type CandidateAnswer } from "./one-job.ts";
 import { placeSwitches, typedSpot, unplaced } from "./place.ts";
 import { hereLine, RENT_GPU } from "./own/able.ts";
-import { foldersOpen, noFolders, ownCommand } from "./own/road.ts";
+import { foldersOpen, ownCommand } from "./own/road.ts";
 import { asPerson, type inProcess } from "./person-order.ts";
 import { copyParsed, personHere } from "./profiles/profiles.ts";
-import { CARD_DIFFERENCE, checkLine, ESTIMATE_TEXT, holdsBoard, JSON_BROWSER_WAIT_S, LATE, localSignIn, nameHereOnDisk, ORDERED_FOR, pinHolds, requireVisibleCount, takesFolders, validatePreparation, within, type CheckData } from "./remote.ts";
-import { newStartAttempt, validStartAttempt } from "./start-return.ts";
+import { signInDay } from "./sign-in-day.ts";
+import { CARD_DIFFERENCE, checkLine, ESTIMATE_TEXT, holdsBoard, JSON_BROWSER_WAIT_S, LATE, localSignIn, closedOrderFolder, folderAdvice, modelPath, ORDERED_FOR, pinHolds, requireVisibleCount, takesFolders, validatePreparation, within, type CheckData } from "./remote.ts";
+import { newStartAttempt, PAGE_OPENED, validStartAttempt } from "./start-return.ts";
 
 // Opt in by name. No future option on check, connect or optimize becomes an input here.
 const SETTINGS = ["gpu", "count", "revision", "converted-copy-of", "target-ms", "at-load", "usual-load", "answers", "focus", "sizes",
@@ -83,14 +87,15 @@ function inTerminal(result: Result, io: Io): Result {
   const line = (step: Next) => humanWaitLine(state === "record" ? ownLine(...step.argv.slice(1)) : nextLine(step, true), io);
   const text = result.text ?? say;
   if ((!text && !question) || (result.text !== undefined && state !== "record" && state !== "stopped")) return result;
-  const yes = result.ifYes, next = result.next?.[0];
+  const next = result.next?.[0], yes = result.ifYes ?? (state === "record" && next?.argv[1] === "models" ? next : undefined), record = (result.data as Check).record;
   const lines = [warns, card, state === "waiting" ? text?.replace("Use next to keep watching.", "Run the command below to keep watching.") : text, question];
   if (yes && runnable(yes)) {
-    if (yes.argv[1] === "models") lines.push("This checks availability online and writes a Python recorder here. It sends no model name or recording.",
-      "For your own Python program, use --program theirs. For an example, use --program example instead.");
     const connect = yes.argv[1] === "connect" && resume;
     lines.push(connect && state === "lend" ? "Only if you agree to connect these GPUs, run:" : "Only if you agree, run:", line(yes));
-    if (resume && runnable(resume)) lines.push(connect
+    if (yes.argv[1] === "models") lines.push(modelsCommand()!.RECORD_HERE,
+      "This checks availability online and writes a Python recorder here. It sends no model name or recording.",
+      "For your own Python program, use --program theirs. For an example, use --program example instead.");
+    if (resume && !resume.run_on && runnable(resume)) lines.push(connect
       ? "When the computer is getting ready or shows a code, continue in another terminal on this computer. If the first command is still running, keep it open."
       : "Then continue with:", line(resume));
   } else if (state === "record" && resume?.argv[1] === "check" && resume.arguments["dry-run"] && runnable(resume)) {
@@ -100,6 +105,7 @@ function inTerminal(result: Result, io: Io): Result {
   } else if (next && runnable(next) && (!carriesYes(next) || next.tool === "rightnow_prepare") && state !== "stopped") {
     lines.push("Next:", line(next));
   }
+  if (record && yes?.argv[1] !== "models") lines.push("After a signed-in check allows recording:", humanWaitLine(record.line, io), modelsCommand()!.RECORD_HERE);
   return { ...result, text: lines.filter(Boolean).join("\n") };
 }
 
@@ -114,7 +120,7 @@ type Preview = {
   for_start_page?: { answers?: string; usual_load?: number; between?: string };
 };
 type Check = Partial<CheckData> & { requested_revision?: string; candidates?: CandidateAnswer[]; gpu_says?: string; this_computer?: { says: string }; review_required?: boolean; start_unconfirmed?: boolean };
-const forPerson = (c?: Check) => typeof c?.says?.fact === "string" ? { says: c.says, ...(c.also && { also: c.also }), ...(c.also_left_out && { also_left_out: c.also_left_out }) } : {};
+const forPerson = (c?: Check) => typeof c?.says?.fact === "string" ? { says: c.says, ...(c.record && { record: c.record }), ...(c.also && { also: c.also }), ...(c.also_left_out && { also_left_out: c.also_left_out }) } : {};
 
 /**
  * How the sign-in comes, before the yes. Which of the two it is stands in the answer after the yes: an agent asks from inside
@@ -188,27 +194,38 @@ const backToPrepare = (line: Next) => (e: unknown): Result => {
     next_step: "Tell the person data.say. Wait for their confirmation, then run data.resume." } };
 };
 
-/** The recording of a real call comes before Start. That is a step and no end: the recorder's own answer leads to the check with it, and that check to the Start page. */
-const RECORD_ON = "The check with the recording leads on to the Start page, so follow its answers and do not run this line again.";
+/** Only the check can say whether the recording can go with this setup. */
+const RECORD_ON = "Follow the check's answer. Do not run this line again.";
 async function recording(r: Result, first: string | undefined, p: Parsed, workspace: string): Promise<Result | undefined> {
   const line = first && (r.ifYes?.argv[1] === "models" ? r.ifYes : r.next?.find(n => n.argv[1] === "models"));
   if (!line) return;
   const models = modelsCommand();
   if (!models) return;
   const record = await models.recordFor(models.carrying(line, { "workspace-id": workspace })), found = "modified" in record, waits = "waits" in record;
+  // The recorder can work locally even when the check cannot take this pairing.
+  if ((found || waits) && first?.includes(RECORD_PAIR)) {
+    const say = found ? `A recording for this model and commit is here. ${RECORD_PAIR} The recording stays on this computer.`
+      : `${RECORD_PAIR} If you make a recording, keep it on this computer.`;
+    return { command: "prepare", text: say, data: { state: "record", say, next_step: "Tell the person data.say. Do not send the recording." } };
+  }
   const next = found || waits ? checkLine(copyParsed(p, { words: ["check", record.model] }),
     settings(asPerson(p)).filter(([key]) => !["revision", "workspace"].includes(key)),
     { revision: record.revision, call: waits ? record.waits : record.file, "workspace-id": workspace, "dry-run": true }) : record.next;
   // Anybody can write such a file, a cloned project too. Only the note of this computer says that it was made here.
   const asks = found && !record.noted;
   const typed = modelOfLink(p.words[1]!)?.model ?? p.words[1], named = (r.data as Check).model;
+  const priority = (r.data as { record_first?: boolean }).record_first === true;
+  if (priority && !found && !waits) {
+    const { say, notes, next_step } = r.data as { say: string; notes: string[]; next_step: string };
+    return { command: "prepare", text: first, next: [next], data: { state: "record", say, notes, next_step: `${next_step} ${RECORD_ON}` } };
+  }
   const recorded = found ? `A recording for this model and commit is here: ${record.file}. The file was last changed at ${record.modified}.${asks ? " This computer has no note that it was made here. Is it yours?" : ""}` : waits ? "Run your program once to its end. Then I go on with its recording." : first;
-  const say = [typed !== named && sameModel(typed, named) && hubNameLine(named), recorded].filter(Boolean).join(" ");
-  const step = waits ? models.RUN_FIRST : !found ? models.MISSING_STEP : `${asks ? "Ask the person data.say and end your turn. If it is theirs, run data.if_yes to preview the recording. If it is not, they move the file away and you run this line again." : "Run next to preview the recording."} Show it whole and wait for their yes before sending it.`;
+  const say = [typed !== named && sameModel(typed, named) && hubNameLine(named), waits && priority ? "Start your program twice with the same inputs. Let it finish each time." : recorded].filter(Boolean).join(" ");
+  const step = waits ? priority ? "Tell the person data.say. Then run data.resume." : models.RUN_FIRST : !found ? models.MISSING_STEP : `${asks ? "Ask the person data.say and end your turn. If it is theirs, run data.if_yes to preview the recording. If it is not, they move the file away and you run this line again." : "Run next to preview the recording."} Show it whole and wait for their yes before sending it.`;
   const places = (r.data as { places?: CandidateAnswer["places"] }).places;
   const answer = (show: boolean): Result => ({ command: "prepare", text: say, ...(asks || (!found && !waits) ? { ifYes: next } : !waits && { next: [next] }),
     // Where a recording is here already, "let it record one" is not what comes next.
-    data: { state: "record", say, ...(waits && { resume: next }), ...(!found && !waits && forPerson(r.data as Check)), ...(show && { places }), next_step: [show && "Show the rows in data.places as given.", step, RECORD_ON].filter(Boolean).join(" ") } });
+    data: { state: "record", say, ...(waits && { resume: next }), ...(!found && !waits && { ...forPerson(r.data as Check), record: { line: nextLine(next, true) } }), ...(show && { places }), next_step: [show && "Show the rows in data.places as given.", step, RECORD_ON].filter(Boolean).join(" ") } });
   const full = answer(!!places?.length);
   return fitsAnswer(full) ? full : answer(false);
 }
@@ -256,7 +273,7 @@ function heldSignIn(pin: string | null) {
 /** What the sign-in is about to bring, as its own step says it: a code or a link that already waits, or what this computer can open. */
 const signInStep = (held: ReturnType<typeof heldSignIn>): Next => nextStep(["login"], null, held ? ("device_code" in held ? { device: true } : { "no-browser": true }) : {});
 type Book = ReturnType<typeof journal>;
-type Lines = { again: (code?: string) => Next; watch: Next; /** On their own GPUs, for whom these settings order the run. */ whose?: "personal" | "own" };
+type Lines = { again: (code?: string) => Next; watch: Next; there: Next; /** On their own GPUs, for whom these settings order the run. */ whose?: "personal" | "own" };
 
 // Keep the approval and its original lifetime through interruption. Never persist a login link or a device code.
 function journal(dir: string, scope: string, signal: AbortSignal) {
@@ -310,18 +327,19 @@ function pageLine(args: Next["arguments"], workspace: string, watch: boolean): N
 
 /** After this long the run's own line takes over from the watch: the record of a preparation ends with its yes, after a day. */
 const HAND_OVER_MS = 22 * 3_600_000;
-async function watchPage(book: Book, io: Io, run: Run, lines: Lines): Promise<Result> {
-  const progress = book.read();
+async function watchPage(book: Book, io: Io, run: Run, lines: Lines, progress = book.read()): Promise<Result> {
   if (progress?.plain && progress.ready && progress.workspace && !progress.run) {
     const seen = await watchHere(progress, io);
-    if (seen === null) return stopped("start_unconfirmed", "This computer cannot confirm which run started on the original offer. Check the run ID in the original workspace. Do not press Start again.",
+    if (seen === null) return stopped("start_unconfirmed", "This computer cannot confirm the result. Keep waiting on the original Start page. Do not submit again.",
       { command: "prepare", data: { start_unconfirmed: true, review_required: true } });
     if (seen === PAGE_GONE) {
       book.forget();
       return { command: "prepare", data: { state: "ended", start_state: "ended", say: seen } };
     }
     if (typeof seen === "string") {
-      if (seen === LEND_GONE || seen === OTHER_PAGE) return { command: "prepare", data: { state: "ask", say: seen, ...(seen === LEND_GONE && { start_unconfirmed: true }), next_step: "Ask the person for the run ID. Wait for their answer before reading that run in this workspace." } };
+      if (seen === LEND_GONE) return { command: "prepare", data: { state: "stopped", say: seen, start_unconfirmed: true, next_step: seen } };
+      if (seen === OTHER_PAGE) return { command: "prepare", data: { state: "waiting", say: seen, start_unconfirmed: true,
+        next_step: "Keep waiting on the original Start page for the result. Do not submit again." } };
       return { command: "prepare", data: { state: "waiting", start_state: "pending", say: seen }, next: [lines.watch] };
     }
     // The offer can disappear during the first read. Save its one scoped ID
@@ -338,7 +356,7 @@ async function watchPage(book: Book, io: Io, run: Run, lines: Lines): Promise<Re
   const left = !progress.run && progress.until !== undefined ? (progress.until - Date.now()) / 1000 : Infinity;
   const cap = left <= 0 ? GLANCE_S : left;
   const result = await run(line.argv.slice(1, -1), cap < (io.waitCapS ?? Infinity) ? { ...io, waitCapS: cap } : io);
-  const data = result.data as { start_state?: string; start_unconfirmed?: boolean; started?: boolean; id?: string; settled?: boolean; waiting_for?: string; last_press?: string };
+  const data = result.data as { start_state?: string; start_unconfirmed?: boolean; last_check?: string; started?: boolean; id?: string; settled?: boolean; waiting_for?: string; last_press?: string; opened_at?: string };
   const follow = result.next?.find(n => n.argv[1] === "run" && n.arguments.wait && n.arguments.until === "done");
   // An update ends the wait. A later check must not redisplay this page from the saved preparation.
   if (data.start_state === "ended") {
@@ -350,19 +368,22 @@ async function watchPage(book: Book, io: Io, run: Run, lines: Lines): Promise<Re
   if (follow && data.id && follow.arguments.id === data.id && follow.arguments["workspace-id"] === progress.workspace) {
     progress.run = follow.arguments;
   }
-  if (data.started || progress.run || data.settled || data.waiting_for || data.start_unconfirmed) delete progress.ready;
+  // A failed read says nothing about the invitation. A missing reference does.
+  const lost = data.start_unconfirmed && (result.exit === "network" || result.exit === "stopped" || data.last_check === "not_reached");
+  if (data.started || progress.run || data.settled || data.waiting_for || data.last_press || (data.start_unconfirmed && !lost)) delete progress.ready;
+  else if (pending && data.opened_at && progress.ready) progress.ready = withOpening(progress.ready, data.opened_at);
   if (data.settled) progress.over = true;
   book.save(progress);
   const waiting = pending || (follow && progress.run === follow.arguments), long = Date.now() - (book.since() ?? 0) > HAND_OVER_MS;
   return { ...result, command: "prepare",
     // The wait goes on and nothing failed. A coding agent shows any other exit of a background task as a failure.
     ...(waiting && result.exit === "network" && { exit: undefined, exitMeans: undefined }),
-    ...(pending && !data.waiting_for && !data.last_press && { data: { ...data, next_step: "Start is still pending. Use next to keep watching. No reply is needed." } }),
+    ...(pending && !data.waiting_for && !data.last_press && { data: { ...data, next_step: `${data.opened_at ? PAGE_OPENED + " " : ""}Start is still pending. Use next to keep watching. No reply is needed.` } }),
     ...(waiting && !result.human && { next: [long && follow ? follow : lines.watch] }) };
 }
 
-const LEND_GONE = "This computer is no longer lent. If you pressed Start, what is the run ID on your page?";
-const OTHER_PAGE = "This computer's offer or run may belong to another page. What is the run ID on your page?";
+const LEND_GONE = "This computer is no longer lent. First check the original workspace for a run. If one started, follow its run ID. Only if none started, repeat the same prepare command without --watch to ask again.";
+const OTHER_PAGE = "This computer's offer or run may belong to another page. Keep waiting on the original Start page for the result.";
 /** How often a wait looks at this computer's own files for the run that began on it. */
 const HERE_MS = 2_000;
 /** Another page can start a run on this computer too. A commit speaks only where the person named one. */
@@ -389,7 +410,7 @@ async function watchHere(progress: Progress, io: Io): Promise<Next["arguments"] 
     if (!lent) return LEND_GONE;
     if (lent.what === "unread") return null;
     if (offered_at !== lent.offered_at || (offered_at !== undefined && lent.code !== code)) return OTHER_PAGE;
-    if (lent.what === "run" && lent.run && !lent.model) return null;
+    if (lent.what === "run" && (!lent.run || !lent.model)) return null;
     if (lent.what === "offer" && own.preparedCode(workspace, plain.count, gpus, kind) !== code) return null;
     const other = lent.what === "run" && ofAnotherPage(lent.model, checked);
     if (lent.what === "run" && lent.run && !other) {
@@ -412,6 +433,13 @@ function runLine(args: Next["arguments"], workspace: string): Next {
     throw usage("The original run wait could not be verified. Check the run in the original workspace.");
   }
   return nextStep(["run"], { name: "id", value: id }, flags as Record<string, string | number | true>);
+}
+
+function withOpening(page: Result, opened?: string): Result {
+  if (!opened || !page.human) return page;
+  const add = (s: string) => s.includes(PAGE_OPENED) ? s : `${PAGE_OPENED} ${s}`;
+  const say = add(page.human.say);
+  return { ...page, text: add(page.text ?? say), human: { ...page.human, say }, data: { ...page.data as object, opened_at: opened, say } };
 }
 
 function ready(w: Workspace, d: Preview, c: Check, page: Result, next: Next, code?: string, card?: string): Result {
@@ -460,26 +488,17 @@ function needs(p: Parsed): Result | undefined {
     next_step: "Ask only the first question and wait. Keep their settings. " + hint } };
 }
 
-/** A list of files has a yes of its own, and only the check asks for it. The path given here is not repeated. */
-const folderChecked = (parent = ""): CliError => usage("prepare takes no model in a folder.",
-  `Nothing was sent. On the computer that holds the folder, run this with its path for DIR: rightnow check DIR --made-from ${isModelId(parent) ? parent : "ORG/NAME"} --gpu here`);
-
-/** Written as only a path is. */
-const isPath = (given: string): boolean => /^(?:\.{1,2}$|(?:\.{0,2}|~)[\\/]|[a-z]:[\\/])/i.test(given);
-
 async function agentOrder(p: Parsed, io: Io, run: Run): Promise<Result> {
   const given = p.words[1]?.trim() ?? "", linked = modelOfLink(given, true);
   const made = foldersOpen() && p.flags.has("made-from");
   if (made && !isModelId(str(p, "made-from") ?? "")) throw usage("--made-from takes a public model as ORG/NAME.", "Nothing was sent.");
-  const folder = made || isPath(given) || given && (!linked || given === `${linked.model}/`) && !p.flags.has("revision") && nameHereOnDisk(given) === "folder";
-  if (foldersOpen() && folder) {
-    if (bool(p, "ours")) throw usage("A model in a folder runs on your own GPUs.");
-    if (!p.flags.has("watch") && await takesFolders(io.signal)) throw folderChecked(str(p, "made-from"));
-    if (p.flags.has("made-from")) throw noFolders();
+  const folder = made ? "folder" : (!linked || given === `${linked.model}/`) && modelPath(given, p.flags.has("revision"));
+  if (folder && (made || [...p.flags.keys()].every(name => [...SETTINGS, "agreed", "watch"].includes(name)))) {
+    if (foldersOpen() && bool(p, "ours")) throw usage("A model in a folder runs on your own GPUs.");
+    const open = foldersOpen() && !p.flags.has("watch") && await takesFolders(io.signal);
+    if (!open && made) throw closedOrderFolder();
+    throw folderAdvice(given, open, str(p, "made-from"), folder === "unread");
   }
-  // An option that this release does not know is said before anything about the folder.
-  if (folder && [...p.flags.keys()].every(name => [...SETTINGS, "agreed", "watch"].includes(name))) throw usage("A folder needs its model's name on Hugging Face.",
-    "Nothing was sent. Replace ORG/NAME with the full name or the link to its page. Run rightnow prepare ORG/NAME --gpu here");
   only(p, [...SETTINGS, "agreed", "watch"]);
   // An interrupted watch must still find the original page, including one without a place.
   const watch = bool(p, "watch"), originalWatch = watch ? checkLine(p, settings(p), { watch: true }, "prepare") : undefined;
@@ -502,9 +521,10 @@ async function agentOrder(p: Parsed, io: Io, run: Run): Promise<Result> {
   if ([...p.flags.values()].some(v => typeof v === "string" && (!/^[a-zA-Z0-9_,.:@-]+$/.test(v) || v.includes("..")))) {
     throw usage("A setting holds a character that no setting of a check has.", "For a recorded call use rightnow check.");
   }
+  const there = onGpuComputer(p);
   const oldScope = unplaced(p) ? bodySha([apiBase(), undefined, p.words[1], settings(p).sort()]) : undefined;
   if (oldScope) p.flags.set("own", true);
-  const lines: Lines = { again: code => checkLine(p, settings(p), { agreed: code }, "prepare"), watch: checkLine(p, settings(p), { watch: true }, "prepare"),
+  const lines: Lines = { there, again: code => checkLine(p, settings(p), { agreed: code }, "prepare"), watch: checkLine(p, settings(p), { watch: true }, "prepare"),
     ...(theirs(p) && { whose: bool(p, "personal") ? "personal" : "own" }) };
   if (oldScope && agreed) return stopped("review_required", "This approval used a different computer. Check again.", { command: "prepare", data: {}, next: [lines.again()] });
   const ms = Math.min(io.waitCapS ?? 98, 98) * 1000, end = Date.now() + ms;
@@ -525,20 +545,27 @@ async function agentOrder(p: Parsed, io: Io, run: Run): Promise<Result> {
 const settings = (p: Parsed) => [...p.flags].filter(([k]) => k !== "agreed" && k !== "json" && k !== "watch");
 /** The same preparation of the model itself. */
 const withoutCopy = (p: Parsed, model: string): Next => checkLine(copyParsed(p, { words: ["prepare", model] }), settings(p).filter(([name]) => name !== "revision" && name !== "converted-copy-of"), {}, "prepare");
-/** Keep the GPU they named on the line to use after fixing this computer. */
-function lineWords(p: Parsed): string {
+/** A fresh preparation there keeps only what they typed, before the local default and without any approval. */
+function onGpuComputer(p: Parsed): Next {
   const link = modelOfLink(p.words[1]!);
   const flags = new Map(settings(p));
   if (link?.revision) flags.set("revision", link.revision);
   const line = checkLine(link ? copyParsed(p, { words: ["prepare", link.model] }) : p, flags, {}, "prepare");
-  return awayLine(line);
+  return awayStep(line);
+}
+function onAnotherComputer(stop: Result, resume: Next): Result {
+  const data = stop.data as { say: string; next_step: string }, line = awayLine(resume);
+  const text = data.say.replaceAll(line, "the command below").replace("Run the same line", "Run the command below");
+  return { ...stop, data: { ...data, resume, install: LENT_GET,
+    next_step: `${data.next_step} Use data.resume only on the computer with those GPUs. If needed, show the person data.install to run there first.` },
+    text: [text, "On the computer with those GPUs, install RightNow if needed:", LENT_GET, "Then run there:", line].join("\n") };
 }
 /** This preparation is over or can't go on as it stands: it is forgotten, and the same line asks anew. */
 const ANEW = Symbol("anew");
 
 async function prepareCall(p: Parsed, io: Io, run: Run, model: string, watch: boolean, end: number, signal: AbortSignal, lines: Lines, oldScope?: string): Promise<Result> {
   const dir = store.preparationsDir();
-  const inner: Io = { entry: io.entry, json: true, signal, tty: io.tty,
+  const inner: PrepareIo = { entry: io.entry, json: true, signal, tty: io.tty,
     out: io.out, err: () => {}, agentOrder: { ...(theirs(p) && personHere(io, process.env) && { foreground: true }) },
     // The one thing a person has to see while a call still runs is where to press Authorize.
     onEvent: e => { if (e.event === "sign_in_waits") event(io, e); },
@@ -593,6 +620,7 @@ async function prepareCall(p: Parsed, io: Io, run: Run, model: string, watch: bo
       });
       signal.throwIfAborted();
       if (result !== ANEW) {
+        if (inner.signed?.expires_note) result.data = { ...result.data as object, ...inner.signed };
         const data = result.data as { state?: string; say?: string };
         // The yes to the copy has ended, so the preparation begins again without it, with its own first question.
         if (copyIsGone(result)) return { ...result, next: [withoutCopy(p, model)] };
@@ -607,7 +635,10 @@ async function prepareCall(p: Parsed, io: Io, run: Run, model: string, watch: bo
     }
   } catch (e) {
     if (e instanceof CliError && (e.exit === "refused" || e.exit === "machine")) {
-      return stopped(String(e.data?.reason ?? e.code), [e.message, e.hint].filter(Boolean).join(" "), { command: "prepare", data: { ...e.data, ...(e.data?.reason === "card_not_yet" && { resume: lines.again() }), checked: checkedOf(e.data) }, exit: e.exit, human: e.human, next: e.next, ifYes: e.data?.if_yes as Next | undefined });
+      const stop = stopped(String(e.data?.reason ?? e.code), [e.message, e.hint].filter(Boolean).join(" "), { command: "prepare", data: { ...e.data, checked: checkedOf(e.data) }, exit: e.exit, human: e.human, next: e.next, ifYes: e.data?.if_yes as Next | undefined });
+      // A public list that cannot identify the local GPU still points to the catalog.
+      const elsewhere = e.data?.reason === "card_not_yet" && (e.data.resume || p.flags.get("gpu") !== "here");
+      return elsewhere ? onAnotherComputer(stop, lines.there) : stop;
     }
     throw e;
   } finally { unlock(); }
@@ -628,7 +659,10 @@ async function previewOf(p: Parsed, io: Io, run: Run): Promise<Preview> {
   return (await run(line.argv.slice(1, -1), io)).data as Preview;
 }
 
-async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string, book: Book, lines: Lines,
+/** A completed login can be followed by a check in the same command. Keep its date out of saved approvals. */
+type PrepareIo = Io & { signed?: ReturnType<typeof signInDay> };
+
+async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope: string, book: Book, lines: Lines,
   askCopy: (copy: ConvertedCopy, workspace: Workspace | null) => Promise<Result>): Promise<Result | typeof ANEW> {
   const pin = pinOf(p), pinned = expectedWorkspace(p), agreed = str(p, "agreed"), again = lines.again;
   const check = settings(asPerson(p));
@@ -637,28 +671,34 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
   const step = (n: Next) => { io.signal?.throwIfAborted(); return run(n.argv.slice(1, -1), io); };
   let progress = book.read();
   if (progress?.over) return ANEW;
+  // Let a local refusal speak first. A missing GPU or a cached workspace must still leave a damaged sign-in visible.
+  const firstLook = here && (!progress || (!progress.approval && progress.container !== false));
+  const saved = localSignIn();
+  const checkSaved = saved.signed_in && !process.env.RIGHTNOW_TOKEN && !process.env.RIGHTNOW_PROFILE && !p.flags.has("profile") &&
+    (saved.signed_in === "unread" || store.where() === "file");
+  if (checkSaved && !firstLook) await current();
   // The yes to the lend was brought a moment ago, and the program that it started gets ready. Its code comes with its offer.
   const comes = await own?.offerComes(process.env, io.signal, Math.min(60, (io.waitCapS ?? 120) / 2) * 1000);
   if (comes) return lendComes(comes, again(agreed));
   let lookedHere = false, container = false;
   const preflight = async (): Promise<Result | undefined> => {
     lookedHere = true;
-    const machine = (await run(["doctor"], io)).data as Report & { own_wall?: string };
-    // A sentence-ending period must never become part of the copied workspace,
-    // revision or option. Leave the agent's explanation and steps intact.
-    const elsewhere = (reason: string, say: string): Result => {
-      // A named type defaults to one GPU. Substituting "here" can select the entire machine.
-      const stop = stopped(reason, say, { command: "prepare", data: { resume: again() } }), line = lineWords(p);
-      if (!say.includes(line) && reason !== "no_gpu") return stop;
-      return { ...stop, text: say.replaceAll(line, "the command below").replace("Run the same line", "Run the command below") + "\n" + line };
+    const machine = (await run(["doctor"], io)).data as Report & { own_wall?: string; setup?: ReturnType<typeof import("./machine/setup-text.ts").setupData> };
+    const elsewhere = (reason: string, say: string, away: boolean): Result => {
+      const stop = stopped(reason, say, { command: "prepare", data: { resume: again() } });
+      return away ? onAnotherComputer(stop, lines.there) : stop;
     };
     const warning = machine.checks?.find(c => c.id === "compiler" && c.result === "warn");
     // Doctor leaves out own_wall when a compiler is missing. No trial is needed to tell the person about a container.
     container = !!own && (machine.own_wall === own.IN_CONTAINER || (!!warning && own.wallWarning() === own.IN_CONTAINER));
     const wall = container && own?.IN_CONTAINER;
+    const setup = machine.setup, defaults = setup && "accelerator_defaults" in setup ? setup.accelerator_defaults : undefined;
+    const maker = machine.gpu_without_driver?.maker;
+    const driven = maker && setup?.accelerators.some(c =>
+      (c.driver_loaded ?? defaults?.driver_loaded) && (pciMaker(c.vendor_id ?? defaults?.vendor_id ?? null) ?? c.maker ?? defaults?.maker) === maker);
     const noGpu = () => {
       const why = machine.checks?.find(c => c.id === "gpu")?.why ?? unreadAdvice(machine)?.join(" ");
-      if (why && generalGpuAdvice(machine)) return why;
+      if (why && (generalGpuAdvice(machine) || driven)) return why;
       return ["No GPU was read on this computer.", why && why.replace(/^No GPU was read on this computer\.\s*/, ""),
         "Run the same line on the computer that has it.", RENT_GPU].filter(Boolean).join(" ");
     };
@@ -668,15 +708,18 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
       const nowhere = ["system_not_open", "wsl_not_open", "processor_not_open"].includes(machine.own_run.reason);
       const seen = machine.gpu_driver?.state === "no_tool" && machine.gpu && !machine.gpu.mixed && `Read on this computer: ${machine.gpu.count}x ${machine.gpu.name}.`;
       const says = [seen, machine.gpu === null && !nowhere && noGpu(), wall,
-        machine.own_run.says.replaceAll(hereLine(), lineWords(p)),
+        machine.own_run.says.replaceAll(hereLine(), awayLine(lines.there)),
         warning && !machine.own_run.says.includes(warning.why) && warning.why].filter(Boolean).join(" ");
-      return elsewhere(machine.own_run.reason, says);
+      return elsewhere(machine.own_run.reason, says, nowhere || machine.own_run.reason === "gpu_not_open" || (machine.gpu === null && p.flags.get("gpu") !== "here") ||
+        machine.own_run.reason.startsWith("container_") || (machine.own_run.reason === "kernel_too_old" && container));
     }
+    if (checkSaved && firstLook) await current();
     // Another type is no way on here: such a run is on their own GPU.
     if (!machine.gpu) {
       const other = await own?.refusesHere(process.env, null, { missingGpu: true, starts: "system" }) ?? [];
       return elsewhere("no_gpu", [noGpu(), wall, ...other.map(r => r.says),
-        warning && !other.some(r => r.reason === "no_compiler") && warning.why].filter(Boolean).join(" "));
+        warning && !other.some(r => r.reason === "no_compiler") && warning.why].filter(Boolean).join(" "),
+        !driven && (p.flags.get("gpu") !== "here" || machine.gpu_driver?.state !== "no_access"));
     }
     if (warning) return stopped("no_compiler", [wall, warning.why].filter(Boolean).join(" "), { command: "prepare", data: { resume: again(agreed) } });
     if (!own) return stopped("not_open", "This installation cannot lend a GPU. Use the released CLI on the computer with your GPUs.");
@@ -697,7 +740,7 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     }
   };
   // A question from an older CLI may have allowed a missing compiler. Recheck it before using its answer.
-  if (here && (!progress || (!progress.approval && progress.container !== false))) {
+  if (firstLook) {
     const stop = await preflight();
     if (stop) return stop;
   }
@@ -710,7 +753,6 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     }
     progress = undefined;
   }
-  const saved = localSignIn();
   const who = async (): Promise<Workspace> => {
     io.signal?.throwIfAborted();
     const result = await run(["whoami"], io);
@@ -726,8 +768,7 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
   let w: Workspace | null = local;
   try { if (!local) w = await who(); } catch (e) {
     if (!(e instanceof CliError) || !SIGNED_OUT.includes(e.code) || process.env.RIGHTNOW_TOKEN || e.data?.profile_selected) throw e;
-    if (pinned) throw e;
-    if (saved.signed_in === "unread") throw changedLogin();
+    if (pinned || saved.signed_in === "unread" || unreadSignIn(e)) throw e;
   }
   const ended = !w && (!!saved.id || progress?.ended === true);
   const ask = question(d, w && saved.id && saved.signed_in ? { ...w, slug: saved.signed_in } : w, ended, pin ?? pinned ?? null);
@@ -777,7 +818,7 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     io.agentOrder!.publicOnly = true;
     let result: Result | undefined;
     try { result = await step(checkLine(p, publicFlags, { "body-sha256": d.body_sha256 })); }
-    catch (e) { if (!(e instanceof CliError) || e.code !== "signed_out") throw e; }
+    catch (e) { if (!(e instanceof CliError) || e.code !== "signed_out" || unreadSignIn(e)) throw e; }
     finally { delete io.agentOrder!.publicOnly; }
     const offered = result && copyOffered(result);
     if (offered) return askCopy(offered, w);
@@ -787,7 +828,7 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     if (first) {
       if (!here) {
         book.forget();
-        return { command: "prepare", data: { state: "ask", say: `${first} Is there a GPU in this computer, and may I look at it? That look sends nothing.` },
+        return { command: "prepare", data: { state: "ask", ...forPerson(c), say: `${first} Is there a GPU in this computer, and may I look at it? That look sends nothing.` },
           ifYes: checkLine(p, settings(p).filter(([k]) => k !== "ours"), { own: true }, "prepare") };
       }
       state.looked = true;
@@ -873,24 +914,44 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     w = await who();
     if (state.authorizing && state.authorizing !== store.signInName()) throw changedLogin();
     if (a.workspace?.id !== w.id) { book.forget(); throw sameWorkspace(); }
+    io.signed = signInDay(a, false);
     state.workspace = w.id;
     save();
   }
   if (state.ready) {
+    // Read before repeating the invitation. Check its deadlines and the offer again after the read.
+    const seen = await watchPage(book, { ...io, waitCapS: state.plain ? 1 : GLANCE_S }, run, lines, state);
+    const told = seen.data as { state?: string; start_state?: string; start_unconfirmed?: boolean };
     const count = state.checked?.candidates?.[0]?.gpu_count ?? state.checked?.count;
     const late = [state.until, state.priceUntil, state.plain?.until].some(t => t !== undefined && Number.isFinite(t) && t <= Date.now());
-    const moved = !!state.code && (!count || own?.preparedCode(w.id, count, ...gpuSelection(state)) !== state.code ||
+    const moved = !state.plain && !!state.code && (!count || own?.preparedCode(w.id, count, ...gpuSelection(state)) !== state.code ||
       offerTime(own?.lentHere(process.env), state.code) !== state.offered_at);
-    if (!late && !moved) return state.ready;
-    // A press can succeed before either deadline. Ask the original page first.
-    const seen = await watchPage(book, { ...io, waitCapS: GLANCE_S }, run, lines);
-    const told = seen.data as { state?: string; start_state?: string; start_unconfirmed?: boolean; waiting_for?: string };
     // Only a fresh preparation can ask again after the original offer or page ended.
     if (state.plain && told.start_unconfirmed) return !agreed && own?.lentHere(process.env) === null ? ANEW : seen;
     if (!agreed && late && !seen.human && told.start_state === "ended" && told.state === "ended") return ANEW;
-    if (state.plain || late || told.start_unconfirmed || told.start_state !== "pending" || told.waiting_for || seen.human) return seen;
+    // watchHere verifies the exact local offer. A press or a lost reference cleared ready in watchPage.
+    if (!state.ready || late || seen.human) return seen;
+    if (told.start_unconfirmed) return !moved && seen.exit !== "stopped" ? state.ready : seen;
+    if (told.start_state !== "pending") return seen;
+    if (!moved) return state.ready;
     // The same page stays. This computer is lent again, or its new code is shown. Until then each call looks at the page first.
   }
+  const pendingWatch = (reply: Result): Result | undefined => {
+    const pending = (reply.data as { start_pending?: { expires_utc: string; waiting_for?: string } } | undefined)?.start_pending;
+    if (reply.human || !pending) return;
+    const wait = reply.next?.find(n => n.arguments.wait && n.arguments["start-attempt"] && n.arguments["workspace-id"] === state.workspace);
+    if (!wait) return;
+    // A read that could not clear the invitation for display must not erase the saved one.
+    if (!state.ready || pending.waiting_for) {
+      state.wait = wait.arguments;
+      state.until = Date.parse(pending.expires_utc);
+      delete state.ready;
+      save();
+    }
+    return { command: "prepare", data: { state: "waiting", start_state: "pending", start_pending: pending,
+      say: pending.waiting_for ? reply.text : "Start is still pending. Use next to keep watching.",
+      next_step: (reply.data as Check).next_step }, next: [lines.watch] };
+  };
   let page: Result | undefined;
   if (!state.checked) {
     let checked: Result, unasked: string | undefined;
@@ -914,6 +975,8 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     }
     const offered = copyOffered(checked);
     if (offered) return askCopy(offered, w);
+    const waiting = pendingWatch(checked);
+    if (waiting) return waiting;
     const c = checked.data as Check;
     if (c.this_computer && here) return stopped("this_computer", c.this_computer.says, { command: "prepare", data: { resume: againStep() } });
     if (c.resume && !c.startable && !named.recordFirst && !checked.human) return no({ ...checked, data: { ...c, resume: againStep() } });
@@ -950,19 +1013,21 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     if (code === null) return stopped("review_required", own.REVIEW_OFFER);
     if (!code) {
       const repo = sameModel(model, c.model) ? c.model : model;
-      const lend = await own.prepareHere(io, repo, { workspace: w.id, count, gpus: state.gpus, between: d.for_start_page?.between, revision: d.body.hf_revision }).catch(backToPrepare(againStep()));
+      const resume = state.wait || page ? again() : againStep();
+      const lend = await own.prepareHere(io, repo, { workspace: w.id, count, gpus: state.gpus, between: d.for_start_page?.between, revision: d.body.hf_revision }).catch(backToPrepare(resume));
       if (lend.command === "prepare" && (lend.data as { resume?: Next }).resume) return lend;
       const q = lend.data as { question?: string; card?: string; says?: string; until_utc?: string };
       const next = lend.ifYes ?? lend.next?.[0];
-      if (!q.question || next?.argv[1] !== "connect" || !next.arguments.agreed) return lendComes(lend, againStep());
+      if (!q.question || next?.argv[1] !== "connect" || !next.arguments.agreed) return lendComes(lend, resume);
       if (q.card) {
         state.shownGpus = typeof next.arguments.gpus === "string" ? next.arguments.gpus : undefined;
         save();
       }
       const price = c.at_most_cents !== undefined && c.at_most_cents !== state.amount && `At most ${usd(c.at_most_cents)}. ${ESTIMATE_TEXT}`;
-      const say = [repo !== model && hubNameLine(repo), q.says, price, PYTHON, q.until_utc && `The default lend ends at ${q.until_utc}.`].filter(Boolean).join(" ").replace(/\r?\n+/g, " ");
+      const opened = (state.ready?.data as { opened_at?: string } | undefined)?.opened_at ?? (page?.data as { start_pending?: { opened_at?: string } } | undefined)?.start_pending?.opened_at;
+      const say = [opened && PAGE_OPENED, repo !== model && hubNameLine(repo), q.says, price, PYTHON, q.until_utc && `The default lend ends at ${q.until_utc}.`].filter(Boolean).join(" ").replace(/\r?\n+/g, " ");
       return { command: "prepare", data: { state: q.card ? "lend" : "ask", ...(q.card && { card: q.card }), question: q.question, say, until_utc: q.until_utc,
-        resume: againStep(), next_step: AFTER_LEND }, ifYes: next };
+        resume, next_step: AFTER_LEND }, ifYes: next };
     }
     state.code = io.agentOrder!.machineCode = code;
     state.offered_at = offerTime(own.lentHere(process.env), code);
@@ -974,6 +1039,8 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     save();
     return state.ready;
   }
+  // A page inherited from Check has no registration step, even when the first check led to a lend.
+  if (!page && !state.start) page = await step(checkLine(p, check, { "workspace-id": w.id, "body-sha256": d.body_sha256 }));
   if (!page) {
     io.agentOrder!.terms = state.terms;
     io.agentOrder!.last = state.last;
@@ -988,15 +1055,23 @@ async function prepare(p: Parsed, io: Io, run: Run, model: string, scope: string
     if (offered) return askCopy(offered, w);
   }
   const wait = page.next?.find(n => n.arguments.wait && n.arguments["start-attempt"]);
+  if ((state.wait && wait && state.wait["start-attempt"] !== wait.arguments["start-attempt"]) ||
+      (!state.start && [page.ifYes, ...(page.next ?? [])].some(n => n?.arguments["start-only"]))) {
+    return stopped("review_required", "The Start page changed. Check the original workspace for a run. Do not submit again.");
+  }
+  const waiting = pendingWatch(page);
+  if (waiting) return waiting;
   if (!wait || page.human?.action !== "start_run") {
     // The page has another word for the kit's last start, and nothing was submitted. The next preparation checks anew.
     if (!state.attempt && state.last && !io.agentOrder!.last) book.forget();
     return no(page);
   }
+  if (!state.start) state.checked = page.data as Check;
   state.wait = wait.arguments;
   state.until = io.agentOrder!.pageUntil;
   state.priceUntil = io.agentOrder!.priceUntil;
-  state.ready = ready(w, d, c, page, lines.watch, state.code);
+  const status = page.data as { opened_at?: string; start_pending?: { opened_at?: string } };
+  state.ready = withOpening(ready(w, d, state.checked ?? c, page, lines.watch, state.code), status.opened_at ?? status.start_pending?.opened_at);
   save();
   return state.ready;
 }

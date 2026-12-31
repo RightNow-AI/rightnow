@@ -92,12 +92,8 @@ export interface StartSystem {
   remove(path: string): void;
   /** Whether a person types here themselves (profiles.ts personHere). Absent reads as yes (a stand-in system that does not say). */
   person?(io: Io): boolean;
-  /**
-   * Whether a GPU driver's device file is on this machine (Linux: /dev/nvidiactl, /dev/kfd or /dev/dxg). A machine that
-   * names itself Linux without one never pulls a kit: deploy refuses before anything is downloaded. Absent reads as yes
-   * (a stand-in system that does not say), so tests that stand in the machine keep working.
-   */
-  gpuPresent?: () => boolean;
+  /** A driver device or a GPU read here. A stand-in that says nothing leaves the check to the kit. */
+  gpuPresent?: () => boolean | Promise<boolean>;
   /**
    * Whether this process runs inside a container, read from the machine's own facts: /.dockerenv, /run/.containerenv, the
    * first process's cgroup, or an overlay root in the mount table. Never a flag or a variable. Absent reads as no.
@@ -149,7 +145,7 @@ export function openServeLog(path: string): number {
 export const REAL_SYSTEM: StartSystem = {
   platform: process.platform,
   person: io => personHere(io, process.env),
-  gpuPresent: () => servesKits(),
+  gpuPresent: async () => servesKits() || (await gpusNamed()).gpu !== null,
   isRoot: () => typeof process.getuid === "function" && process.getuid() === 0,
   portFree: (port) =>
     new Promise((done) => {

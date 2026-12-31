@@ -41,9 +41,13 @@ const TOKEN = /^[\x21-\x7e]{16,4096}$/;
  * store. It downloads the kits it was made for and says whose it is, and opens nothing else.
  */
 const KIT_KEY = /^rnkit_[A-Za-z0-9_-]{43}$/;
+function fixedToken(env: Env): string | undefined {
+  const raw = env.RIGHTNOW_TOKEN, trimmed = raw?.trim();
+  return trimmed?.startsWith("rnkit_") ? trimmed : raw;
+}
 export const isKitKey = (s: Pick<Session, "fixed" | "creds">): boolean => s.fixed && KIT_KEY.test(s.creds.access_token);
 /** The same, read before any session is made: a long step that would end in a send a kit key may not make. */
-export const kitKeySet = (env: Env): boolean => KIT_KEY.test(env.RIGHTNOW_TOKEN ?? "");
+export const kitKeySet = (env: Env): boolean => KIT_KEY.test(fixedToken(env) ?? "");
 const KIT_KEY_OPENS = /^\/(?:me|optimizations\/[^/]+\/kit)$/;
 const WHERE_MADE = "An owner of the workspace makes one on the run's Kit page: Key for a server.";
 const ASK_AN_OWNER = "Ask an owner of the workspace for a new one: it is made on the run's Kit page: Key for a server. Set it in your deploy system's secret store.";
@@ -90,7 +94,7 @@ export function toCredentials(base: string, body: unknown, now = Date.now()): Cr
 
 export async function current(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<Session> {
   const base = apiBase(env);
-  const t = env.RIGHTNOW_TOKEN;
+  const t = fixedToken(env);
   if (t !== undefined && t !== "") {
     // A key cut short by a copy is said here: RightNow would only answer that it knows no such key.
     if (t.startsWith("rnkit_") && !KIT_KEY.test(t)) throw new CliError("usage", "RIGHTNOW_TOKEN starts like a key for a server and is not a whole one.", "usage", `Set the whole key, or unset RIGHTNOW_TOKEN. Nothing was sent. A key is shown once, when it is made. ${WHERE_MADE}`);

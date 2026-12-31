@@ -4,7 +4,7 @@ import { withBackground } from "./deploy-background.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { current } from "../src/auth/session.ts";
+import { current, kitKeySet } from "../src/auth/session.ts";
 import { servesKits } from "../src/core/agent.ts";
 import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
@@ -117,6 +117,16 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
     expect((await cli(["login", "--workspace", "acme", "--json"])).code).toBe(0);
   });
 
+  test("a server key from a file can have whitespace around it, never inside it", async () => {
+    me = { workspace: { id: "ws_1", name: "Acme", slug: "acme" }, scope: "kit", kit_key: { name: "eu deploy", run: RUN } };
+    for (const wrapped of [KEY + "\n", KEY + "\r", " \t" + KEY + " \r\n"]) {
+      expect(kitKeySet(env(wrapped))).toBe(true);
+      const r = await cli(["login", "--json"], wrapped);
+      expect([r.code, r.doc.data?.state, reached]).toEqual([0, "kit_key", ["GET /me"]]);
+      expect(r.text).not.toContain("rnkit_k");
+    }
+  });
+
   test("login with a key never signs in, orders or changes workspace, and an ended key says to ask an owner", async () => {
     me = { workspace: { id: "ws_1", name: "Acme", slug: "acme" }, scope: "kit", kit_key: { name: "eu deploy", run: RUN } };
     for (const flag of ["--request", "--new"]) {
@@ -135,7 +145,7 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
     } finally {
       refuse = null;
     }
-    for (const cut of [KEY.slice(0, -3), KEY + "\n", KEY + "\r"]) {
+    for (const cut of [KEY.slice(0, -3), KEY.slice(0, 12) + "\n" + KEY.slice(12), KEY.slice(0, 12) + " " + KEY.slice(12)]) {
       const r = await cli(["login", "--json"], cut);
       expect([r.code, r.doc.error.code, r.doc.error.message, reached]).toEqual([2, "usage", "RIGHTNOW_TOKEN starts like a key for a server and is not a whole one.", []]);
       expect(r.text).not.toContain("rnkit_k");

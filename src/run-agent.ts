@@ -8,7 +8,7 @@
  * was charged and what came back, so no line here says either: that is for the order's own amounts.
  */
 import { readBetterSettings, type BetterSettings } from "./better-settings.ts";
-import { measuredLoad, requestLoad } from "./core/load.ts";
+import { measuredLoad } from "./core/load.ts";
 import { usd } from "./core/money.ts";
 import { cutTimes, gainSentence, HOLDS_ON, HOLDS_ON_SAYS, timesAt, timesFast, timesOnTop } from "./core/times.ts";
 import { kitInputsSaid, type KitInput } from "./kit-inputs.ts";
@@ -100,7 +100,10 @@ const MEASURED_CALL = {
 export function measuredCall(v: unknown): keyof typeof MEASURED_CALL | undefined {
   return typeof v === "string" && Object.hasOwn(MEASURED_CALL, v) ? v as keyof typeof MEASURED_CALL : undefined;
 }
-export const measuredCallSays = (g: Pick<AgentGain, "measured_call">) => g.measured_call ? MEASURED_CALL[g.measured_call] : null;
+export function measuredCallSays(g: Pick<AgentGain, "measured_call">, lead = ""): string | null {
+  const call = g.measured_call && MEASURED_CALL[g.measured_call];
+  return call && !lead.includes(call) ? call : null;
+}
 export interface AgentGain { measured_call?: keyof typeof MEASURED_CALL; gain_pct_at_least: number; times_at_least: number; gain_pct_middle: number | null; times_middle: number | null; /** Absent for a word of RightNow's that this version does not know: then its page says it, and no other thing is named in its place. */ beside?: (typeof BESIDE)[number];
   /** The measured load. Without a known comparison, keep the number and leave its unit unknown. */
   load?: number;
@@ -245,17 +248,19 @@ export function agentLasts(w: AgentWork): string | null {
  * The original's own time for one whole answer, with the load it was measured at (`load`), as RightNow says it. An older
  * answer does not say it: then the load of the order's own target (`open`) stands. A load that is not known is not said.
  */
-export const originalSays = (ms: number | null, open: number | null, load?: number): string | null =>
-  ms === null ? null : load !== undefined ? `${timeWords(ms)} for one whole answer, ${load === 1 ? "" : "at "}${requestLoad(load)}` : `${timeWords(ms)} for one whole answer${open === null ? "" : open === 1 ? `, ${requestLoad(1)}` : `, with ${n(open)} requests open`}`;
+export function originalSays(ms: number | null, open: number | null, load?: number, beside?: AgentGain["beside"]): string | null {
+  const count = load ?? open;
+  return ms === null ? null : `${timeWords(ms)} for one whole answer${count === null ? "" : `, ${measuredLoad(count, beside)}`}`;
+}
 
-/** The figures while it works. `open`: how many requests the order keeps open at once, when it is known. */
-export function agentRows(w: AgentWork, open: number | null): [string, string | null][] {
+/** The figures while it works. The order gives a fallback count, never the unit. */
+export function agentRows(w: AgentWork, open: number | null, beside?: AgentGain["beside"]): [string, string | null][] {
   return [
     ["tries", w.tries === null ? null : n(w.tries)],
     ["work", w.minutes === null ? null : `${n(w.minutes)} min${w.minutes_most !== null ? ` of at most ${n(w.minutes_most)}` : ""}`],
     // The count belongs to the check that runs now, never to an earlier one.
     ["asked", w.kit || w.state !== "judging" || w.asked === null ? null : `${n(w.asked)}${w.ask_most !== null ? ` of ${n(w.ask_most)}` : ""} requests`],
-    ["original", originalSays(w.original_ms, open, w.original_load)],
+    ["original", originalSays(w.original_ms, open, w.original_load, beside)],
   ];
 }
 
@@ -279,9 +284,9 @@ export const gainOnTheirs = (g: AgentGain): AgentGain => (g.beside === "library"
 /** The gain in words for an agent to say, with its load and what it was measured beside. */
 export const agentGainSays = (g: AgentGain): string => `${gainSentence(g.times_at_least, g.load, true, g.beside)}. ${g.holds_on ? `${HOLDS_ON_SAYS} ` : ""}${besideSays(g.beside)}${g.measured_call ? ` ${measuredCallSays(g)}` : ""}`;
 /** A gain never stands without what it was measured beside. A row without a name goes on with the one above it. `counted`: the check's own count of the answers stands beside it, and says it alone. */
-export const agentGainRows = (g: AgentGain, inputs?: readonly KitInput[], counted = false): [string, string | null][] => [
+export const agentGainRows = (g: AgentGain, inputs?: readonly KitInput[], counted = false, lead = ""): [string, string | null][] => [
   ["gain", `at least ${timesAt(g.times_at_least, g.load, g.beside)}`],
-  ["", measuredCallSays(g)],
+  ["", measuredCallSays(g, lead)],
   ["", g.holds_on ? HOLDS_ON_SAYS : null],
   // Two rows for one sentence, so that it stays inside a narrow terminal.
   ...besideSays(g.beside).split(/(?<=library,) /).map((part): [string, string] => ["", part]),
@@ -387,7 +392,10 @@ const SLOW_LINE: EndWords = { head: "Stopped before the end", line: "Your connec
 /** That word is read only beside the end that it explains. */
 export const readSlowLine = (b: Record<string, unknown>, end: AgentEnd | null | undefined): true | undefined => (end === "our_fault" && b.slow_line === true ? true : undefined);
 /** The first sentence under the head of a gain that has no kit. Without a figure it names none. */
-const gainMeasured = (g: AgentGain | null | undefined): string => (g ? `We measured your model at least ${timesFast(g.times_at_least)}${g.load === undefined ? "" : `, ${measuredLoad(g.load, g.beside)}`}.${g.holds_on ? ` ${HOLDS_ON_SAYS}` : ""}` : "This run confirmed a gain.");
+function gainMeasured(g: AgentGain | null | undefined, call?: AgentGain["measured_call"]): string {
+  const speed = g ? `We measured your model at least ${timesFast(g.times_at_least)}${g.load === undefined ? "" : `, ${measuredLoad(g.load, g.beside)}`}.` : "This run confirmed a gain.";
+  return [speed, measuredCallSays(g ?? { measured_call: call }), g?.holds_on && HOLDS_ON_SAYS].filter(Boolean).join(" ");
+}
 const needsCents = (d: Pick<Ended, "agent_end_why" | "live">): number | undefined => d.agent_end_why === "no_money" ? d.live?.agent_work?.needs_cents : undefined;
 /** The least that such a run needs, where a shared sentence says only that the limit was too low. */
 export const leastSays = (d: Pick<Ended, "agent_end_why" | "live">): string | null => { const needs = needsCents(d); return needs === undefined ? null : `For this model on this GPU, At most has to be at least ${usd(needs)}.`; };
@@ -395,20 +403,27 @@ export const leastSays = (d: Pick<Ended, "agent_end_why" | "live">): string | nu
  * Neither wording nor the presence of a shared sentence changes a result. */
 export function assessment(d: Ended) {
   const kind = d.agent_end && END_KIND[d.agent_end], why = d.end_reason ?? d.live?.no_gain_why;
-  const zero = nothingTried(d.live, d.tries);
-  const own = d.own_run?.end_why;
+  const zero = nothingTried(d.live, d.tries), machine = d.own_run?.end_why;
+  const untested = !!d.own_end_why || (!!machine && ["answers_alike", "nothing_measured", "inputs_not_offered"].includes(machine)) ||
+    d.end_reason === "nothing_judged" || d.live?.no_gain_why === "nothing_judged" || d.end_name === "nothing_tested" || zero;
+  // A machine can be returned after the order has reached its own verdict.
+  const finished = kind === "compared" || (!kind && (why === "answers_changed" || (!why && (d.live?.no_faster_version || d.answers_held))));
+  const namedNoGain = d.state === "no_gain" && d.end_name === "no_gain" && !!machine && machine !== "unknown" && machine !== "finished";
+  const own = (namedNoGain || (machine === "stopped" && finished && !untested)) ? undefined : machine;
   // Older orders can name the interruption on the machine alone.
   const interrupted = own && own !== "unknown" && !["finished", "answers_alike", "nothing_measured", "inputs_not_offered", "gain_too_large", "call_not_shown"].includes(own);
   const cut = d.state === "no_gain" && (kind === "gain_no_kit" || (kind !== "limit" &&
     (["stopped", "cancelled", "ours", "before_end", "could_not_run"].includes(d.end_name ?? "") || !!interrupted)));
-  const untested = !!d.own_end_why || (!!own && ["answers_alike", "nothing_measured", "inputs_not_offered"].includes(own)) ||
-    d.end_reason === "nothing_judged" || d.live?.no_gain_why === "nothing_judged" || d.end_name === "nothing_tested" || zero;
   const unpacked = fasterUnpacked(d);
-  const compared = !untested && !cut && !unpacked && d.end_name !== "no_kit" && (!own || own === "finished") && (kind === "compared" || (!kind && d.state === "no_gain" &&
-    (why === "answers_changed" || (!why && (d.live?.no_faster_version || d.answers_held || d.end_name === "no_gain")))));
-  return { cut, zero, untested, compared: !!compared, unpacked, kind };
+  const compared = !untested && !cut && !unpacked && d.end_name !== "no_kit" && (!own || own === "finished") &&
+    (kind === "compared" || (!kind && d.state === "no_gain" && (finished || (!why && d.end_name === "no_gain"))));
+  return { cut, zero, untested, compared: !!compared, unpacked, kind, namedNoGain };
 }
-export const endWords = (d: Ended): EndWords | null => {
+export const endWords = (d: Ended, call?: AgentGain["measured_call"]): EndWords | null => {
+  if (!d.agent_end && d.own_run && d.live && !d.end_reason && !d.live.no_gain_why) {
+    const result = assessment(d);
+    if (result.namedNoGain && result.compared) return END_WORDS.no_gain;
+  }
   if (d.agent_end === undefined) return d.state === "no_gain" && d.end_name === "settings" && !assessment(d).untested ? END_WORDS.settings_only : null;
   if (d.agent_end === "kept") return null;
   if (d.slow_line) return SLOW_LINE;
@@ -423,7 +438,7 @@ export const endWords = (d: Ended): EndWords | null => {
     return d.agent_end === "out_of_time" ? { ...UNPACKED, line, next: shared ? SAME_LIMIT_SHARED : SAME_LIMIT }
       : { ...UNPACKED, line: chargedNothing(d) ? `${line} That is on our side.` : line };
   }
-  if (d.agent_end === "gain_no_kit") return { ...END_WORDS.gain_no_kit, line: `${gainMeasured(d.agent_gain)} ${END_WORDS.gain_no_kit.line}` };
+  if (d.agent_end === "gain_no_kit") return { ...END_WORDS.gain_no_kit, line: `${gainMeasured(d.agent_gain, call)} ${END_WORDS.gain_no_kit.line}` };
   if (result.kind === "settings" && result.untested) return { ...END_WORDS.settings_only, line: "The gain comes from settings alone, so there is no kit." };
   if (result.kind === "compared" && !result.compared) {
     if (d.own_run?.end_why === "unknown") return { head: ENDED, line: endOnPage(d.id), next: null };

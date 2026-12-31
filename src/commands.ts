@@ -35,7 +35,7 @@ import { CHANGELOG, UPGRADE } from "./upgrade.ts";
 import { renewal } from "./renew.ts";
 import { newerLine, newerVersion, saysNewer } from "./newer.ts";
 import { OURS_HELP } from "./place.ts";
-import { besideLink, doctorCounts, linkSays, localSignIn, previewParams, REMOTE_COMMANDS, takesFolders, typedOrder, withBrief } from "./remote.ts";
+import { besideLink, closedOrderFolder, doctorCounts, linkSays, localSignIn, previewParams, REMOTE_COMMANDS, takesFolders, typedOrder, withBrief } from "./remote.ts";
 import { PLACE_COMMAND } from "./place-line.ts";
 import { WHY } from "./prepared.ts";
 import { followsPress, watchPress } from "./watch-press.ts";
@@ -48,9 +48,8 @@ import { SHAPE_COMMAND } from "./shape/shape.ts";
 import { noteBench, noteReplays } from "./brief/asked.ts";
 import { briefCommand, SENDING_OPEN } from "./brief/command.ts";
 import { modelsCommand, modelsDigestFlag, modelsFlag, namesRecord, recordFlag } from "./models/road.ts";
-import { WALL_CHECK } from "./own/able.ts";
 import { dataFits, SHORT_HELP, textFits, type ShortHelp } from "./short-help.ts";
-import { foldersOpen, noFolders, offerShown, ownCommand, ownPart } from "./own/road.ts";
+import { foldersOpen, lentHere, offerShown, ownCommand, ownPart } from "./own/road.ts";
 import { ownLend } from "./lend-here.ts";
 import { todayHere, whoHere } from "./today.ts";
 import { checkHere, copyAtTerminal, endedHere, forPerson, inProcess, keepOnDisk, orderHere } from "./person-order.ts";
@@ -314,7 +313,7 @@ export const COMMANDS: Command[] = [
         description: "Hugging Face ID (org/name), org/name@COMMIT or a commit URL. Check config.json, safetensors, cache and home space, GPUs and engine offline. Try HF_HUB_CACHE, then HF_HOME/hub. Next try XDG_CACHE_HOME/huggingface/hub, then ~/.cache/huggingface/hub. " + DISK_GUIDE,
       },
       { name: "kit-dir", type: "string", description: "With --for, ask before checking free space in an existing absolute local folder." },
-      { name: "network", type: "boolean", description: "Use alone to probe service addresses and list blocked ones." },
+      { name: "network", type: "boolean", description: "List blocked addresses. With --for, ask Hugging Face for a model file." },
       { name: "report", type: "boolean", description: "Alone: a text for support, which the person reads first. Sends nothing." },
       { name: "out", type: "string", mcp: false, description: "With --report, write that text to this new file." },
     ],
@@ -337,12 +336,6 @@ export const COMMANDS: Command[] = [
         if (e instanceof CliError && e.code === "exists") throw new CliError("exists", e.message, "refused", "Choose another name.");
         throw e;
       }
-      if (bool(p, "network")) {
-        if (p.flags.has("for") || p.flags.has("kit-dir")) throw usage("--network is a look of its own.", "Leave --for and --kit-dir out.");
-        const r = await networkHere({ signal: io.signal });
-        return { command: "doctor", data: { ...r.data, signed_in: localSignIn().signed_in }, text: r.text, ...(!r.open && { exit: "network" as const,
-          exitMeans: r.data.cause === "offline" ? r.text.split("\n", 1)[0]! : "This network blocks an address that RightNow needs. data.blocked names it. This command did not fail." }) };
-      }
       const named = str(p, "for"), target = named === undefined ? undefined : doctorModel(named);
       // The id names a folder in the cache, so it is checked strictly first, and never echoed when it is refused.
       if (target === null) {
@@ -352,19 +345,29 @@ export const COMMANDS: Command[] = [
           person: hint + helpExample(line, process.stderr.isTTY === true),
         });
       }
+      if (bool(p, "network")) {
+        if (p.flags.has("kit-dir")) throw usage("--network cannot check free space.", "Leave --kit-dir out.");
+        const r = await networkHere({ signal: io.signal, target });
+        return { command: "doctor", data: { ...r.data, signed_in: localSignIn().signed_in }, text: r.text, ...(!r.open && { exit: "network" as const,
+          exitMeans: r.data.cause === "offline" ? r.text.split("\n", 1)[0]! : "This network blocks an address that RightNow needs. data.blocked names it. This command did not fail." }) };
+      }
       const dir = str(p, "kit-dir"), model = target?.model;
       if (dir !== undefined && !model) throw usage("Use --kit-dir with --for ORG/NAME.");
       const look = await readSetup({ ...target, kitDir: dir }), { machine, ready, working } = look;
-      const free = ownCommand() && machine.gpu && !machine.own_run && (!machine.own_wall || machine.own_wall.startsWith(WALL_CHECK)) && !working ? machine.gpu.count : null;
+      const lending = ownCommand()?.DOCTOR_LENDING;
+      const free = lending && machine.gpu && !machine.own_run && (!machine.own_wall || machine.own_wall.startsWith(lending.wall)) && !working ? machine.gpu.count : null;
       const today = todayHere(whoHere(process.env).who, free);
       const counts = model === undefined ? doctorCounts(machine.gpu, !machine.own_run, machine.gpus) : {};
-      const next = counts.next && counts.hint ? counts.hint : setupNext(look);
+      const waiting = !machine.gpu && machine.lending && "run_id" in machine.lending ? machine.lending : undefined;
+      const next = waiting && lending ? lending.driver : counts.next && counts.hint ? counts.hint : setupNext(look);
       const intro = today.data.sign_in === "none" ? "Not signed in." : today.data.sign_in === "unread" ? "Sign-in not known." : today.text;
       const auto = renewal.showsMode && renewal.status(), renews = auto && fitHint(renewal.manualLine() ?? [`Automatic updates are set to ${auto.mode}.`, auto.reason,
         auto.hold?.reason !== auto.reason && auto.hold?.reason].filter(Boolean).join(" "), 80);
-      const data = { ...machine, ...(io.json && { signed_in: localSignIn().signed_in }), today: today.data, ...(auto && { auto_update: auto }),
+      const data = { ...(waiting && { lending: waiting }), ...machine, ...(io.json && { signed_in: localSignIn().signed_in }), today: today.data, ...(auto && { auto_update: auto }),
         setup: setupData(look, next), ...(ready && { for: ready }) };
-      return { command: "doctor", data, text: [setupText(look, intro, counts.text, next), renews].filter(Boolean).join("\n"), ...(counts.next && { next: counts.next }) };
+      // Keep the run ahead of the machine details, even on a short screen.
+      const details = waiting ? { ...look, machine: { ...machine, lending: undefined } } : look;
+      return { command: "doctor", data, text: [waiting && fitHint(waiting.says, 80), setupText(details, intro, counts.text, next), renews].filter(Boolean).join("\n"), ...(counts.next && { next: counts.next }) };
     },
   },
   GPU_TEST_COMMAND,
@@ -463,9 +466,9 @@ export const COMMANDS: Command[] = [
           const text = [heading, notice, "guide_sha256 " + GUIDE_SHA256, "", fragment.trimEnd()].join("\n");
           return { command: "guide", data, text };
         }
-        // The first step brings the Never lines: an agent that starts here from the short prompt has read them before it acts.
+        // A host can cut the complete first step. Keep the Never lines ahead of its instructions, as on the overview.
         const never = step === 1 ? { never: NEVER } : {};
-        return { command: "guide", data: { guide: whole, prompt: null, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256, step, whole: bool(p, "all"), ...never },
+        return { command: "guide", data: { ...never, guide: whole, prompt: null, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256, step, whole: bool(p, "all") },
           text: whole.trimEnd() + (step === 1 ? "\n\nThese hold for every step:\n\n" + NEVER : "") };
       }
       if (bool(p, "check")) {
@@ -477,7 +480,7 @@ export const COMMANDS: Command[] = [
       const text = `Paste this into your coding agent:\n\n${SHORT_PROMPT}\n\nFor the topic list, run rightnow guide --help --human.`;
       // With the CLI's own version and path, so that an agent's first call answers what it would run a second one for.
       const { version, executable, script, path_first, plain_rightnow } = shellVersion();
-      return { command: "guide", data: { ...(io.json && io.entry === "shell" && { version, executable, ...(script && { script }), path_first, plain_rightnow }), guide: io.entry === "mcp" ? MCP_PAGE : PAGE, never: NEVER, prompt: null, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256 }, text };
+      return { command: "guide", data: { ...(io.json && io.entry === "shell" && { version, executable, ...(script && { script }), path_first, plain_rightnow }), never: NEVER, guide: io.entry === "mcp" ? MCP_PAGE : PAGE, prompt: null, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256 }, text };
     },
   },
   {
@@ -603,7 +606,7 @@ export const COMMANDS: Command[] = [
     ? { ...c, run: async (p: Parsed, io: Io) => {
       if (!named(p) || !forPerson(p, io, {})) return followsPress(p) ? watchPress(p, io, { start: c.run, run: inProcess(find) }) : copyAtTerminal(p, io, c.run(p, io), inProcess(find));
       // A terminal order signs in before its check. Ask the public list first for a folder.
-      if (p.flags.has("made-from") && foldersOpen() && !await takesFolders(io.signal)) throw noFolders();
+      if (p.flags.has("made-from") && foldersOpen() && !await takesFolders(io.signal)) throw closedOrderFolder();
       return orderHere(p, io, { run: inProcess(find), keep: keepOnDisk(), typed: q => { typedOrder(q); const says = linkSays(q); if (says) io.err(says); }, ...(OWN && { lend: ownLend(OWN) }) });
     } }
     : c.words.join(" ") === "check" ? { ...c, run: async (p: Parsed, io: Io) => { return named(p) && forPerson(p, io, {}) ? besideLink(await checkHere(p, io, { run: inProcess(find), check: c.run, typed: typedOrder }), p) : copyAtTerminal(p, io, c.run(p, io), inProcess(find)); } }
@@ -1150,6 +1153,7 @@ const ORDER_FLAGS = {
 } as const;
 const AS_ROOT_FLAG = ["", "In a root shell, run the kit's own programs as root.\nWithout it they run as an ordinary user."] as const;
 const KIT_RUN_FLAGS = { model: MODEL_DIR_FLAG, run: ["", "Run here even with no terminal, as a process manager does."] } as const;
+const MANIFEST_SCOPE = "For a kit that starts an engine other pods can reach.";
 const KIT_FOLDER_HELP = "Keep the exact kit folder returned (kit_dir in JSON). Use the same model folder for verification and serving.\n" +
   "For downloads, keep the same workspace and run ID. A kit key stays separate.";
 const KIT_START_HELP = "The example previews the command.\n" +
@@ -1218,7 +1222,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     flags: {
       for: ["MODEL", "Check org/name, org/name@COMMIT or a commit URL."],
       "kit-dir": ["DIR", "With --for, ask before checking free space. Use an existing absolute local folder."],
-      network: ["", "Use alone to list blocked service addresses. Sends no machine details."],
+      network: ["", "List blocked addresses. With --for, ask Hugging Face for a file. Sends no machine details."],
       report: ["", "Use alone for one text to read and then give to support. Sends nothing."],
       out: ["FILE", "With --report, write the text to this new file."],
     },
@@ -1729,7 +1733,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   "kit manifest": {
     also: "rightnow kit manifest --image IMAGE_REF --replicas 2 KIT_DIR",
     sections: { name: "Deployment", "kit-claim": "Volumes" },
-    line: "Print a Kubernetes Deployment and Service for the kit.",
+    line: "Print a Kubernetes Deployment and Service for an engine other pods can reach.",
     more: "Save the output to kit.yaml. Nothing is applied.",
     details:
       "Both stock and optimized pods run as a non-root user. Include python3 and set a numeric user ID in the image. Allow reads on both volumes and writes to /tmp.\n" +
@@ -1896,12 +1900,23 @@ const BEGIN = {
   for_people: "For text that a person reads, add --human.",
 } as const;
 
-/** `rightnow` alone, for an agent: the first steps, then what there is, one line each. The text is the same help as ever. */
-export const firstAnswer = (offered = false): Result => ({ command: "help", text: firstHelp(), data: { ...BEGIN,
-  commands: Object.fromEntries(HELP_GROUPS.map(g => [g.title, Object.fromEntries(g.items)])),
-  details: "All commands with their options: rightnow help all --json. One command: rightnow COMMAND --help --json", version: VERSION },
-  // This computer is offered: that line only reads, and it says the code that the person compares on the Start page.
-  ...(offered && { next: [{ ...nextStep(["connect"], null, { show: true }), tool: null }] }) });
+/** Only local run facts belong before start_here. The offer can also hold a run whose full order has not arrived. */
+function firstRun(env: Record<string, string | undefined>) {
+  const here = lentHere(env);
+  if (here?.what !== "run") return;
+  const id = here.run ?? here.held_by;
+  return { state: here.works ? "run" : here.stopped ? "stop_unconfirmed" : "waits", ...(id && { run_id: id }), ...(here.until_utc && { until_utc: here.until_utc }) };
+}
+
+/** `rightnow` alone, for an agent. The text is the same help as ever. */
+export function firstAnswer(offered = false, env: Record<string, string | undefined> = process.env): Result {
+  let run;
+  try { run = firstRun(env); } catch { /* Help still works when this home cannot be read. */ }
+  return { command: "help", text: firstHelp(), data: { ...(run && { run_here: run }), ...BEGIN,
+    commands: Object.fromEntries(HELP_GROUPS.map(g => [g.title, Object.fromEntries(g.items)])),
+    details: "All commands with their options: rightnow help all --json. One command: rightnow COMMAND --help --json", version: VERSION },
+    ...((run || offered) && { next: [{ ...nextStep(["connect"], null, run ? { status: true } : { show: true }), tool: null }] }) };
+}
 
 /** This sign-in's workspace offers this computer now. Read here alone, with no request. */
 export const offerStands = (): boolean => offerShown(process.env) !== null;
@@ -1939,7 +1954,12 @@ export function groupResult(word: string, whole = false): Result {
 }
 
 /** The rows of short-help.ts, and that of `connect`, whose words all stand in src/own. */
-const SHORT: Readonly<Record<string, ShortHelp>> = { ...SHORT_HELP, ...(OWN ? { connect: connectShort(OWN) } : {}) };
+const manifestHelp = SHORT_HELP["kit manifest"]!;
+const SHORT: Readonly<Record<string, ShortHelp>> = {
+  ...SHORT_HELP,
+  "kit manifest": { ...manifestHelp, says: MANIFEST_SCOPE + "\n" + manifestHelp.says, agent: MANIFEST_SCOPE + " " + manifestHelp.agent },
+  ...(OWN ? { connect: connectShort(OWN) } : {}),
+};
 function connectShort({ CONNECT_HELP: own, connectCommand }: NonNullable<typeof OWN>): ShortHelp {
   const page = Object.fromEntries(["show", "hours", "fetch-model", "ask-each", "stop", "agreed"].map(name => [name, own.short[name] ?? own.flags[name]![1].split("\n").join(" ")]));
   // An agent also reads that it is asked before a paid run ends, and what one yes is good for: the last sentence of each.
@@ -2043,7 +2063,12 @@ function codexExample(columns: number, full = EXAMPLES["setup agent"]!): string 
 }
 
 function codexPreview(columns: number): string[] {
-  return ["Preview Codex without signing in", exampleLine(codexExample(columns), columns), ""];
+  return [
+    ...wrap("Preview Codex without signing in. The default allows only a version check.", columns),
+    exampleLine(codexExample(columns), columns), "",
+    ...wrap("Plan locally in Codex. Codex may retain typed settings.", columns),
+    exampleLine(codexExample(columns, "rightnow setup agent --target codex --plan-only"), columns), "",
+  ];
 }
 
 function claudePreview(columns: number, explain = false): string[] {
@@ -2095,6 +2120,7 @@ export function firstHelp(columns = helpWidth(), terminal = process.stdout.isTTY
     ...FIRST_GROUPS.flatMap(g => ["", `${g.title}:`,
       ...keyRows(g.lines.flatMap(name => known.has(name) ? [[name, known.get(name)!] as const] : []), columns, width, true)]),
     "", "rightnow COMMAND --help", "--json for agents. -q for quiet.",
+    ...wrap("Use upgrade for the CLI and update for a kit. See profile, completion and mcp.", columns),
     "More: rightnow help all",
   ].join("\n");
 }

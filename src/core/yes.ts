@@ -1,46 +1,109 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createInterface, type Interface } from "node:readline";
-import { Writable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
+import { emptied } from "../own/road.ts";
 import { EXIT } from "./errors.ts";
-import { still } from "./live.ts";
+import { atOnce, still } from "./live.ts";
+import { reached } from "./stderr.ts";
 
 /**
  * One line typed at the terminal, on stdin, after `question` on stderr: yes only for y or yes. `enter`: an empty line is a yes
  * too, where the question says so ([Y/n]) and a yes commits to nothing. null is Ctrl-C at the question, which is no answer.
  */
-export const answeredYes = (question: string, signal?: AbortSignal, enter = false, at?: Keyboard): Promise<boolean | null> =>
-  answered(question, a => (enter && a.trim() === "") || /^\s*y(?:es)?\s*$/i.test(a), signal, at);
+export const answeredYes = (question: string, signal?: AbortSignal, enter = false, at?: Keyboard, press?: QuestionPress): Promise<boolean | null> =>
+  answered(question, a => (enter && a.trim() === "") || /^\s*y(?:es)?\s*$/i.test(a), signal, at, press);
 /** The same where only `words` are a yes. The question shows them, and they are new each time: an answer written before it is none. */
 export const answeredWith = (question: string, words: string, signal?: AbortSignal): Promise<boolean | null> => answered(question, a => a.trim() === words, signal);
 
 /** Where a question stands and its answer is typed. A test names its own. */
 export interface Keyboard { input: NodeJS.ReadableStream; output: NodeJS.WritableStream }
 
-async function answered(question: string, yes: (answer: string) => boolean, signal?: AbortSignal, { input, output }: Keyboard = { input: process.stdin, output: process.stderr }): Promise<boolean | null> {
+interface QuestionPress { counts(): boolean; paid(): boolean; answered(): void; gone(): void }
+async function answered(question: string, yes: (answer: string) => boolean, signal?: AbortSignal, at?: Keyboard, press?: QuestionPress): Promise<boolean | null> {
+  const answer = await questionLine(question, signal, at, press);
+  return answer === null ? null : answer !== undefined && yes(answer);
+}
+
+/** Draw the question straight away, with the keyboard to itself. Only pass keys to its reader once
+ * every write, including the last prompt, has finished. A partial line typed earlier stays outside too. */
+export async function afterQuestion<T>(ask: (keys: NodeJS.ReadableStream) => Promise<T>, signal?: AbortSignal,
+  { input, output }: Keyboard = { input: process.stdin, output: process.stderr }, press?: QuestionPress): Promise<T | null | undefined> {
   if (signal?.aborted) return null;
   return await alone(async () => {
-    const rl = createInterface({ input, output, terminal: true });
-    const close = () => rl.close();
-    signal?.addEventListener("abort", close, { once: true });
-    // A terminal that closed under the question gives no answer. The reader hands its error on, and one that nobody hears ends this program.
-    input.on("error", close);
-    rl.on("error", close);
+    const tty = input as NodeJS.ReadStream, keys = new PassThrough();
+    const ended = Promise.withResolvers<null | undefined>();
+    let ready = false, raw = false, gone = false;
+    const stop = () => ended.resolve(null), closed = () => { gone = true; ended.resolve(undefined); };
+    // Ending a stream can close its reader after the next question already owns the terminal.
+    const mode = (on: boolean) => {
+      if (raw === on) return;
+      try { tty.setRawMode?.(on); raw = on; } catch { closed(); }
+    };
+    const forward = (data: Buffer) => { if (ready) keys.write(data); };
+    signal?.addEventListener("abort", stop, { once: true });
+    input.on("error", closed).on("end", closed).on("close", closed);
+    output.on("error", closed).on("close", closed);
     try {
-      return await new Promise<boolean | null>((done) => {
-        rl.on("SIGINT", () => {
-          output.write("\n");
-          done(null);
-        });
-        rl.on("close", () => done(signal?.aborted ? null : false));
-        rl.question(question, (a) => done(yes(a)));
-      });
+      if (!input.readable || !output.writable) return;
+      // The lend and its card can already be above the place for the answer.
+      if (output === process.stderr && !await Promise.race([reached(), ended.promise])) return signal?.aborted ? null : undefined;
+      if (tty.isTTY) {
+        const before = await emptied(closed, signal, tty, press);
+        if (before !== "ready") return before === "closed" ? undefined : null;
+        Object.assign(keys, { setRawMode: mode });
+      }
+      if (signal?.aborted) return null;
+      if (gone) return;
+      input.on("data", forward);
+      input.resume();
+      input.read();
+      let answer!: Promise<T>;
+      atOnce(() => { answer = ask(keys); });
+      // Even a plain numbered menu must discard a partial line while its last write waits.
+      const plain = tty.isTTY && !raw;
+      if (plain) mode(true);
+      const visible = (ok: boolean) => {
+        if (plain) mode(false);
+        if (ok) ready = true;
+        else closed();
+      };
+      if (output === process.stderr) void reached().then(visible);
+      else if (output instanceof Writable && output.writableLength === 0) visible(!output.errored);
+      else output.write("", error => visible(!error));
+      return await Promise.race([answer, ended.promise]);
     } finally {
-      signal?.removeEventListener("abort", close);
-      input.off("error", close);
-      rl.close();
+      signal?.removeEventListener("abort", stop);
+      input.off("data", forward).off("error", closed).off("end", closed).off("close", closed);
+      output.off("error", closed).off("close", closed);
+      input.pause();
+      mode(false);
+      keys.end();
     }
   }, input);
+}
+
+/** An empty line is Enter. Ctrl-C or cancellation is null. A closed terminal is neither. */
+export async function questionLine(question: string, signal?: AbortSignal, at?: Keyboard, press?: QuestionPress): Promise<string | null | undefined> {
+  const output = at?.output ?? process.stderr;
+  const answer = await afterQuestion(input => new Promise<string | null | undefined>(done => {
+    const line = createInterface({ input, output, terminal: true, historySize: 0 });
+    line.on("error", () => line.close());
+    line.on("close", () => done(undefined));
+    line.on("SIGINT", () => {
+      output.write("\n");
+      if (press?.counts() ?? true) { done(null); line.close(); return; }
+      // One press warns during a paid run. Discard any part of the answer and ask again.
+      for (const name of ["e", "u"]) line.write(null as unknown as string, { ctrl: true, name });
+      line.prompt();
+    });
+    line.question(question, value => { done(value); line.close(); });
+  }), signal, at, press);
+  if (!signal?.aborted) {
+    if (answer === undefined) press?.gone();
+    else if (answer !== null) press?.answered();
+  }
+  return signal?.aborted ? null : answer;
 }
 
 /**

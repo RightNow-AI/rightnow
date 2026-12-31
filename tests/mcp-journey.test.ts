@@ -637,7 +637,7 @@ describe("the guide one step at a time (G16)", () => {
       for (const line of part.split("\n")) expect(GUIDE).toContain(line);
     }
     const whole = (await cmd.run(parse(["guide"]), io)) as any;
-    expect(Object.keys(whole.data)).toEqual(["guide", "never", "prompt", "guide_url", "guide_sha256"]);
+    expect(Object.keys(whole.data)).toEqual(["never", "guide", "prompt", "guide_url", "guide_sha256"]);
     expect(((await cmd.run(parse(["guide", "--all"], new Set(["all"])), { ...io, json: true })) as any).data).toEqual(whole.data);
     for (const bad of [["--step", "0"], ["--step", "12"], ["--step", "2.5"], ["--step", "3", "--check"]]) {
       let code = "";

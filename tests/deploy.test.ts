@@ -1,11 +1,15 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import * as agent from "../src/core/agent.ts";
+import * as doctor from "../src/machine/doctor.ts";
 import { withBackground } from "./deploy-background.ts";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { commandHelp, find } from "../src/commands.ts";
 import { parse } from "../src/core/args.ts";
+import { orderFollowups } from "../src/core/read-workspace.ts";
+import { fileSelection } from "../src/core/run-settings.ts";
 import { CliError } from "../src/core/errors.ts";
-import { emit, emitError, errorBody, nextLine, shellQuote, type Io, type Result } from "../src/core/output.ts";
+import { commandLine, emit, emitError, errorBody, nextLine, shellQuote, type Io, type Result } from "../src/core/output.ts";
 import { pathWord } from "./path-word.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { toError } from "../src/api/client.ts";
@@ -16,7 +20,7 @@ import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
 import { writeHome } from "../src/kit/home.ts";
 import { gpuGuard, unreadHint } from "../src/kit/local.ts";
 import { MANIFEST_FILE } from "../src/kit/pull.ts";
-import { argvOf, toolList } from "../src/mcp.ts";
+import { argvOf, toolBody, toolList } from "../src/mcp.ts";
 import { stepsOf, yesApart } from "./steps.ts";
 
 // `rightnow deploy RUN`, part 1: follow the original verification until it ends, never starting a server. Each step is the
@@ -603,14 +607,129 @@ describe("rightnow deploy", () => {
     expect(s.calls).toEqual([]);
   });
 
-  test("Linux with no GPU device file: gpu_unread before anything is pulled, with no person's pay block (nothing to pay: the machine is wrong)", async () => {
+  test("offline advice keeps the selected download and never selects a kit again by run", async () => {
+    const files = fileSelection(RUN, "example"), workspace = "20000000-0000-4000-8000-000000000005";
+    const s = steps(), system = { ...LINUX, platform: "win32" };
+    for (const scope of [{ "workspace-id": workspace }, { workspace: "example" }, { "run-settings": files }]) {
+      const e = await orderFollowups(RUN, scope)(() => deploy({ id: RUN, io }, s.steps, system).catch(x => x)) as CliError;
+      expect(e.code).toBe("kit_os");
+      expect(e.hint).not.toContain(`kit pack ${RUN}`);
+      const pull = e.hint!.split("kit pull ")[1]!.split("--json")[0]!;
+      expect(pull).toContain(scope.workspace ? "--workspace example" : scope["workspace-id"] ? "--workspace-id " + workspace : "--expect-files " + files);
+    }
+    const e = await deploy({ id: RUN, io, expectKit: "kit_picked", gpu: "sample_gpu" }, s.steps, system).catch(x => x) as CliError;
+    const pull = e.hint!.split("kit pull ")[1]!.split("--json")[0]!;
+    for (const arg of [RUN, "--expect-kit kit_picked", "--gpu sample_gpu", "--no-send"]) expect(pull).toContain(arg);
+    expect(e.hint).not.toContain(`kit pack ${RUN}`);
+    expect(e.hint).toContain("data.kit_dir");
+    expect(e.hint).not.toContain("--post");
+    expect(s.calls).toEqual([]);
+  });
+
+  test("a person can carry the selected kit offline without losing the download checks", async () => {
+    const lines: string[] = [], s = steps();
+    const person: Io = { out: () => {}, err: x => lines.push(x), json: false };
+    const files = fileSelection(RUN, "example"), workspace = "20000000-0000-4000-8000-000000000005";
+    const e = await orderFollowups(RUN, { "workspace-id": workspace, "run-settings": files })(() =>
+      deploy({ id: RUN, io: person, expectKit: "kit_picked", gpu: "sample_gpu" }, s.steps, { ...LINUX, platform: "win32" }).catch(x => x)) as CliError;
+    expect(emitError(person, "deploy", e)).toBe(8);
+    const text = lines.join("\n").replace(/\s+/g, " ");
+    for (const command of ["deploy", "kit pull"]) {
+      const line = text.split(`${command} ${RUN} `)[1]?.split(". ")[0] ?? "";
+      for (const flag of [`--workspace-id ${workspace}`, `--expect-files ${files}`, "--expect-kit kit_picked", "--gpu sample_gpu", "--no-send"]) expect(line).toContain(flag);
+    }
+    expect(text).toContain("kit pack KIT_DIR");
+    expect(text).not.toContain(`kit pack ${RUN}`);
+    expect(text).not.toMatch(/data\.kit_dir|--json|--post/);
+    expect(s.calls).toEqual([]);
+  });
+
+  test("offline MCP keeps the other computer's command and uses only listed tools here", async () => {
+    const files = fileSelection(RUN, "example"), workspace = "20000000-0000-4000-8000-000000000005";
+    const s = steps(), tool = { ...io, entry: "mcp" as const };
+    const e = await orderFollowups(RUN, { "workspace-id": workspace, "run-settings": files })(() =>
+      deploy({ id: RUN, io: tool, expectKit: "kit_picked", gpu: "sample_gpu" }, s.steps, { ...LINUX, platform: "win32" }).catch(x => x)) as CliError;
+    for (const full of [false, true]) {
+      const shown = full ? undefined : new Set(["rightnow_deploy", "rightnow_kit_pull"]);
+      const { hint } = toolBody(errorBody("deploy", e), shown).error as { hint: string };
+      expect(hint).toContain(`rightnow deploy ${RUN}`);
+      expect(hint).not.toContain("rightnow_deploy");
+      const pull = hint.split("rightnow_kit_pull ")[1]?.split("}")[0] ?? "";
+      for (const value of [RUN, "dir:KIT_HOME", workspace, files, "kit_picked", "sample_gpu", '"no-send":true']) expect(pull).toContain(value);
+      expect(hint).toContain(full ? "rightnow_kit_pack {kit:KIT_DIR}" : "kit pack KIT_DIR --json");
+      expect(hint).not.toContain(`kit pack ${RUN}`);
+    }
+    expect(s.calls).toEqual([]);
+  });
+
+  test("a checked kit on the wrong system packs its own folder, including spaces", async () => {
+    const dir = kitFolder("pack this one"), expectKit = "kit_picked";
+    const s = steps({ check: async () => ok({ run_id: RUN, kit_id: expectKit, kit_dir: dir, runs_here: false }) });
+    const e = await deploy({ id: RUN, io, dir, expectKit }, s.steps).catch(x => x) as CliError;
+    expect(e.code).toBe("kit_os");
+    expect(e.hint).toContain(commandLine(["kit", "pack", dir, "--json"]));
+    const hint = (toolBody(errorBody("deploy", e)).error as { hint: string }).hint;
+    expect(hint).toContain(`rightnow_kit_pack {kit:${JSON.stringify(dir)}}`);
+    expect(hint).not.toContain("rightnow_kit_pull");
+    expect(e.hint).not.toContain(`kit pack ${RUN}`);
+    expect(e.hint).not.toContain("kit pull");
+    expect(s.calls).toEqual([]);
+  });
+
+  test("deploy accepts an accelerator read by the system without a familiar device file", async () => {
+    const files = spyOn(agent, "servesKits").mockReturnValue(false);
+    const read = spyOn(doctor, "gpusNamed").mockResolvedValue({
+      gpu: { name: "New Board", vendor: "unknown", count: 1, memory_gb: null, driver: "unknown", runtime: null }, gpus: null,
+    });
+    try {
+      const s = steps({ verify: "running" });
+      await deploy({ id: RUN, dir: join(root, "linux-accelerator"), io }, s.steps, { ...LINUX, gpuPresent: REAL_SYSTEM.gpuPresent });
+      expect(s.calls[0]).toBe("pull");
+      files.mockReturnValue(true);
+      read.mockResolvedValue({ gpu: null, gpus: null });
+      expect(await REAL_SYSTEM.gpuPresent!()).toBe(true);
+    } finally { read.mockRestore(); files.mockRestore(); }
+  });
+
+  test("after a driver repair the local retry keeps both folders and the selected download", async () => {
+    const dir = join(root, "chosen kits"), model = join(root, "chosen weights");
+    const files = fileSelection(RUN, "example"), workspace = "20000000-0000-4000-8000-000000000005";
+    const s = steps(), system = { ...LINUX, gpuPresent: () => false };
+    for (const start of [false, true]) {
+      const e = await orderFollowups(RUN, { "workspace-id": workspace, "run-settings": files })(() =>
+        deploy({ id: RUN, dir, model, io, gpu: "sample_gpu", expectKit: "kit_picked", on: "here", noSend: true,
+          ...(start ? { start, yes: true, port: 8123, allowUnread: true } : { backgroundWarm: true }) }, s.steps, system).catch(x => x)) as CliError;
+      expect(e.code).toBe("no_gpu");
+      const line = e.hint!.split("\n").at(-1)!;
+      for (const choice of [`rightnow deploy ${RUN}`, `--dir ${pathWord(dir)}`, `--model ${pathWord(model)}`, "--gpu sample_gpu",
+        "--expect-kit kit_picked", "--on here", "--no-send", `--workspace-id ${workspace}`, `--expect-files ${files}`,
+        ...(start ? ["--start", "--port 8123"] : ["--background-warm"])]) expect(line).toContain(choice);
+      expect(line).not.toMatch(/--yes|--allow-unread-gpus|--post/);
+      expect(e.hint).toContain("fresh approval");
+    }
+    const resumeKit = "b".repeat(64);
+    const poll = await deploy({ id: RUN, dir, model, io, resumeKit }, s.steps, system).catch(e => e) as CliError;
+    expect(poll.code).toBe("no_gpu");
+    const line = poll.hint!.split("\n").at(-1)!;
+    for (const flag of [`--resume-kit ${resumeKit}`, `--dir ${pathWord(dir)}`, `--model ${pathWord(model)}`, "--no-send"]) expect(line).toContain(flag);
+    expect(line).not.toMatch(/--post|--start|--yes/);
+    expect(poll.next).toBeUndefined();
+    const report = await deploy({ id: RUN, dir, model, io, post: true }, s.steps, system).catch(e => e) as CliError;
+    expect(report.hint).toContain("fresh approval");
+    expect(report.hint!.split("\n").at(-1)).toContain("--post");
+    expect(report.next).toBeUndefined();
+    expect(s.calls).toEqual([]);
+  });
+
+  test("an unreadable GPU stops a download and points to the local diagnosis", async () => {
     const s = steps();
     const dir = join(root, "linux-nogpu");
-    const e = (await deploy({ id: RUN, dir, io }, s.steps, { ...LINUX, gpuPresent: () => false }).catch((x) => x)) as CliError;
-    expect([e.code, e.exit]).toEqual(["gpu_unread", "machine"]);
-    expect(e.message).toBe("This Linux machine has no GPU a kit runs on.");
-    expect(e.hint).toContain("Nothing was downloaded. This machine has no NVIDIA or AMD GPU.");
-    expect(e.hint).toContain(`then run rightnow deploy ${RUN} --no-send --json.`);
+    const e = (await deploy({ id: RUN, dir, io }, s.steps, { ...LINUX, gpuPresent: async () => false }).catch((x) => x)) as CliError;
+    expect([e.code, e.exit]).toEqual(["no_gpu", "machine"]);
+    expect(e.message).toBe("The GPU could not be read on this computer.");
+    expect(e.hint).toContain("Nothing was downloaded. Run rightnow doctor");
+    expect(e.hint).toContain(`rightnow deploy ${RUN} --no-send`);
+    expect(e.hint).not.toContain("--allow-unread-gpus");
     expect(e.next).toBeUndefined();
     expect(e.human).toBeUndefined();
     expect(s.calls).toEqual([]);

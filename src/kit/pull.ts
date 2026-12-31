@@ -1,6 +1,7 @@
 import { createHash, type Hash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statfsSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { open as openAsync } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { answeredNo, causeOf, isLoopback, retryAfterS, upgradeAdvice, USER_AGENT } from "../api/client.ts";
 import { sleep } from "../core/clock.ts";
@@ -9,14 +10,15 @@ import { noKey } from "../core/read-workspace.ts";
 import { pathArg } from "../core/files.ts";
 import { throughProxy } from "../core/network-env.ts";
 import { AGENT_SAYS_MS } from "../core/agent-wait.ts";
-import { event, shellQuote, type Io } from "../core/output.ts";
+import { event, nextLine, nextStep, shellQuote, type Io } from "../core/output.ts";
+import { typedHere } from "../core/screen.ts";
 import { liveLine, motionOn, STDERR, type LiveLine, type LiveTerminal, type Ticker } from "../core/live.ts";
 import { GB } from "../core/size.ts";
 import { marks } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { besideRenewal } from "../renew.ts";
 import { authed, isKitKey, type Session } from "../auth/session.ts";
-import { ownerOnlyFolder, withOneUser } from "../auth/store.ts";
+import { ownerOnlyFolder, ownerOnlyProfilePath, withOneUser } from "../auth/store.ts";
 import { verifyManifest, KIT_KEYS } from "./keys.ts";
 import { ID, isStepList, MANIFEST_STEP, readList, type AnyManifest, type Manifest } from "./manifest.ts";
 import { closeKit, openKitFolders, whileOpen } from "./readonly.ts";
@@ -75,7 +77,7 @@ function sizeText(bytes: number): string {
  * The download's progress callback, `end`: a line still drawn on the terminal is left as it stands, and
  * `stalled`: less than 1 KiB arrived in 60 seconds. `waiting`: the download host asked for a pause.
  */
-export type DownloadProgress = ((done: number, total: number) => void) & { end(): void; stalled(): void; waiting(until: string): void };
+export type DownloadProgress = ((done: number, total: number) => void) & { end(): void; stalled(): void; waiting(until: string): void; access?(note: string): void };
 
 /** The speed is that of the last ten seconds, counted anew each second, so that its number can be read. */
 const SPEED_OVER_MS = 10_000, SPEED_EACH_MS = 1_000, SAMPLE_MS = 250;
@@ -164,6 +166,7 @@ export function downloadEvents(io: Io, term: LiveTerminal = STDERR, o: { env?: R
   };
   return Object.assign(on, {
     end: asItStands,
+    access: (note: string) => { if (!io.json) io.err(note); },
     waiting: (until: string) => {
       event(io, { event: "download_wait", until_utc: until });
       if (io.json) return;
@@ -197,6 +200,8 @@ export interface Pulled {
   files: number;
   bytes: number;
   already: boolean;
+  /** Advice for another account reading a fresh copy. Never an automatic next step. */
+  access_note?: string;
   /** True only when this command used a checked local copy without consulting RightNow. */
   local_only?: true;
   /** A kit folder found changed since it was pulled is moved here, and the kit is downloaded again in its place. */
@@ -1206,6 +1211,20 @@ export async function pullKit(o: PullOptions): Promise<Pulled> {
   try {
     const pulled = await withOneUser(() => pullChecked(o));
     besideRenewal(copy => copy.observed(pulled.run_id, "pulled"));
+    // A repeat keeps the permissions it finds, so the line names a folder of its own: only a fresh pull can grant access.
+    if (!o.shared && !o.checkUpdate && !pulled.already) {
+      const flags = typedHere(), named = o.dir !== "." || flags?.has("dir");
+      // In one's own home and without a word on the folder nobody else is meant to read it, so nothing is said.
+      const forOthers = named || (o.owner ?? SELF).uid === 0 || relative(homedir(), pulled.kit_dir).startsWith("..");
+      if (forOthers && ownerOnlyProfilePath(pulled.kit_dir, true)) {
+        const line = nextStep(["kit", "pull"], { name: "id", value: o.id }, {
+          dir: "SHARED_DIR", gpu: o.gpu, "expect-kit": o.expectKit, refresh: flags?.has("refresh") || undefined,
+          ...(o.post ? { post: true } : { "no-send": true }), shared: true,
+        });
+        pulled.access_note = `Only this user can open this copy. For one that others on this computer can read, pull into an empty folder:\n  ${nextLine(line)}`;
+        o.progress?.access?.(pulled.access_note);
+      }
+    }
     return pulled;
   } catch (e) {
     if (o.existingOnly) throw e;

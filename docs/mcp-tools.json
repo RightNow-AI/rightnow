@@ -1,5 +1,5 @@
 {
-  "version": "2.6.42",
+  "version": "2.6.43",
   "default_list": [
     "rightnow_version",
     "rightnow_doctor",
@@ -34,13 +34,13 @@
     },
     {
       "name": "rightnow_doctor",
-      "description": "Ask first. Local unless network is set. See data.setup for devices, limits and disks. With a model see data.for.",
+      "description": "Ask first. Local unless network is set. See data.setup and, for a local model check, data.for.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "for": {
             "type": "string",
-            "description": "Model ID. Local only."
+            "description": "Model ID."
           },
           "kit-dir": {
             "type": "string",
@@ -48,7 +48,7 @@
           },
           "network": {
             "type": "boolean",
-            "description": "Alone, probe addresses. No machine details."
+            "description": "Probe addresses. With a model, ask Hugging Face. No machine details."
           },
           "report": {
             "type": "boolean",
@@ -1794,13 +1794,13 @@
     },
     {
       "name": "rightnow_kit_pack",
-      "description": "Ask first. Pack signed kit for offline use, with CLI if signed download succeeds. Show data.bring. Unpack and check with data.unpack_line. No sign-in, key or computer name.",
+      "description": "Ask first. Pack signed kit for offline use, with CLI if available. Show data.bring and data.next_step. Match SHA256 before unpacking. No sign-in, key or computer name.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "kit": {
             "type": "string",
-            "description": "Run ID (downloads kit) or data.kit_dir."
+            "description": "Exact data.kit_dir. Run ID downloads again."
           },
           "out": {
             "type": "string",

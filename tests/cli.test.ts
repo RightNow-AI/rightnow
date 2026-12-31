@@ -165,7 +165,7 @@ describe("the command line", () => {
     expect(lines).toContain("  " + "setup".padEnd(commandWidth + 2) + "Set up coding agents on this computer, and sign in.");
     expect(said("setup", "agent")).toContain("Claude Code setup checks your sign-in with RightNow. Previews skip this check.");
     expect(said("doctor")).toContain("Checks stay local unless you use --network.");
-    expect(said("doctor")).toContain("Use alone to list blocked service addresses. Sends no machine details.");
+  expect(said("doctor")).toContain("List blocked addresses. With --for, ask Hugging Face for a file. Sends no machine details.");
     expect(said("detect")).toContain("Queries the engine. Sends nothing to RightNow.");
     expect(said("detect")).toContain("Variable holding the key. Sends its value only to --url.");
     expect(group("Runs:")).toEqual(["runs", "run", "logs", "withdraw", "place", "stop", ...(ownRunsOpen() ? ["connect"] : [])]);
@@ -264,7 +264,8 @@ describe("the command line", () => {
       "  verify    Compare answers and speed on your GPUs with and without the kit.",
       "  serve     Serve the kit in the foreground.",
       "  rollback  Return to your own engine.",
-      "  manifest  Print a Kubernetes Deployment and Service for the kit.",
+      "  manifest  Print a Kubernetes Deployment and Service for an engine other pods",
+      "            can reach.",
       "  pack      Pack a kit for offline use.",
       "",
       "With the new Python lines, set RIGHTNOW_KIT=off and restart your program to load",
@@ -563,18 +564,27 @@ describe("the command line", () => {
       expect(JSON.parse(run(...args).out)).toEqual({ mcpServers: { rightnow: version } });
       expect(JSON.parse(run(...args, "--json").out).data).toEqual({ mcpServers: { rightnow: version }, ...copy });
     }
-    // The longer list is the same entry with one more word, and it goes with no restriction.
+    // The longer list is the same entry with one more word.
     expect(JSON.parse(run("mcp", "--all", "--config").out)).toEqual({ mcpServers: { rightnow: { ...entry, args: [...entry.args, "--all"] } } });
+  });
+
+  test("mcp --all conflicts with version, plan and read restrictions in either order", () => {
     for (const other of ["--version-only", "--plan-only", "--read-only"]) for (const both of [["--all", other], [other, "--all"]]) {
       const result = run("mcp", ...both, "--config", "--json");
       expect([both, result.code, JSON.parse(result.out).error.code]).toEqual([both, 2, "usage"]);
     }
-    expect(run("mcp", "--all", "--help").out).toBe(run("mcp", "--help").out);
+  });
+
+  test("mcp --config refuses invalid mode values and incomplete flag names", () => {
     for (const invalid of ["--all=false", "--version-only=false", "--version-only=0", "--version-only=maybe", "--version-onl"]) {
       const result = run("mcp", invalid, "--config", "--json");
       expect(result.code).toBe(2);
       expect(JSON.parse(result.out).error.code).toBe("usage");
     }
+  });
+
+  test("mcp help describes the same setup and modes with --all, -h and --help", () => {
+    expect(run("mcp", "--all", "--help").out).toBe(run("mcp", "--help").out);
     const h = run("help", "mcp", "--all");
     expect(h.code).toBe(0);
     // The same Usage, Options and Example shape as every command's help, within 80 columns.
@@ -591,8 +601,11 @@ describe("the command line", () => {
       "If the list is cut off, find a guide topic offline.",
       "  rightnow guide --help --human",
       "",
-      "Preview Codex without signing in",
+      "Preview Codex without signing in. The default allows only a version check.",
       "  rightnow setup agent --target codex",
+      "",
+      "Plan locally in Codex. Codex may retain typed settings.",
+      "  rightnow setup agent --target codex --plan-only",
       "",
       "Options:",
       "  --config           Print the host entry and exit without starting a server. It",

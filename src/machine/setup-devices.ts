@@ -49,8 +49,8 @@ function blank(source: Device["source"]): Device {
 
 interface Observation {
   device: Device; bus: string | null; parent: string | null; bridge: string | null;
-  /** Local only. A display or a render node by itself says nothing about compute. */
-  compute?: boolean | null;
+  /** Local only. A render node alone leaves compute unknown. A display alone is not an accelerator. */
+  compute?: boolean | null | "display";
 }
 export interface SystemDevices { observations: Observation[]; known: boolean; incomplete?: boolean; timedOut?: boolean }
 
@@ -186,9 +186,16 @@ async function observe(f: Reads, site: Site, connectors: string[], privateNames:
     (site.kind === "platform" && [treeName, ofName].some(n => /^(npu|accelerator)\0?$/i.test(n ?? "")));
   const partition = d.partition_mode && !/^(?:none|disabled|not[ _-]?supported|unsupported|off|0)$/i.test(d.partition_mode)
     && partitions?.split(/[,\s]+/).includes(d.partition_mode);
+  const unitsOrPartition = partition || (numberRead(units) ?? 0) > 0;
   const compute = access.filter(({ node }) => /^accel\/accel\d+$/.test(node) ||
     (processing && !/^dri\/card\d+$/.test(node)) ||
-    (/^dri\/renderD\d+$/.test(node) && (partition || (numberRead(units) ?? 0) > 0)));
+    (/^dri\/renderD\d+$/.test(node) && unitsOrPartition));
+  const primary = all.some(n => n.startsWith("card")) || /^dri\/card\d+$/.test(dev ?? "");
+  const graphics = primary || (d.driver_loaded && d.pci_class?.startsWith("0x03"));
+  const ownMemory = pools.some(p => p.kind !== "gtt" && (p.total_bytes ?? 0) > 0);
+  if (!f.late && graphics && !processing && !unitsOrPartition && !ownMemory && !minor &&
+      !compute.length && !access.some(({ node }) => /^dri\/renderD\d+$/.test(node)))
+    return { device: d, bus, parent, bridge, compute: "display" };
   d.reachable = reach(compute.length ? compute : access);
   const open = bound && compute.length ? d.reachable : null;
   if (open) { d.name ??= "unknown"; d.maker ??= "unknown"; }
@@ -201,6 +208,11 @@ export async function systemDevices(f: Reads): Promise<SystemDevices> {
   const privateNames = namesHere(), connectors = (cards ?? []).filter(n => /^card\d+-/.test(n));
   const observations = await Promise.all(sites.map(s => observe(f, s, connectors, privateNames)));
   return { observations, known: [buses, boards, cards, accelerators].some(x => x !== null), incomplete, timedOut: f.late };
+}
+
+/** Keep a display's screen and link readings if a tool independently found a GPU on that bus. */
+export function acceleratorRows(system: SystemDevices, tools: readonly ToolCard[] = []) {
+  return system.observations.filter(r => r.compute !== "display" || (r.bus && tools.some(card => card.bus === r.bus)));
 }
 
 /** Without a bus, join only a single pair with corroborating readings and no contradictions. */

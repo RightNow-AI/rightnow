@@ -45,6 +45,7 @@ import {
   gpuKeys,
   reserveGpus,
   selectionChanged,
+  SPEED_WARNING,
   kitDevices,
   visibleCards,
   visibleNumbers,
@@ -486,7 +487,8 @@ function runReserved(kit: LocalKit, step: ProgramName, host: Report, d: KitDeps,
       throw new CliError("gpu_unread", "The selected GPUs changed during preparation.", "machine", "Nothing was started. Check the GPU selection and try again.");
     }
     gpuGuard(now, kit.manifest.order.gpu_count, env, again, allowUnread);
-    return runStep(kit, step, options);
+    const unread = step === "verify" && (visibleCards(host, env).useUnread || visibleCards(now, env).useUnread);
+    return runStep(kit, step, unread ? { ...options, on: { ...options.on, speed_warning: "gpu_unread" } } : options);
   };
   return step === "verify" ? reserveGpus(host, env, start) : start();
 }
@@ -826,6 +828,7 @@ const VERDICT_WORDS: Record<Verdict, string> = {
 export const RECEIPT_LOST = "RightNow received the report. The verdict could not be saved in its usual place. Check the original run. Do not send this report again.";
 
 export interface Verified extends Partial<EngineLines> {
+  speed_warning?: "gpu_unread";
   kit_dir: string;
   run_id: string;
   ran: StepRun | null;
@@ -1248,6 +1251,7 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
   };
   const result = (posted: boolean, verdict: Verified["verdict"], reason: string | null = judged?.reason ?? null): LocalVerification => withReached({
     gpuRead, shareable,
+    ...(kept?.speed_warning && { speed_warning: kept.speed_warning }),
     kit_dir: kit.dir, run_id: kit.manifest.run_id, ran, fits: fit, program: { verdict: m.verdict, why: m.why },
     body, sha256, posted, verdict, reason: posted ? reason : null, model_folder: model, optimized: kit.uk.optimized,
     ...(kit.uk.private_model ? { private_model: true as const } : {}), priced, ...install,
@@ -2161,6 +2165,7 @@ export function verifyText(v: Verified & EngineGuidance & FolderGuidance & { gpu
       ? ["requests at once", "stock", "with the kit", v.ran === null ? "saved gain" : "gain here", "gain we measured"]
       : ["requests at once", "stock", "stock reference"];
     lines.push("", "Tokens per second for each request:", table(labels, rows));
+    if (v.speed_warning) lines.push(SPEED_WARNING);
   }
   for (const l of b.loads) {
     const [kit, stock] = [l.ours?.errors ?? 0, l.stock?.errors ?? 0];
@@ -2760,7 +2765,10 @@ export type DeploySelection = {
   beforeModel: (signed: Record<string, unknown>) => void;
   online: (lines: () => There) => There;
 };
-type KitCheckOptions = { model?: string; tell?: boolean; io?: Io } & Partial<DeploySelection>;
+type KitCheckOptions = { model?: string; tell?: boolean; io?: Io;
+  /** Update keeps these local file identities through the final switch. */
+  compared?: (held: StepKit, folder: string, files: Map<string, string>) => void;
+} & Partial<DeploySelection>;
 
 export async function checkKit(dir: string, o: KitCheckOptions = {}, d: KitDeps = {}): Promise<Result> {
   const opened = await openAnyKit(dir, d.keys ?? KIT_KEYS);
@@ -2915,7 +2923,8 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
   if (found && system && gpu !== "false" && (o.tell || (s.inputs && before && usable(before)))) {
     if (matches === "false") throw new CliError("model_revision_differs", "That model folder holds another revision than the one the kit pins.", "usage",
       `Nothing was started. ${getModel(kit, await hfStart(env, o.io?.signal))}`);
-    await holdModel(kit, found.folder, o.io ?? { json: true, out() {}, err() {} }, false, env, compared);
+    const held = await holdModel(kit, found.folder, o.io ?? { json: true, out() {}, err() {} }, false, env, compared);
+    o.compared?.(held, found.folder, compared);
   }
   // Reading the weights can take minutes. A new result may have replaced the earlier one by now.
   const last = compared.size ? savedAnswer() : before, prior = choice(last);
@@ -2941,7 +2950,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
   if (byServer) verify.unshift(byServer);
   // A model that fills the card, and whether the server may start without the check, by the person's own yes (kit/step-unchecked.ts).
   const fills = verify.length && !shared ? fillsCard(kit, m, whole) : null;
-  const byYes = s.serve !== null && system && m.gpu !== null && !whole && (changed !== null || !passedHere(last?.verdict)) && notCompared(kit, last, changed) !== null && noRoom(kit, m, gpu, !otherCard(kit, m.gpu.name)) === null;
+  const byYes = s.serve !== null && system && m.gpu !== null && !whole && (changed !== null || !passedHere(last?.verdict)) && notCompared(kit, last, changed) !== null && noRoom(kit, m, gpu, !differentName(kit, m.gpu.name)) === null;
   const elsewhere = () => itsMachine(kit, system);
   const there = system && gpu !== "false" ? null : o.online ? o.online(elsewhere) : elsewhere();
   // Where a model has to come here first: the line that brings it, as this machine can start it.
@@ -2953,7 +2962,9 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
   const made = there ? null : await madePython(kit, env);
   // A kit that the person's own code or engine loads runs on every card of its architecture, and each card has a gain of its own. Said before anything starts.
   const another = s.serve === null && !there && gpu === "true" && otherCard(kit, m.gpu!.name) ? { made_for: order.gpu_name, here: m.gpu!.name, says: `made for ${order.gpu_name}, and this is ${m.gpu!.name}: the gain can be another one here` } : null;
-  const step = verify.length ? `Ask the person first: ${whole ? `${last?.fell === "passed_since" ? `${FELL_BEFORE}, so its` : "the kit was refused here, and its"} whole test decides. It` : "the kit's own check"} needs ${minimumGpus(order.gpu_count)} for about ${timeSays(s, (whole && test) || first)}. ${fills ? `${fills.join(" ")} ` : ""}${s.check.sounds ? `${SOUNDS_SAYS} ` : ""}${s.check.rows ? `${ROWS_SAYS} ` : ""}${needsCompiler(kit) ? `It needs a C compiler that works here, and the header files of its Python. ${getCompiler(systemWord(m.os), "3").replace(/^On /, "Without them, on ")} ` : ""}${twice ? `${twice} ` : ""}${taken ? `The GPU cannot hold it now, ${takenWords(taken)}. ` : ""}Start it where python3 has ${neededWords(kit)}.`
+  const pull = s.check.full_s === null && last?.word === "different_answers";
+  const step = pull ? PULL_AFTER_MISMATCH
+    : verify.length ? `Ask the person first: ${whole ? `${last?.fell === "passed_since" ? `${FELL_BEFORE}, so its` : "the kit was refused here, and its"} whole test decides. It` : "the kit's own check"} needs ${minimumGpus(order.gpu_count)} for about ${timeSays(s, (whole && test) || first)}. ${fills ? `${fills.join(" ")} ` : ""}${s.check.sounds ? `${SOUNDS_SAYS} ` : ""}${s.check.rows ? `${ROWS_SAYS} ` : ""}${needsCompiler(kit) ? `It needs a C compiler that works here, and the header files of its Python. ${getCompiler(systemWord(m.os), "3").replace(/^On /, "Without them, on ")} ` : ""}${twice ? `${twice} ` : ""}${taken ? `The GPU cannot hold it now, ${takenWords(taken)}. ` : ""}Start it where python3 has ${neededWords(kit)}.`
     : open !== null ? open
     : e && !inside && system && gpu !== "false" ? engineStep(kit, e, fit!)
     : s.check.full_s === null && system && m.gpu && gpu !== "false" ? noOriginalSays(kit, folder, prefix)
@@ -2998,7 +3009,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
     ...settingsRows(kit, checked),
     ...(s.made_from && ownModel(s.model) ? [["also in it", "a small model that was made from a public one, not from yours"]] as Row[] : []),
     ...(s.made_from ? [[ownModel(s.model) ? "" : "made from", `${s.made_from.map(f => `${f.repo} (${f.licence})`).join(", ")}`], ["", "The texts are in the kit, under licence/"]] as Row[] : []),
-    shared ? ["verify", sharedLook(shared)] : s.check.full_s === null ? ["verify", besideOpen(kit) ? `only beside a server that runs here already, about ${timeWords(first)}` : "not in this version: the kit cannot start the original"] : ["verify", `needs ${order.gpu_count} free GPU${order.gpu_count === 1 ? "" : "s"}, about ${timeWords(first)}${s.check.chip_alone ? ", with no other program on the GPU" : ""}`],
+    pull ? ["verify", "a server comparison cannot clear a wrong answer"] : shared ? ["verify", sharedLook(shared)] : s.check.full_s === null ? ["verify", besideOpen(kit) ? `only beside a server that runs here already, about ${timeWords(first)}` : "not in this version: the kit cannot start the original"] : ["verify", `needs ${order.gpu_count} free GPU${order.gpu_count === 1 ? "" : "s"}, about ${timeWords(first)}${s.check.chip_alone ? ", with no other program on the GPU" : ""}`],
     ...(!byServer && s.check.memory_bytes ? [["", `with ${roomWords(s.check.memory_bytes)} of ${order.gpu_count === 1 ? "its memory" : "the memory of each"} free`]] as Row[] : []),
     ...(fills ?? []).map((l): Row => ["", l]),
     ...(offered === null ? [] : [["", `with --whole about ${timeWords(offered)}: then it also says how much faster for certain`]] as Row[]),
@@ -3007,7 +3018,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
     ...(s.check.rows ? [["", "with --requests FILE: your own requests, which it was judged on"], ["", "The kit holds none of them, and the file stays on this machine"]] as Row[] : []),
     ...(typeof takes === "string" ? [] : [["your examples", `with --requests DIR: at least ${fmt(takes.judges)} of your own, beside the original`], ["", takes.parts.map(q => `${KINDS[q.is]} (${q.endings.join(" or ")})${q.needed ? "" : " where there is one"}`).join(", ")], ["", OWN_STAYS]] as Row[]),
     ...(s.needs.length ? [["libraries", `${s.needs.join(", ")} on this machine`]] as Row[] : []),
-    ["serve", e ? "you start your own engine as ever, with one word of the kit's in front" : s.serve ? byYes && s.check.full_s === null ? "only by your own yes, and kit serve asks for it" : "only after the check here says that the kit is faster and its answers held" : "this kit has no server: your own code loads it"],
+    ["serve", pull ? "locked on this machine after a wrong answer" : e ? "you start your own engine as ever, with one word of the kit's in front" : s.serve ? byYes && s.check.full_s === null ? "only by your own yes, and kit serve asks for it" : "only after the check here says that the kit is faster and its answers held" : "this kit has no server: your own code loads it"],
     ...(byYes && s.check.full_s !== null ? [["", "or without that check, by your own yes: kit serve asks for it"]] as Row[] : []),
     ...(s.serve ? [["", `asked with POST ${s.serve.path}`]] as Row[] : []),
     ...(s.serve?.numbers ? [["", NUMBERS_ONLY]] as Row[] : []),
@@ -3037,7 +3048,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
       model_folder: found?.folder ?? null, model_from: found?.from ?? null, model_matches: matches, ...(gets && { download_line: modelLine(s.model, hf.start), ...(hf.help !== null && { download_help: hf.help }) }), ...(s.second && { second: { repo: s.second.repo, revision: s.second.revision, ...(!there && Array.isArray(savedSecond(s.second, work)) && { saved: true }) } }),
       ...(its && !sharedGpuFile() && { uses_gpus: programGpus(its.numbers, its.name, its.line) }),
       this_machine: { gpu: system ? gpu : "false", engine: !e ? "unknown" : inside ? "true" : refuses(fit!) ? "false" : "unknown", ...(shared && { fits_beside: true }), ...(holds && { memory_taken: true, free_bytes_at_most: holds.free, check_needs_bytes: holds.needs, missing_bytes: holds.needs - holds.free }) }, runs_here: runs, ...(another && { other_card: another }), ...(e && { engine: { ...e, fit: fit!.word, version_found: fit!.version, says: fitWords(e, fit!), before_yes: twice } }),
-      ...timeData("verify", first), ...(test === null ? { verify_whole_s: null } : timeData("verify_whole", test)), ...(why !== null && { verify_why: why }), verify_gpus: order.gpu_count, checked_here: here, ...(open !== null && { not_measured: open }), ...(whole && { whole_needed: true }), ...(fills && { fills_card: fills.join(" ") }), ...(byYes && { serve_by_yes: true }), ...(lines && useData(kit.dir, folder ?? MODEL_ASK, lines, s.papers.called)), ...(!lines && s.inputs && here === null && { after_check: there ? linesThere(kit) : { before_use: BEFORE_USE, use: useLines(kit.dir, folder ?? MODEL_ASK, {}, s.papers.called), says: AFTER_CHECK } }), ...(s.check.sounds && { needs_sounds: true }), ...(s.check.rows && { needs_rows: true }), ...(typeof takes !== "string" && { takes_requests: takes }), ...(needsCompiler(kit) && { needs_compiler: true }), serve: s.serve ? { asks: s.serve.asks, path: s.serve.path, ...(s.serve.recipe && { recipe: s.serve.recipe }), host: s.serve.host, ready_s: s.serve.ready_s, ...(s.serve.takes.length > 0 && { takes: s.serve.takes, does_not: NOT_DONE }), ...longData(s.serve), ...(s.serve.restart_s && { first_answer_s: s.serve.restart_s }) } : null,
+      ...timeData("verify", first), ...(test === null ? { verify_whole_s: null } : timeData("verify_whole", test)), ...(why !== null && { verify_why: why }), verify_gpus: order.gpu_count, checked_here: here, ...(open !== null && { not_measured: open }), ...(whole && test !== null && { whole_needed: true }), ...(fills && { fills_card: fills.join(" ") }), ...(byYes && { serve_by_yes: true }), ...(lines && useData(kit.dir, folder ?? MODEL_ASK, lines, s.papers.called)), ...(!lines && s.inputs && here === null && { after_check: there ? linesThere(kit) : { before_use: BEFORE_USE, use: useLines(kit.dir, folder ?? MODEL_ASK, {}, s.papers.called), says: AFTER_CHECK } }), ...(s.check.sounds && { needs_sounds: true }), ...(s.check.rows && { needs_rows: true }), ...(typeof takes !== "string" && { takes_requests: takes }), ...(needsCompiler(kit) && { needs_compiler: true }), serve: s.serve ? { asks: s.serve.asks, path: s.serve.path, ...(s.serve.recipe && { recipe: s.serve.recipe }), host: s.serve.host, ready_s: s.serve.ready_s, ...(s.serve.takes.length > 0 && { takes: s.serve.takes, does_not: NOT_DONE }), ...longData(s.serve), ...(s.serve.restart_s && { first_answer_s: s.serve.restart_s }) } : null,
       next_step: (notice ? `${notice} ` : "") + (another ? `Tell the person first: this kit was ${another.says}. ` : "") + (shared ? sharedLook(shared) + (byServer && verify[1] ? ` The line, with that port in it: ${prefix}${nextLine(byServer)}. Without such a server, the check in next runs once the GPU is free.` : "") : step),
     },
     text: [`${marks().done} Kit ${kit.manifest.kit_id} checked: ${fmt(kit.files)} files, all as signed, nothing added`, ...besideLine(kit), ...(notice ? [notice] : []), ...(converted_copy ? [converted_copy.says] : []), ...rows, ...(twice && verify.length ? [`Read this before you say yes to its check. ${twice}`] : []), ...(verify[0] ? [verifyLines(verify[0], verify[1], prefix)] : there ? there.lines : open !== null ? open.replaceAll(". ", ".\n").split("\n") : [step]), ...(lines ? useText(kit.dir, folder ?? MODEL_ASK, lines, s.papers.called, null) : []), ...(made !== null && !lines ? startText(kit, made) : []), ...(install ? [install.maybe, ...install.lines.map(l => `  ${l}`)] : [])].join("\n"),
@@ -3045,6 +3056,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
   };
 }
 
+export const PULL_AFTER_MISMATCH = "This kit gave a wrong answer on this computer, and a comparison with your server cannot clear that. Do not use it here. Write to RightNow from its run page.";
 /** A kit that holds no start of the original: its check has nothing to hold the kit to. */
 const noOriginal = (kit: StepKit, model: string | null, prefix: string, ask: Record<string, unknown> | null = null): CliError => {
   const rival = kit.step.judged.rival, by = rival ? `RightNow judged it beside ${rival.name} ${rival.version}.` : "RightNow's own figures stand in rightnow kit check.";
@@ -3076,7 +3088,9 @@ const engineStep = (kit: StepKit, e: StepEngine, f: Fit): string => refuses(f)
   : `Activate the Python that runs your ${e.name}, then run the same line again. For an engine in a container, look inside its image: ${lookInside(kit.dir)}`;
 
 /** A card of another name than the one the kit was made on. Both take the same compiled files, and each has its own gain. */
-const otherCard = (kit: StepKit, name: string | null): boolean => name !== null && name.toLowerCase() !== kit.manifest.order.gpu_name.toLowerCase();
+const differentName = (kit: StepKit, name: string | null): boolean => name !== null && name.toLowerCase() !== kit.manifest.order.gpu_name.toLowerCase();
+// A description cannot establish a different card, or prove the same one for the memory check.
+const otherCard = (kit: StepKit, name: string | null): boolean => !describedCard(kit.manifest.order.gpu_name) && differentName(kit, name);
 
 /** Whether these are the cards that this command looked at first: it said what it knows of a kit about those. */
 const sameGpus = (a: Report, b: Report): boolean => { const of = ({ gpu: g }: Report) => JSON.stringify(g && [g.vendor, g.name, g.count, g.memory_gb, g.driver, !!g.mixed]); return of(a) === of(b); };
@@ -3226,12 +3240,16 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     const visible = visibleCards(host, its?.env ?? env);
     if (visible.unmapped || visible.order === null) return null;
     const m = kitDevices(host, its?.env ?? env), before = machineAt(work, a.beside ? BESIDE_ON : undefined, a.measured);
-    const current = machineOfReport(m);
-    if ((Object.keys(before) as (keyof typeof before)[]).some(k => before[k] !== null && current[k] !== null && before[k] !== current[k])
-      || gpuFit(order, m, s.chip.target, null, false).state === "false") return null;
+    const current = machineOfReport(m), fields = Object.keys(before) as (keyof typeof before)[];
+    const fit = gpuFit(order, m, s.chip.target, null, false).state;
+    if (fields.some(k => before[k] !== null && current[k] !== null && before[k] !== current[k]) || fit === "false") return null;
     const last = keptAnswer(kit, env);
     if (!last || last.word !== a.word || verifyRunning(kit, env) || verifyClaimed(kit.manifest.kit_id, env)) return null;
-    return { its };
+    // A missing reading still permits use. It cannot establish a present-day match for the heading.
+    const ids = a.measured?.ids, keys = gpuKeys(visible.devices ?? host.gpus ?? []);
+    const sameCards = Array.isArray(ids) && keys !== null && ids.length === keys.length &&
+      keys.every(key => !key.startsWith("name-") && !key.startsWith("index-") && ids.includes(key));
+    return { its, confirmed: fit === "true" && sameCards && fields.every(k => before[k] !== null && current[k] === before[k]) };
   };
   const ownOf = async (r: OwnRun, source: "fresh" | "saved", folder: string | null): Promise<Result> => {
     const check = keptAnswer(kit, env);
@@ -3258,7 +3276,8 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     const folder = knownModel(o.model, env, model)?.folder ?? null, told = async (one: StepAnswer) => {
       const now = s.engine ? env : pythonFor(kit, env), mend = await mendOf(kit, one, now, true), log = STOPPED.includes(one.word) ? logOf(work, one) : null;
       const stands = keptAnswer(kit, env), current = await usableNow(stands, folder, true);
-      return { source: "saved" as const, current: current !== null, its: current?.its, system: systemWord(d.platform ?? process.platform), folder, log, tail: log === null || mend ? [] : saidBy(kit, log, env), person: !io.json, work, use: s.inputs ? useIn(kit, pythonFor(kit, env), work, one) : {}, stands, now, mend };
+      const confirmed = current?.confirmed && stands?.word === one.word && stands.file.started_epoch === one.file.started_epoch && !!stands.beside === !!one.beside;
+      return { source: "saved" as const, current: current !== null, confirmed, its: current?.its, system: systemWord(d.platform ?? process.platform), folder, log, tail: log === null || mend ? [] : saidBy(kit, log, env), person: !io.json, work, use: s.inputs ? useIn(kit, pythonFor(kit, env), work, one) : {}, stands, now, mend };
     };
     if ((a === null || (fellBefore(a) && a.fell === "before")) && theirs) return stepResult(kit, theirs, await told(theirs));
     if (a === null && own !== null) return ownOf(own, "saved", folder);
@@ -3307,7 +3326,10 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     stepGpuFit(kit, now, "verify");
     return now;
   };
-  if (s.check.full_s === null && !beside) throw noOriginal(kit, knownModel(o.model, env, model)?.folder ?? null, prefix);
+  if (s.check.full_s === null && !beside) {
+    if (keptAnswer(kit, env)?.word === "different_answers") throw new CliError("kit_not_ready", PULL_AFTER_MISMATCH, "refused", "Nothing was started.");
+    throw noOriginal(kit, knownModel(o.model, env, model)?.folder ?? null, prefix);
+  }
   // Beside a server of theirs the original is not started, so nothing is built.
   const system = systemWord(m.os), arch = d.arch ?? process.arch;
   const bare = beside || !needsCompiler(kit) ? null : await compilerLacks(env, { system, arch: arch === "x64" ? "x86_64" : arch }, m.gpu?.vendor ?? null, d.compiler);
@@ -3392,6 +3414,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     // What runs there can have taken more while the files were prepared, and the yes was to a look that fits beside it.
     if (answers) requireAnswerRoom(kit, now, env);
     const on = machineOfReport(now);
+    const warning = visibleCards(host, env).useUnread || visibleCards(now, env).useUnread ? "gpu_unread" as const : undefined;
     const still = stillHere(kit, work, now);
     if (!io.json && examples) {
       io.err(`Comparing the kit with the original on your own ${fmt(examples.examples.length)} example${examples.examples.length === 1 ? "" : "s"}. About ${timeSays(s, ownTime(kit, examples).about)}. ${OWN_STAYS}`);
@@ -3407,12 +3430,15 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     if (given && !plain) writeFileSync(given, line!.text, { mode: 0o600 });
     if (!io.json && (asRoot || plain)) io.err(asRoot ? AS_ROOT_LINE : PLAIN_LINE);
     const how = { io, env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, live: d.live, plain, hangup: inBackground ? "ignore" as const : undefined, second, path: e && env.PYTHONPATH }, lineWords = given ? ["--line", given] : [];
-    if (examples) return { kind: "own" as const, result: await runOwn(kit, folder, examples, how, { table, names: o.tableNames === true, on }) };
+    if (examples) return { kind: "own" as const, result: await runOwn(kit, folder, examples, how, { table, names: o.tableNames === true, on, warning }) };
     const more = [...lineWords, ...(sounds === null ? [] : ["--sounds", sounds]), ...(rows === null ? [] : ["--rows", rows])];
     if (answers) return { kind: "answers" as const, result: await runAnswers(kit, folder, { ...how, more }) };
     const ran = await runCheck(kit, folder, { ...how, look, more, compared, holds: still, beside: beside && { port: beside.port, words: besideWords(beside), input: besideInput(beside) },
       // The whole test's answer stays with the machine and the send it belongs to.
-      before: (at, kept) => beside ? keepBeside(at, on, beside.port, asRoot, selected, scope, ids) : keepMachine(at, on, asRoot, kept, onOurs(env), selected, scope, ids) });
+      before: (at, kept) => ({
+        ...(beside ? keepBeside(at, on, beside.port, asRoot, selected, scope, ids) : keepMachine(at, on, asRoot, kept, onOurs(env), selected, scope, ids)),
+        ...(warning && { speed_warning: warning }),
+      }) });
     return { kind: "check" as const, ran, used };
   };
   // Remove this check's input before another measurement can start. Formatting its result needs no GPU.
@@ -3430,7 +3456,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   }
   const { ran, used } = measured;
   if (used === null && passedHere(ran.answer.verdict)) forgetPython(kit, env);
-  const answer = beside ? besideKept(kit, env) ?? ran.answer : ran.answer;
+  const answer = ran.answer;
   const mend = await mendOf(kit, answer, env);
   if (passedHere(answer.verdict) || notMeasured(kit, answer) !== null) confirmFiles(compared);
   return stepResult(kit, answer, { source: "fresh", its, system, folder, log: ran.log, tail: mend || beside || !STOPPED.includes(answer.word) ? [] : saidBy(kit, ran.log, env), person: !io.json, work, asRoot, env, use: useIn(kit, env), stands: keptAnswer(kit, env), mend,
@@ -3537,6 +3563,7 @@ async function serveStepKit(kit: StepKit, o: { model?: string; second?: string; 
   const host = await kitMachine(kit, d);
   if (!runsOn(kit, host.os, d)) throw otherSystem(kit);
   const work = ensureVerifyWork(kit.manifest.kit_id, env), last = lastAnswer(kit, env);
+  if (s.check.full_s === null && last?.word === "different_answers") throw new CliError("kit_not_ready", PULL_AFTER_MISMATCH, "refused", "Nothing was started.");
   const prior = last && passedHere(last.verdict) ? currentNumbers(host, work, last, env) : null;
   const its = itsGpus(kit, host, env, prior, last && checkedGpus(work, last.quick, !!last.beside, "scope"));
   env = its?.env ?? gpuEnv(host, env);
@@ -3545,7 +3572,7 @@ async function serveStepKit(kit: StepKit, o: { model?: string; second?: string; 
   const changed = last?.word === "different_answers" ? null : differentSelection(prior, its, host, env) ? "gpu_changed" : changedHere(kit, work, m), whole = changed === null && wholeNeeded(last);
   const needed = !passedHere(last?.verdict) ? "not_verified" : changed, alone = serve !== null && s.check.full_s === null && needed !== null;
   // Only the comparison goes by a yes. The card and its memory are held here, what is free and the files at the start.
-  const says = serve && needed && !whole ? notCompared(kit, last, changed) : null, other = otherCard(kit, m.gpu?.name ?? null), full = says === null ? null : noRoom(kit, m, fits, !other);
+  const says = serve && needed && !whole ? notCompared(kit, last, changed) : null, other = otherCard(kit, m.gpu?.name ?? null), full = says === null ? null : noRoom(kit, m, fits, !differentName(kit, m.gpu?.name ?? null));
   if (full && o.agreed !== undefined) throw full;
   const offer = says !== null && full === null && m.gpu ? { says, ask: uncheckedAsk(kit, says, m.gpu, other), gpu: m.gpu } : null;
   const known = alone ? knownModel(o.model, env, model)?.folder ?? null : null;
@@ -3666,26 +3693,38 @@ const STEP_HEAD: Record<StepAnswer["verdict"], string> = { verified: "verified o
  * One answer, and what may be done with the kit. The second follows what stands here (lastAnswer), which can be the other
  * test: a look that passed lifts no refusal of the whole test, and a look that failed takes its pass away.
  */
-function stepResult(kit: StepKit, a: StepAnswer, from: { current?: boolean; its?: ReturnType<typeof itsGpus>; source: "fresh" | "saved"; system: string; folder: string | null; log: string | null; work: string; asRoot?: boolean; /** The surrounding in which it was measured. */ env?: Env; /** The one of now, for a result that is only read. */ now?: Env; /** The last lines of its log, where it did not run through. The program's own words: they go out under a name that says so, and in a terminal quoted. */ tail?: string[]; person?: boolean; /** Which Python the lines for the person's own program are for. */ use: UseIn; stands: StepAnswer | null; /** What this Python lacks for the kit, where the check ended without a word for it. */ mend: Mend | null; /** The last look beside the person's own server, where another result is told. */ theirs?: StepAnswer | null; /** The folder of recordings and the file of requests that this check was given, for the next line alone. */ sounds?: string | null; rows?: string | null }): Result {
+function stepResult(kit: StepKit, a: StepAnswer, from: { current?: boolean; confirmed?: boolean; its?: ReturnType<typeof itsGpus>; source: "fresh" | "saved"; system: string; folder: string | null; log: string | null; work: string; asRoot?: boolean; /** The surrounding in which it was measured. */ env?: Env; /** The one of now, for a result that is only read. */ now?: Env; /** The last lines of its log, where it did not run through. The program's own words: they go out under a name that says so, and in a terminal quoted. */ tail?: string[]; person?: boolean; /** Which Python the lines for the person's own program are for. */ use: UseIn; stands: StepAnswer | null; /** What this Python lacks for the kit, where the check ended without a word for it. */ mend: Mend | null; /** The last look beside the person's own server, where another result is told. */ theirs?: StepAnswer | null; /** The folder of recordings and the file of requests that this check was given, for the next line alone. */ sounds?: string | null; rows?: string | null }): Result {
   const by = a.beside ?? null, alone = kit.step.check.full_s === null;
   const report = reportOf(kit, a, from.work), sent = sentVerdict(from.work, report);
+  // A local read knows the folders and report, not which workspace the person approved.
+  const share = report && sent === null && from.folder ? nextStep(["kit", "verify"], atDir(kit.dir), {
+    model: from.folder, workspace: "SLUG", "workspace-id": "WORKSPACE_ID", last: true, post: true, "report-sha256": report.sha256,
+  }) : null;
   // A look beside the person's own server counts by itself only for a kit that has no other. Else what stands beside the original counts.
   const other = from.stands !== null && ((from.stands.word === "different_answers" && a.word !== from.stands.word) || (fellBefore(from.stands) && !fellBefore(a)) || (by ? !from.stands.beside : from.stands.quick !== a.quick)) ? from.stands : null, name = other?.quick ? "first look" : "whole test";
   // The kit did not run to its end in an earlier check here, and this look or the one before it passed: that lifts nothing alone.
   const since = (other ?? a).fell === "passed_since";
   const s = kit.step, e = s.engine, good = from.current !== false && passedHere((other ?? (by && !alone ? null : a))?.verdict), look = a.verdict === "faster_here", made = kit.manifest.order.gpu_name, on = machineAt(from.work, by ? BESIDE_ON : undefined, a.measured).name;
   const broke = a.word === "candidate_failed" && !since ? brokeWords(kit, by ? "Your server answered" : fellBefore(a) ? "What it was held to ran" : "The original ran") : null;
+  const past = from.source === "saved" && passedHere(a.verdict) && (!good || !from.confirmed);
+  const locked = other?.word === "different_answers" && passedHere(a.verdict);
+  const heading = past ? a.file.started_epoch ? `Saved result from ${new Date(a.file.started_epoch * 1000).toISOString().slice(0, 10)} UTC` : "Saved result (date unknown)"
+    : locked ? "still locked after a wrong answer"
+    : (by && BESIDE_HEAD[a.verdict]) ?? STEP_HEAD[a.verdict];
   // Where the other test refuses the kit here, this one tells no gain in any form, though it passed (answerFigures).
   const shut = saysNo(other), least = shut ? null : a.gain_at_least;
-  const server = by ? `your server on port ${by.port}` : undefined, told: Here | null = least !== null || (look && !shut) ? { answer: a, now: from.source === "fresh" } : null;
+  const server = by ? `your server on port ${by.port}` : undefined, told: Here | null = least !== null || (look && !shut) ? { answer: a, now: from.source === "fresh", past } : null;
+  const unread = a.measured?.speed_warning === "gpu_unread";
+  const speed = told && gainSays(s.judged, least ?? a.gain_middle!, least !== null && !unread, server, settingsHere(kit, a))
+    + (unread ? ". " + SPEED_WARNING : look ? ", " + NOT_SURE : "");
   const sizes = sizeData(s.papers), fast = good && (s.inputs || s.papers.sizes === null) ? takesSizes(sizes, s.inputs) : null;
   const pairs: Row[] = [
-    ["result", (by && besideSays(a.word, by.port)) ?? (from.mend?.framework ? "the Python here has another version of the kit's library" : answerWords(a))],
+    ["result", locked ? "this check did not clear the earlier wrong answer" : past ? "the answers held in that check" : (by && besideSays(a.word, by.port)) ?? (from.mend?.framework ? "the Python here has another version of the kit's library" : answerWords(a))],
     ...(a.replayed ? [["", REPLAYED]] as Row[] : []),
     ...(by ? [["beside", `your server on port ${by.port}, ${whenHere(by.started_ms)}`]] as Row[] : []),
     // What holds for sure, what this check found and what settings alone give: each says what it stands beside, so that nobody takes one kit's gain for three results.
     ...(told ? [...sureRows(kit), ...hereRows(kit, told, [...underGain(s.judged), ...partWords(s.judged)]), ...settingsRows(kit, told)] : []),
-    ...(otherCard(kit, on) ? [["card", `made on ${made}, and this is ${on}${least !== null || (look && !shut) ? ": the gain here is what this check measured" : ""}`]] as Row[] : []),
+    ...(!past && otherCard(kit, on) ? [["card", `made on ${made}, and this is ${on}${least !== null || (look && !shut) ? ": the gain here is what this check measured" : ""}`]] as Row[] : []),
     ...(a.asked !== null ? [["answers", `${fmt(a.asked)} requests, ${fmt(a.outside!)} outside the rule. The rule: ${gradeWords(s.answers.grade)}`]] as Row[] : []),
     ...(other ? [[fellBefore(other) ? "before" : name, `${answerWords(other).replace(/\.$/, "")}. That is what counts here`]] as Row[] : []),
     ...(from.theirs && from.theirs !== a ? [["and beside", `your server on port ${from.theirs.beside!.port}, ${whenHere(from.theirs.beside!.started_ms)}: ${besideSays(from.theirs.word, from.theirs.beside!.port) ?? answerWords(from.theirs)}`]] as Row[] : []),
@@ -3699,7 +3738,8 @@ function stepResult(kit: StepKit, a: StepAnswer, from: { current?: boolean; its?
   const needs = by && besideNeeds(kit, besideRoom(checkFile(kit)), " on it");
   const open = from.current !== false && other === null && !from.mend ? notMeasured(kit, a) : null;
   const gpu = (good || open !== null) && from.its && !sharedGpuFile() ? programGpus(from.its.numbers, from.its.name, from.its.line) : null;
-  const step = from.mend ? from.mend.says : open !== null ? open : a.word === "no_runtime" ? withRuntime(kit, from.env) : by && a.word === "no_memory" ? `Start your server with a smaller share of the GPU for this look, or come back when there is more room.${needs === null ? "" : ` ${needs}.`}`
+  const step = alone && (a.word === "different_answers" || from.stands?.word === "different_answers") ? PULL_AFTER_MISMATCH
+    : from.mend ? from.mend.says : open !== null ? open : a.word === "no_runtime" ? withRuntime(kit, from.env) : by && a.word === "no_memory" ? `Start your server with a smaller share of the GPU for this look, or come back when there is more room.${needs === null ? "" : ` ${needs}.`}`
     : by && a.word === "stock_failed" ? `Look at that server first.${from.log === null ? "" : ` The log says which of these it was: ${from.log}.`} Where it asks for a key, name the variable that holds it with --key-from.`
     : a.word === "no_memory" ? `Free the GPU${s.check.memory_bytes ? `: the check needs ${fmt(Math.ceil(s.check.memory_bytes / 1e9))} GB on it` : ""}, then run the same check again. If what uses it serves people, run the check at another time or on another computer with the same GPU.`
     : a.word === "needs_sounds" ? `Give the check a folder of your own recordings.\n${SOUNDS_FORM}\nThen: ${nextLine(stepVerifyNext(kit, from.folder ?? null, !a.quick))}`
@@ -3720,10 +3760,11 @@ function stepResult(kit: StepKit, a: StepAnswer, from: { current?: boolean; its?
     command: "kit verify",
     data: { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, verification_source: from.source, model_folder: from.folder,
       ...(a.replayed && { replayed: true }),
-      verdict: a.verdict, reason: a.word, ...(from.tail?.length && { log_tail: from.tail }), verified_here: good && a.verdict === "verified", usable_here: good, ...(fast && s.inputs && { inputs: s.inputs, fast_for: fast.fast_for }), ...((good || open !== null) && sizes), ...(by && { beside_server: { port: by.port, measured_utc: new Date(by.started_ms).toISOString() } }), ...(from.theirs && from.theirs !== a && { beside_look: { port: from.theirs.beside!.port, measured_utc: new Date(from.theirs.beside!.started_ms).toISOString(), verdict: from.theirs.verdict, reason: from.theirs.word, ...answerFigures(from.theirs, other ?? a), load: s.judged.load } }), ...(other && { stands: { test: other.quick ? "look" : "whole", verdict: other.verdict, reason: other.word } }), ...((from.asRoot ?? (by ? machineAsRoot(from.work, BESIDE_ON) : ranAsRoot(from.work, a.quick))) && { as_root: true }), made_on: made, measured_on: on, posted: sent !== null, ...(sent !== null && { server_verdict: sent }), ...(from.env && onOurs(from.env) && { python_from: "rightnow" }), quick: a.quick, seconds: a.seconds,
-      here: { beside: by ? "your_server" : s.judged.beside, ...(s.judged.by && { gain_in: GAIN_IN[s.judged.by] }), ...(least !== null ? { says: gainSays(s.judged, least, true, server, settingsHere(kit, a)) } : look && !shut && { says: `${gainSays(s.judged, a.gain_middle!, false, server, settingsHere(kit, a))}, ${NOT_SURE}` }), ...answerFigures(a, other), load: s.judged.load, asked: a.asked, outside: a.outside }, judged: judgedOf(s.judged, s.kind), ...(told && gainsData(kit, told)), ...(from.log !== null && { log: from.log }), ...((after !== null || broke !== null) && { next_step: [broke, after === null ? null : after + hears].filter(w => w !== null).join(" ") }), ...(from.mend && { ...(from.mend.framework && { framework: from.mend.framework }), missing: from.mend.missing, ...(from.mend.imported.length > 0 && { missing_as_imported: from.mend.imported }), ...(from.mend.install.length > 0 && { install: from.mend.install }) }), ...(open !== null && { not_measured: open }), ...(gpu && { uses_gpus: gpu }), ...((good || open !== null) && s.inputs && { ...useData(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called), ...lengthsData(s.papers) }),
-      ...(report && { sha256: report.sha256, body: report.body }), ...(report && sent === null && { share: `Only after the person saw data.body and said yes to it: ${nextLine(nextStep(["kit", "verify"], atDir(kit.dir), { last: true, post: true, "report-sha256": report.sha256 }))}` }) },
-    text: [`${(good || (by && !other)) && passedHere(a.verdict) ? marks().done : a.verdict === "failed" ? marks().failed : marks().going} Kit ${kit.manifest.kit_id}: ${(by && BESIDE_HEAD[a.verdict]) ?? STEP_HEAD[a.verdict]}`, ...rows, ...(broke !== null ? [broke] : []), ...(step !== null ? [step] : []), ...(from.person && from.tail ? quoted(from.tail) : []), ...(wholeNext !== null && by ? [`${own}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : wholeNext !== null ? [`${since ? `${refusedHere(other ?? a).slice(0, -1)}, so the whole test decides` : other ? `The ${name} refused the kit here. Do not use it. A new whole test decides` : look ? "How much for certain" : "This was a first look. The whole test decides"}, ${wholeFor}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : []), ...(gpu ? [gpu.says] : []), ...((good || open !== null) && s.inputs ? [...useText(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called, fast && sizes.sizes_say ? null : sizes), ...everyLength(s.papers.lengths), ...callWords(paperData(s.papers))] : [])].join("\n"),
+      verdict: a.verdict, reason: a.word, ...(from.tail?.length && { log_tail: from.tail }), verified_here: good && a.verdict === "verified", usable_here: good, ...(fast && s.inputs && { inputs: s.inputs, fast_for: fast.fast_for }), ...((good || open !== null) && sizes), ...(by && { beside_server: { port: by.port, measured_utc: new Date(by.started_ms).toISOString() } }), ...(from.theirs && from.theirs !== a && { beside_look: { ...(from.theirs.measured?.speed_warning === "gpu_unread" && { speed_warning: "gpu_unread" }), port: from.theirs.beside!.port, measured_utc: new Date(from.theirs.beside!.started_ms).toISOString(), verdict: from.theirs.verdict, reason: from.theirs.word, ...answerFigures(from.theirs, other ?? a), load: s.judged.load } }), ...(other && { stands: { test: other.quick ? "look" : "whole", verdict: other.verdict, reason: other.word } }), ...((from.asRoot ?? (by ? machineAsRoot(from.work, BESIDE_ON) : ranAsRoot(from.work, a.quick))) && { as_root: true }), made_on: made, measured_on: on, posted: sent !== null, ...(sent !== null && { server_verdict: sent }), ...(from.env && onOurs(from.env) && { python_from: "rightnow" }), quick: a.quick, seconds: a.seconds,
+      here: { beside: by ? "your_server" : s.judged.beside, ...(s.judged.by && { gain_in: GAIN_IN[s.judged.by] }), ...(told && { says: speed }), ...answerFigures(a, other), load: s.judged.load, asked: a.asked, outside: a.outside }, judged: judgedOf(s.judged, s.kind), ...(told && gainsData(kit, told)), ...(from.log !== null && { log: from.log }), ...((after !== null || broke !== null) && { next_step: [broke, after === null ? null : after + hears].filter(w => w !== null).join(" ") }), ...(from.mend && { ...(from.mend.framework && { framework: from.mend.framework }), missing: from.mend.missing, ...(from.mend.imported.length > 0 && { missing_as_imported: from.mend.imported }), ...(from.mend.install.length > 0 && { install: from.mend.install }) }), ...(open !== null && { not_measured: open }), ...(gpu && { uses_gpus: gpu }), ...((good || open !== null) && s.inputs && { ...useData(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called), ...lengthsData(s.papers) }),
+      ...(report && { sha256: report.sha256, body: report.body }),
+      ...(share && { share: `Only after the person saw data.body in full and said yes to it, run ${nextLine(nextStep(["whoami"], null), true)}. Require data.kit_key null and the original workspace or stop. Replace SLUG and WORKSPACE_ID with its data.workspace.slug and data.workspace.id. ${nextLine(share, true)}` }) },
+    text: [`${!past && (good || (by && !other)) && passedHere(a.verdict) ? marks().done : a.verdict === "failed" ? marks().failed : marks().going} Kit ${kit.manifest.kit_id}: ${heading}`, ...rows, ...(broke !== null ? [broke] : []), ...(step !== null ? [step] : []), ...(from.person && from.tail ? quoted(from.tail) : []), ...(wholeNext !== null && by ? [`${own}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : wholeNext !== null ? [`${since ? `${refusedHere(other ?? a).slice(0, -1)}, so the whole test decides` : other ? `The ${name} refused the kit here. Do not use it. A new whole test decides` : look ? "How much for certain" : "This was a first look. The whole test decides"}, ${wholeFor}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : []), ...(gpu ? [gpu.says] : []), ...((good || open !== null) && s.inputs ? [...useText(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called, fast && sizes.sizes_say ? null : sizes), ...everyLength(s.papers.lengths), ...callWords(paperData(s.papers))] : [])].join("\n"),
     // A verified server can be started by the person: next names its preview, which starts nothing.
     ...((next => next.length ? { next } : {})([...(good && (s.serve || e) ? [nextStep(["kit", "serve"], atDir(kit.dir), { model: from.folder ?? MODEL_ASK })] : [])])),
     // The whole test is asked for first (after), so its step waits for the yes.
@@ -4138,10 +4179,11 @@ async function recordVerify(kit: LocalKit & { uk: RecordKit }, o: KitVerifyOptio
   const r: RecordSnapshot = readRecordResult(kit);
   const { metric } = r;
   const readings = r.readings.map((x) => ({ ...x, with_kit: kit.uk.optimized ? withKit(metric, x.stock, x.ours) : null }));
-  const folder = model ?? readVerifyModel(kit)?.folder ?? null;
+  const kept = readVerifyModel(kit), folder = model ?? kept?.folder ?? null;
   const rows: Row[] = [
     ...metricRows(metric),
     ...r.readings.map((x, i): Row => [i === 0 ? "readings" : "", recordFigures(metric, x.load, x.stock, x.ours, kit.uk.optimized)]),
+    ...(kept?.speed_warning ? [["", SPEED_WARNING]] as Row[] : []),
     ["verdict", `not judged: ${NOT_JUDGED_WORDS[r.not_judged]}`],
     ["sent", "nothing: this result stays on this machine"],
     ["serve", NOT_SERVED],
@@ -4152,7 +4194,7 @@ async function recordVerify(kit: LocalKit & { uk: RecordKit }, o: KitVerifyOptio
       kit_dir: kit.dir, run_id: kit.manifest.run_id, ran, verification_source: ran === null ? "saved" : "fresh", model_folder: folder,
       // No verdict is taken from this result: verdict stays null, and not_judged says why in a closed word.
       verdict: null, not_judged: r.not_judged, verified_here: false, posted: false,
-      measure: metric, readings, ...install,
+      measure: metric, readings, ...install, ...(kept?.speed_warning && { speed_warning: kept.speed_warning }),
     },
     text: [`Kit ${kit.manifest.kit_id}: its verify result was read, and it is not judged here.`, ...styleRows(rows)].join("\n"),
     // The numbers were read, so ok stays true; it does not count as verified, so `kit verify && kit serve` serves nothing.

@@ -1,4 +1,4 @@
-import { busAddresses, gpuList, readBeside, readGpus, totalMiB, typeAt, type Gpu, type GpuUse, type Report, type Run } from "./doctor.ts";
+import { busAddresses, gpuList, readBeside, readGpus, slicesAt, totalMiB, typeAt, type Gpu, type GpuUse, type Report, type Run } from "./doctor.ts";
 import { busKey } from "./setup-read.ts";
 export { busKey };
 
@@ -19,7 +19,7 @@ export function fromReport(gpu: Gpu, usage: GpuUse[] | null | undefined, tool: s
     return { bus: null, tool, index: c.index, maker: gpu.vendor, type: typeAt(gpu, c.index), name: c.name, driver: gpu.driver === "unknown" ? null : gpu.driver,
       runtime: gpu.runtime, shared: gpu.shared ?? null, memory: bytes !== null && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null,
       used: use ? use.memory_used_mib * 2 ** 20 : null, free: null, busy: use?.busy ?? list?.find(g => g.index === c.index)?.busy ?? null,
-      count: null, peers: [], instances: null };
+      count: null, peers: [], instances: slicesAt(gpu, c.index) ?? null };
   });
 }
 
@@ -78,11 +78,11 @@ export async function toolCards(run: Run, platform: string, show: (cards: ToolCa
       card.count = other.count;
     }
     if (beside.size) show(cards);
-    let current: ToolCard | undefined;
+    let current: ToolCard | undefined, instances = 0;
     for (const line of (await partitions).split(/\r?\n/)) {
       const n = /^GPU (\d+):/.exec(line);
-      if (n) current = cards.find(c => c.index === Number(n[1]));
-      if (current && /^\s+MIG\s+.+Device\s+\d+:/.test(line)) current.instances = (current.instances ?? 0) + 1;
+      if (n) { current = cards.find(c => c.index === Number(n[1])); instances = 0; }
+      if (current && /^\s+MIG\s+.+Device\s+\d+:/.test(line)) current.instances = ++instances;
     }
     await Promise.all(topology);
     show(cards);

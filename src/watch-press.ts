@@ -91,7 +91,7 @@ export async function watchPress(p: Parsed, io: Io, d: WatchDeps): Promise<Resul
 }
 
 /** Its own limit was reached and nothing happened that a person has to hear: the same line again, at once. What a refused press or an open payment needs stays as the wait said it. */
-const WATCH_AGAIN = "Nothing new for the person: tell them nothing of this. Run next again now, in the background: it goes on watching for their press.";
+const WATCH_AGAIN = "Nothing new for the person. Run next again now in the background. It only reads this Start.";
 function stillWatched(p: Parsed, r: Result): Result {
   const data = r.data as Record<string, unknown>, quiet = (data.last_press === undefined || data.last_press_told === true) && data.waiting_for === undefined;
   return { ...r, ...(newsExit(p) && { exit: "ok" as const }), data: { ...data, ...(quiet && { next_step: WATCH_AGAIN }) }, next: [sameLine(p)] };

@@ -13,10 +13,11 @@
 # file, and SHA256SUMS is itself checked against an Ed25519 signature made by a
 # key pinned inside this script, before anything is written into place.
 #
-# The check fails closed. When it cannot be made (no openssl here able to do
-# Ed25519, as on a stock Mac whose /usr/bin/openssl is LibreSSL; no signature
-# served; no temporary file for the pinned key), the install stops and says how
-# to fix it. Every mirror, even file:///, requires the pinned signature and
+# The installer checks the release signature with openssl (OpenSSL 3.0 or newer),
+# ssh-keygen (OpenSSH 8.2 or newer) or Python 2.6 or newer, in that order.
+# The check fails closed. If no checker works, the signature is missing or the
+# pinned key cannot be written, the install stops and says how to fix it.
+# Every mirror, even file:///, requires the pinned signature and
 # checksum. Only an official download can use RIGHTNOW_ALLOW_UNSIGNED=1 when
 # verification is unavailable. It prints a warning and checks the checksum.
 # What is never skipped: a signature that fails. It ends the install.
@@ -33,9 +34,10 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.42 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.43 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --connect -- --hours 4
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.42" or "v2.6.42".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.43" or "v2.6.43".
 #                                          Default: the newest release, which
 #                                          must meet MIN_RELEASE. A pin below
 #                                          that minimum also requires
@@ -86,7 +88,7 @@
 #
 # SHA256SUMS.sshsig is the same key's signature over the same file in ssh's own
 # form. It is read only where no openssl can do the check, by the ssh-keygen a
-# stock Mac has. A release without either check that works here is not installed.
+# stock Mac has. Where neither can check it, Python checks SHA256SUMS.sig.
 #
 # WHAT THE SIGNATURE PROVES, stated plainly, because a security claim that
 # oversells itself is worse than none at all.
@@ -131,7 +133,7 @@ OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/op
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 # only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
-MIN_RELEASE="2.6.42"
+MIN_RELEASE="2.6.43"
 # The free space an install takes, in MB, for the one sentence that says a disk
 # is full. The release names no sizes, so the estimate allows 88 MB for the
 # largest build plus a little room to grow.
@@ -172,6 +174,33 @@ openssl_bin="openssl"
 
 say() {
 	printf '%s\n' "$*"
+}
+
+# For the screen only. The added newline lets awk show even a final newline
+# in the argument. Read bytes so printable UTF-8 passes through unchanged.
+show_connect_arg() {
+	printf " '"
+	printf '%s\n' "$1" | LC_ALL=C awk '
+		function high(b, n) { for (n = 128; n < 192; n++) if (sprintf("%c", n) == b) return n; return 0 }
+		BEGIN { for (i = 1; i < 160; i++) bytes = bytes sprintf("%c", i) }
+		NR > 1 { printf "\\x0A" }
+		{
+			for (i = 1; i <= length($0); i++) {
+				c = substr($0, i, 1)
+				if (c == "\047") printf "\047\\\047\047"
+				else if (c == "\\") printf "\\\\"
+				else if (c ~ /[\001-\037\177]/) printf "\\x%02X", index(bytes, c)
+				# Signs that hide or turn text: U+200B to U+200F, U+202A to U+202E, U+2066 to U+2069.
+				else if (c == "\342" && substr($0, i+1, 2) ~ /^(\200[\213-\217\252-\256]|\201[\246-\251])$/) {
+					printf "\\xE2\\x%02X\\x%02X", high(substr($0, i+1, 1)), high(substr($0, i+2, 1))
+					i += 2
+				}
+				else if (c == "\302" && substr($0, i+1, 1) ~ /[\200-\237]/)
+					printf "\\x%02X", index(bytes, substr($0, ++i, 1))
+				else printf "%s", c
+			}
+		}'
+	printf "'"
 }
 
 # Colour, and lines that go when their work is done, only on a terminal that
@@ -327,7 +356,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.42" or "v2.6.42". Default: newest.
+  --version VALUE       Release to install, "2.6.43" or "v2.6.43". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin, or
                         $HOME/.local/share/rightnow-cli/bin where another
                         program named rightnow is in the first.
@@ -337,6 +366,7 @@ Installs the rightnow CLI.
   --login               Then sign in, with the program just installed. A person
                         presses Authorize in the browser.
   --connect             Then run rightnow connect. It asks before lending.
+                        Put its arguments after --, as in --connect -- --hours 4.
   -h, --help            This text.
 
 On Windows, run it in Git Bash (it comes with Git for Windows), MSYS2 or Cygwin,
@@ -360,14 +390,62 @@ matching checksum. To replace a different binary from a mirror, choose the
 exact release with --version or RIGHTNOW_VERSION. A clean install or an
 identical reinstall needs no pin.
 
-The release signature is checked with openssl (OpenSSL 3.0 or newer), or with
-ssh-keygen (OpenSSH 8.2 or newer). Where neither can, the install stops.
+The installer checks the release signature with openssl (OpenSSL 3.0 or newer),
+ssh-keygen (OpenSSH 8.2 or newer) or Python 2.6 or newer, in that order.
+By default, if no checker works, the install stops before downloading anything.
 RIGHTNOW_ALLOW_UNSIGNED=1 applies only to the default release source.
 With no pinned release key this installer installs nothing.
 USAGE
 }
 
 # ----------------------------------------------------------- the options ---
+
+# Shift only this function's arguments. The installer keeps the original "$@" for exec.
+check_connect_args() {
+	connect_options='--hours --until --between --weekend --model --fetch-model --revision --disk-gb --gpus --ask-each'
+	seen=''
+	while [ "$#" -gt 0 ]; do
+		option=${1%%=*}
+		allowed=no
+		for candidate in $connect_options; do
+			if [ "$option" = "$candidate" ]; then allowed=yes; break; fi
+		done
+		if [ "$allowed" = no ]; then
+			case "$option" in
+			--stop | --go | --not-now | --remove-python | --force | --agreed | --status | --watch | --show)
+				die "$option can't be handed on here. Run rightnow connect $option yourself."
+				;;
+			esac
+			die "--connect takes only: $(printf '%s' "$connect_options" | sed 's/ /, /g')."
+		fi
+		case " $seen " in
+		*" $option "*) die "Give $option only once." ;;
+		esac
+		seen="$seen $option"
+		if [ "$option" = --ask-each ]; then
+			[ "$1" = "$option" ] || die "$option takes no value."
+			shift
+			continue
+		fi
+		case "$1" in
+		*=*) value=${1#*=} ;;
+		*)
+			shift
+			[ "$#" -gt 0 ] || die "$option needs a value."
+			case "$1" in --*) die "$option needs a value." ;; esac
+			value=$1
+			;;
+		esac
+		[ -n "$value" ] || die "$option needs a value."
+		# Ignore surrounding whitespace only when checking for a pasted answer.
+		reply=${value#"${value%%[![:space:]]*}"}
+		reply=${reply%"${reply##*[![:space:]]}"}
+		case "$reply" in
+		[Yy] | [Yy][Ee][Ss]) die "$option can't take an answer here." ;;
+		esac
+		shift
+	done
+}
 
 version_req="${RIGHTNOW_VERSION:-}"
 install_dir="${RIGHTNOW_INSTALL_DIR:-}"
@@ -387,37 +465,43 @@ if [ "${RIGHTNOW_LOGIN:-}" = 1 ]; then sign_in=yes; fi
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.42."
+		[ "$#" -ge 2 ] && [ "$2" != -- ] || die "--version needs a value, for example --version 2.6.43."
 		version_req="$2"
 		shift
 		;;
 	--version=*) version_req="${1#--version=}" ;;
 	--install-dir)
-		[ "$#" -ge 2 ] || die "--install-dir needs a path."
+		[ "$#" -ge 2 ] && [ "$2" != -- ] || die "--install-dir needs a path."
 		install_dir="$2"
 		shift
 		;;
 	--install-dir=*) install_dir="${1#--install-dir=}" ;;
 	--base-url)
-		[ "$#" -ge 2 ] || die "--base-url needs a URL."
+		[ "$#" -ge 2 ] && [ "$2" != -- ] || die "--base-url needs a URL."
 		base_url="$2"
 		shift
 		;;
 	--base-url=*) base_url="${1#--base-url=}" ;;
 	--target)
-		[ "$#" -ge 2 ] || die "--target needs a value, for example linux-x64."
+		[ "$#" -ge 2 ] && [ "$2" != -- ] || die "--target needs a value, for example linux-x64."
 		forced_target="$2"
 		shift
 		;;
 	--target=*) forced_target="${1#--target=}" ;;
 	--login) sign_in=yes ;;
 	--connect) connect_after=yes ;;
+	--)
+		[ "$connect_after" = yes ] || die "Use -- only after --connect."
+		shift
+		check_connect_args "$@"
+		break
+		;;
 	-h | --help)
 		usage
 		exit 0
 		;;
 	*)
-		die "unknown option: $1" "Run with --help to see what this accepts."
+		die "unknown option: ${1%%=*}" "Run with --help to see what this accepts."
 		;;
 	esac
 	shift
@@ -1090,13 +1174,201 @@ ssh_keygen_can_verify() {
 	return 0
 }
 
+# Older servers can have neither of the checks above, but still have the
+# Python their package manager uses. Run only the code on stdin. Even before
+# Python had isolated mode, an empty working directory, no site files and a
+# clean environment keep local modules out of the check.
+run_python() (
+	unset CDPATH
+	cd -P "$tmp_dir/python" || exit 1
+	exec env -i PATH="$PATH" "$python_bin" -E -s -S "$@"
+)
+
+# Ed25519 verification only, RFC 8032 section 5.1.7. The probe checks the same
+# code against section 7.1, tests 1 to 3, and changes to each input. Everything
+# here is public. Extended coordinates keep inversions out of the scalar loops.
+python_verifier() {
+	# All files are in tmp_dir, one level up even with a relative TMPDIR.
+	case "$1" in
+	probe) python_word=ready ;;
+	decode) python_word=decoded ;;
+	verify) python_word=verified ;;
+	*) return 1 ;;
+	esac
+	if [ "$#" -eq 3 ]; then set -- "$1" "../${2##*/}" "../${3##*/}"; fi
+	python_reply="$tmp_dir/python-reply"
+	run_python ${python_isolated:+"$python_isolated"} - "../${release_key_path##*/}" "$@" >"$python_reply" 2>/dev/null <<'RIGHTNOW_ED25519' || return $?
+import sys
+from binascii import a2b_base64, b2a_base64, hexlify, unhexlify
+from hashlib import sha512
+
+# A failed flag check must never put a newer Python into a less isolated mode.
+if not getattr(sys.flags, 'isolated', True):
+    sys.exit(1)
+
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, P - 2, P) % P
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+
+def little(data):
+    return int(hexlify(data[::-1]), 16)
+
+def point(data):
+    if len(data) != 32:
+        return None
+    n = little(data)
+    sign, y = n >> 255, n & (2**255 - 1)
+    if y >= P:
+        return None
+    yy = y * y % P
+    xx = (yy - 1) * pow(D * yy + 1, P - 2, P) % P
+    x = pow(xx, (P + 3) // 8, P)
+    if x * x % P != xx:
+        x = x * SQRT_M1 % P
+    if x * x % P != xx or (x == 0 and sign):
+        return None
+    if (x & 1) != sign:
+        x = P - x
+    return x, y, 1, x * y % P
+
+B = point(unhexlify(b'58' + b'66' * 31))  # y = 4/5, even x
+
+def add(p, q):
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = (y1 - x1) * (y2 - x2) % P
+    b = (y1 + x1) * (y2 + x2) % P
+    c = 2 * D * t1 * t2 % P
+    d = 2 * z1 * z2 % P
+    e, f, g, h = b - a, d - c, d + c, b + a
+    return e * f % P, g * h % P, f * g % P, e * h % P
+
+def multiply(n, p):
+    result = (0, 1, 1, 0)
+    while n:
+        if n & 1:
+            result = add(result, p)
+        p = add(p, p)
+        n >>= 1
+    return result
+
+def verify(key, sig, message):
+    if len(sig) != 64:
+        return False
+    s = little(sig[32:])
+    if s >= L:
+        return False
+    a, r = point(key), point(sig[:32])
+    if a is None or r is None:
+        return False
+    digest = sha512(sig[:32] + key)
+    for block in message:
+        digest.update(block)
+    k = little(digest.digest()) % L
+    # [S]B = R + [k]A, without multiplying either side by the cofactor.
+    left = multiply(s, B)
+    right = add(r, multiply(k, a))
+    return ((left[0] * right[2] - right[0] * left[2]) % P == 0 and
+            (left[1] * right[2] - right[1] * left[2]) % P == 0)
+
+def flip(data, index):
+    # TEST 1 has no message bit, so give it a single set bit.
+    changed = bytearray(data or b'\x00')
+    changed[index] ^= 1
+    return bytes(changed)
+
+def encode32(n):
+    return unhexlify(('%064x' % n).encode('ascii'))[::-1]
+
+def probe():
+    # Noncanonical y and a sign bit on x = 0 must both fail to decode.
+    if point(encode32(P)) is not None or point(encode32(2**255 + 1)) is not None:
+        sys.exit(1)
+    vectors = (
+        (b'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', b'',
+         b'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155'
+         b'5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b'),
+        (b'3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c', b'72',
+         b'92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da'
+         b'085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00'),
+        (b'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025', b'af82',
+         b'6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac'
+         b'18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a'))
+    for public, message, signature in vectors:
+        key, msg, sig = map(unhexlify, (public, message, signature))
+        large_s = encode32(little(sig[32:]) + L)
+        if (not verify(key, sig, [msg]) or verify(key, sig, [flip(msg, 0)]) or
+                verify(key, flip(sig, 0), [msg]) or verify(key, flip(sig, 32), [msg]) or
+                verify(flip(key, 0), sig, [msg]) or verify(key, sig[:32] + large_s, [msg])):
+            sys.exit(1)
+
+def decode64(text):
+    raw = a2b_base64(text)
+    if b2a_base64(raw).strip() != text:
+        sys.exit(1)
+    return raw
+
+key_path, action = sys.argv[1:3]
+if action == 'decode':
+    with open(sys.argv[3], 'rb') as source:
+        raw = decode64(source.read(89))
+    if len(raw) != 64:
+        sys.exit(1)
+    try:
+        with open(sys.argv[4], 'wb') as dest:
+            dest.write(raw)
+    except IOError:
+        sys.exit(23)
+    sys.stdout.write('decoded')
+else:
+    with open(key_path, 'rb') as source:
+        der = decode64(b''.join(source.read().splitlines()[1:-1]))
+    if len(der) != 44:
+        sys.exit(1)
+    public = der[-32:]
+    if action == 'probe':
+        if point(public) is None:
+            sys.exit(1)
+        probe()
+        sys.stdout.write('ready')
+    elif action == 'verify':
+        with open(sys.argv[4], 'rb') as source:
+            sig = source.read(65)
+        with open(sys.argv[3], 'rb') as sums:
+            if not verify(public, sig, iter(lambda: sums.read(65536), b'')):
+                sys.exit(1)
+        sys.stdout.write('verified')
+RIGHTNOW_ED25519
+	# Shell variables can lose trailing newlines and NUL bytes. Check both
+	# the byte count and the word, and only after a successful exit.
+	[ "$(wc -c <"$python_reply")" -eq "${#python_word}" ] && [ "$(cat "$python_reply")" = "$python_word" ]
+}
+
+# Never on a Mac: its /usr/bin/python3 may be a stand-in that opens a window of
+# Apple's on the screen, and every Mac has an ssh-keygen that can do the check.
+# The two in /usr/bin are the system's own, where a version manager's stand-in
+# comes first on PATH and does not run in a clean environment.
+python_can_verify() {
+	if [ "$(uname -s 2>/dev/null)" = Darwin ]; then return 1; fi
+	mkdir "$tmp_dir/python" || return 1
+	for python_bin in python3 python python2 /usr/bin/python3 /usr/bin/python /usr/libexec/platform-python; do
+		have "$python_bin" || continue
+		# -I first appeared in Python 3.4. The other flags apply to all.
+		python_isolated=""
+		if run_python -I -c 'pass' </dev/null >/dev/null 2>&1; then python_isolated=-I; fi
+		if python_verifier probe; then return 0; fi
+	done
+	return 1
+}
+
 # $1 the signature as downloaded, $2 where to leave exactly 64 raw bytes.
 #
 # An Ed25519 signature is 64 bytes. Releases publish it either as those raw
 # bytes or as their base64 text, and both are accepted here rather than
 # hardcoding one: guessing wrong would turn every honest release into a hard
 # refusal. Whatever arrives is normalised to raw bytes before it reaches
-# openssl, and anything that is neither shape is reported as malformed. If the
+# openssl or Python. Anything of neither shape is reported as malformed. If the
 # release job ever adopts a third encoding, this function is the one place
 # that has to learn about it.
 # Returns 23, like download, where only the writing failed.
@@ -1117,9 +1389,13 @@ normalize_signature() {
 	# identically. Raw signature bytes are never fed through this path, so
 	# stripping them cannot corrupt a signature that was already raw.
 	tr -d '\000-\040' <"$1" >"${2}.b64" 2>/dev/null || return 23
-	sig_bytes="$("$openssl_bin" base64 -d -A -in "${2}.b64" 2>/dev/null | wc -c | tr -d '\000-\040')" || return 1
-	[ "$sig_bytes" = 64 ] || return 1
-	"$openssl_bin" base64 -d -A -in "${2}.b64" -out "$2" >/dev/null 2>&1 || return 23
+	if [ "$signature_checker" = python ]; then
+		python_verifier decode "${2}.b64" "$2" || return $?
+	else
+		sig_bytes="$("$openssl_bin" base64 -d -A -in "${2}.b64" 2>/dev/null | wc -c | tr -d '\000-\040')" || return 1
+		[ "$sig_bytes" = 64 ] || return 1
+		"$openssl_bin" base64 -d -A -in "${2}.b64" -out "$2" >/dev/null 2>&1 || return 23
+	fi
 
 	sig_bytes="$(wc -c <"$2" 2>/dev/null | tr -d '\000-\040')"
 	[ "$sig_bytes" = 64 ] || return 23
@@ -1152,27 +1428,45 @@ say_signature_skipped() {
 	say "Note: $1 and RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked. The sha256 checksum still runs."
 }
 
-# The one line that installs OpenSSL here, from the package manager this machine
-# has. Nothing when none of them is known, and then the message lists them all.
-# An OpenSSL before 3.0 cannot check a signature like ours, and it is the newest
-# one that such a system has. On Ubuntu 20.04 and Debian 11 its OpenSSH can, so
-# there the line names that. On RHEL 8 and Debian 10 that is too old as well.
-ssh_install_line() {
-	as_root="sudo "
-	if [ "$(id -u 2>/dev/null || echo 1)" = 0 ]; then as_root=""; fi
-	if have apt-get; then printf '%sapt-get install openssh-client' "$as_root"; fi
-}
+# Only advice, never a substitute for the probe. Ask the same manager as
+# package_line, from its local index only. An old or unknown candidate means
+# the useful line is the one for python3. A package epoch is no part of 3.0.
+offers_openssl_3() (
+	export LC_ALL=C
+	unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
+	if have dnf; then
+		info="$(dnf --cacheonly -q info openssl)" || exit 1
+	elif have microdnf; then
+		info="$(microdnf --cacheonly repoquery --queryformat 'Version : %{version}' openssl)" || exit 1
+	elif have yum; then
+		info="$(yum -C -q info openssl)" || exit 1
+	elif have apt-get; then
+		info="$(apt-cache policy openssl)" || exit 1
+	elif have apk; then
+		info="$(apk --no-network policy openssl)" || exit 1
+	elif have zypper; then
+		info="$(zypper --no-refresh info openssl)" || exit 1
+	elif have pacman; then
+		info="$(pacman -Si openssl)" || exit 1
+	else
+		exit 1
+	fi
+	printf '%s\n' "$info" | awk '
+		$1 == "Candidate:" || $1 == "Version:" { v = $2 }
+		$1 == "Version" && $2 == ":" { v = $3 }
+		NF == 1 && $1 ~ /^[0-9]+\.[0-9]+.*:$/ { v = $1 }
+		v != "" {
+			sub(/^[0-9]+:/, "", v)
+			if (v !~ /^[0-9]+\.[0-9]+/ || v + 0 < 3) exit 1
+			found = 1
+			v = ""
+		}
+		END { if (!found) exit 1 }'
+)
 
-openssl_install_line() {
-	if [ "$(uname -s 2>/dev/null)" = Darwin ]; then package_line openssl@3; else package_line openssl; fi
-}
-
-# Readies the signature check BEFORE anything is downloaded: the pinned key in a
-# temporary file and an openssl that can verify Ed25519 with it. Where that is
-# not possible the install stops here, so a stock Mac does not pull a hundred
-# megabytes to be refused afterwards. Sets signature_checker to yes, or to no
-# with signature_skip_note, only where signature_skip_allowed says so. ssh means
-# that no openssl here can do it and ssh-keygen can.
+# Ready the key and a checker BEFORE anything is downloaded. The first checker
+# that proves itself decides the signature. Never try another after a refusal.
+# Only signature_skip_allowed permits no checker and a signature_skip_note.
 prepare_signature_check() {
 	if [ -n "$signature_checker" ]; then return 0; fi
 	if [ -z "$tmp_dir" ]; then
@@ -1207,57 +1501,52 @@ prepare_signature_check() {
 			signature_checker=ssh
 			return 0
 		fi
-		# Both prove themselves on small files, which a full disk does not take.
+		if python_can_verify; then
+			signature_checker=python
+			return 0
+		fi
+		# All three prove themselves on small files, which a full disk does not take.
 		if [ "$(free_mb "$tmp_dir")" = 0 ]; then die_for_transfer 23 "${tmp_dir%/*}" 1 "point TMPDIR at another folder"; fi
-		refuse_unverified_download
+		openssl_version=""
 		if [ -z "$openssl_seen" ]; then
 			openssl_state="openssl is not installed"
 		else
-			openssl_state="no openssl here can verify Ed25519 (${openssl_seen} is $("$openssl_seen" version 2>/dev/null || echo unknown))"
+			openssl_version="$("$openssl_seen" version 2>/dev/null || echo unknown)"
+			openssl_state="no openssl here can verify Ed25519 (${openssl_seen} is ${openssl_version})"
 		fi
-		# Fail closed: the default path on every stock Mac (LibreSSL) and on
-		# slim images with no openssl. Going on would leave only a checksum
-		# from the same host as the binary.
-		if ! signature_skip_allowed; then
-			install_what="OpenSSL 3.0 or newer"
-			install_line="$(openssl_install_line)"
-			case "$([ -z "$openssl_seen" ] || "$openssl_seen" version 2>/dev/null)" in
-				OpenSSL\ 1.*)
-					ssh_line="$(ssh_install_line)"
-					if have ssh-keygen || [ -z "$ssh_line" ]; then
-						# Neither can, and this system has nothing newer.
-						die "The release signature cannot be checked here: ${openssl_state}, and no ssh-keygen here can. Nothing has been installed." \
-							"This system is too old for the installer. With Node.js 18 or newer, or with" \
-							"Python and pip, install it that way:" \
-							"" \
-							"  npm install -g rightnow-cli" \
-							"  pip install rightnow-cli" \
-							"" \
-							"$OTHER_WAY_HINT"
-					fi
-					install_what="OpenSSH 8.2 or newer"
-					install_line="$ssh_line"
-					;;
+		# BusyBox cannot restrict redirects, even on an official download.
+		if ! signature_skip_allowed || [ "$download_tool" = wget-busybox ]; then
+			install_line=""
+			case "$openssl_version" in
+			"" | LibreSSL\ *)
+				if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+					install_line="$(package_line openssl@3)"
+				elif [ -z "$openssl_seen" ] && offers_openssl_3 2>/dev/null; then
+					install_line="$(package_line openssl)"
+				fi
+				;;
 			esac
 			if [ -n "$install_line" ]; then
 				die "The release signature cannot be checked here: ${openssl_state}. Nothing has been installed." \
-					"Install ${install_what}, then run this again:" \
+					"Install OpenSSL 3.0 or newer, then run this again:" \
 					"" \
 					"  ${install_line}" \
 					"" \
 					"Every download is checked against the RightNow release key first." \
 					"$OTHER_WAY_HINT"
 			fi
+			install_line="$(package_line python3)"
+			if [ -n "$install_line" ]; then
+				set -- "Python 3 can check it. Install it, then run this again:" "" "  ${install_line}" ""
+			else
+				set -- "Install Python 3 (python3) with this system's package manager, then run this again."
+			fi
 			die "The release signature cannot be checked here: ${openssl_state}. Nothing has been installed." \
-				"Every download is checked against the RightNow release key before anything" \
-				"is installed, and that check needs OpenSSL 3.0 or newer. Install it, then" \
-				"run this again:" \
-				"" \
-				"  macOS:           brew install openssl@3" \
-				"  Debian, Ubuntu:  sudo apt-get install openssl" \
-				"  Fedora, RHEL:    sudo dnf install openssl" \
-				"  Alpine:          apk add openssl"
+				"$@" \
+				"For npm, use Node.js 18 or newer. For pip, use Python 3.8 or newer." \
+				"$OTHER_WAY_HINT"
 		fi
+		refuse_unverified_download
 		signature_skip_note="$openssl_state"
 		return 0
 	fi
@@ -1319,7 +1608,7 @@ verify_release_signature() {
 	fi
 
 	# prepare_signature_check ran before the download and either readied the
-	# key and an openssl or ssh-keygen, or found that this source may go unchecked.
+	# key and a checker, or found that this source may go unchecked.
 	if [ "$signature_checker" = no ]; then
 		say_signature_skipped "$signature_skip_note"
 		return 0
@@ -1342,10 +1631,9 @@ verify_release_signature() {
 			"it means the published file was replaced. Do not use this download."
 	fi
 
-	# openssl exits non-zero here only after the round trip above proved this
-	# openssl can perform exactly this operation, so there is one explanation
-	# left: these bytes were not signed by the pinned key.
-	if ! "$openssl_bin" pkeyutl -verify -pubin -inkey "$release_key_path" \
+	if [ "$signature_checker" = python ]; then
+		python_verifier verify "$sums_file" "$sig_raw" || die_bad_signature
+	elif ! "$openssl_bin" pkeyutl -verify -pubin -inkey "$release_key_path" \
 		-rawin -in "$sums_file" -sigfile "$sig_raw" >/dev/null 2>&1; then
 		die_bad_signature
 	fi
@@ -1359,7 +1647,7 @@ verify_release_signature() {
 if [ -n "$base_url" ]; then
 	version_pin="${version_req#v}"
 	if [ -n "$version_req" ]; then
-		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.42"
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.43"
 		require_mirror_floor "$version_pin"
 	fi
 	case "$base_url" in
@@ -1384,7 +1672,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.42" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.43" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -2233,11 +2521,13 @@ if [ "$connect_after" = yes ]; then
 		say "  ${run} connect"
 		exit 0
 	fi
-	say "  Running  ${run} connect"
+	printf '  Running  %s connect' "$run"
+	for connect_arg in "$@"; do show_connect_arg "$connect_arg"; done
+	printf '\n'
 	cleanup
 	trap - EXIT INT TERM HUP
 	unset BUN_OPTIONS BUN_BE_BUN RIGHTNOW_INSTALL_COPY
-	exec "$destination" connect </dev/tty
+	exec "$destination" connect "$@" </dev/tty
 fi
 if [ "$sign_in" = yes ]; then
 	say ""

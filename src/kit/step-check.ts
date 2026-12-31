@@ -7,7 +7,7 @@ import { beside as above, liveLine } from "../core/live.ts";
 import { commandLine, event, fmt, lineShell, shellQuote, type Io, type LineShell } from "../core/output.ts";
 import { HF_ELSEWHERE, hfHelp, hfStart, pythonOf, type HfStart } from "../hf-line.ts";
 import { uniqueNames } from "./contract.ts";
-import { DETACH_OUT, DETACH_RECORD, detachedAlive, gpuProgram, gpuStep, lockAt, LOCK, machineFolders, machineWork, readDetached, STEP_ENV, type StepKit } from "./local.ts";
+import { DETACH_OUT, DETACH_RECORD, detachedAlive, gpuProgram, gpuStep, lockAt, LOCK, machineFolders, machineWork, readDetached, STEP_ENV, windowsMeasurement, type StepKit } from "./local.ts";
 import { STEP_MARK, stepMark, StepProcesses } from "./started.ts";
 import type { Plain } from "./plain.ts";
 import { replaceKitFile } from "./record.ts";
@@ -20,7 +20,6 @@ import { gainOf, inputsWords, seenName, STEP_CHECK, type StepManifest } from "./
 import { callWords, replayCall, sizeWords } from "./step-papers.ts";
 import { checkLimitS, checkTime, clock, longerThanTold, PAST, timeData, timeWords, type CheckTime } from "./step-time.ts";
 import { ensureVerifyWork, verifyWork, verifyWorkPrivate } from "./uk.ts";
-import { endTreeOnWindows } from "../core/child.ts";
 
 /**
  * A step kit's own check on this machine: `check.py`, the one program of the kit that this CLI starts. It times the
@@ -416,7 +415,9 @@ export interface CheckOptions { io: Io; env: Env;
   more?: readonly string[];
   /** A PYTHONPATH of this surrounding that the kit names as its own, so the check sees it. No other one comes this far. */
   path?: string | null;
-  before?: (work: string, kept: boolean) => void; timeoutMs?: number; stopAfterMs?: number; stopMs?: number; python?: string; plain?: Plain | null;
+  /** The measuring process's own snapshot, before the program starts. */
+  before?: (work: string, kept: boolean) => Record<string, unknown> | void;
+  timeoutMs?: number; stopAfterMs?: number; stopMs?: number; python?: string; plain?: Plain | null;
   /** A check in the background has no terminal to lose: a hangup does not stop it. */
   hangup?: "ignore";
   /** The terminal and the ticker of the line that moves, for a test. */
@@ -526,29 +527,33 @@ export async function runCheck(kit: StepKit, model: string, o: CheckOptions): Pr
       const still = o.holds ?? (() => false), holds = still(), keep = look && (wholeKept(work) || existsSync(join(work, REFUSED))) && holds;
       if (beside) forgetBeside(kit, work, env, still);
       else forgetCheck(kit, work, env, look, still);
-      o.before?.(work, keep);
-      if (!look && existsSync(join(work, CHECK_ON))) measured = JSON.parse(readFileSync(join(work, CHECK_ON), "utf8"));
+      const on = o.before?.(work, keep);
+      if (on) measured = on;
     },
     read(text, work, requireZero) {
       const answer = readAnswer(text, ownSha(kit), kit.step.answers.grade, { replay: !beside && replayCall(kit.step) !== null });
       if (answer.quick !== look) throw unread("quick");
       if (answer.word === "different_answers") keepMismatch(kit, env);
-      if (passedHere(answer.verdict)) {
+      const passed = passedHere(answer.verdict);
+      if (passed) {
         requireZero();
         if (o.compared) confirmFiles(o.compared);
-        // Local only. The child cannot supply this member and answerFile never sends it.
-        text = JSON.stringify({ ...JSON.parse(text), clean_exit: true });
       }
       if (measured) {
         answer.measured = measured;
-        text = JSON.stringify({ ...JSON.parse(text), measured });
+        if (beside && typeof measured.started_ms === "number") answer.beside = { port: beside.port, started_ms: measured.started_ms };
       }
+      // Local only. The child cannot supply these members and answerFile never sends them.
+      if (measured || passed) text = JSON.stringify({ ...JSON.parse(text), ...(passed && { clean_exit: true }), measured });
       writeFileSync(join(work, name + ".part"), text, { mode: 0o600, flag: "wx" });
       renameSync(join(work, name + ".part"), join(work, name));
       try { writeFileSync(join(work, LOG_OF), name, { mode: 0o600 }); } catch { /* Whoever reads this answer later is only not told of its log. */ }
       if (!look) rmSync(join(work, REFUSED), { force: true });
-      if (name === RESULT && passedHere(answer.verdict)) for (const f of [KIT_FELL, KIT_FELL_ON]) rmSync(join(work, f), { force: true });
-      if (passedHere(answer.verdict) && (name === RESULT || (beside && kit.step.check.full_s === null))) {
+      if (name === RESULT && passed) for (const f of [KIT_FELL, KIT_FELL_ON]) rmSync(join(work, f), { force: true });
+      // A server comparison never clears a wrong answer. Only the largest independent
+      // check can do that, after requireZero and by the kit's own rule for its answers.
+      const largest = kit.step.check.full_s === null ? LOOK : RESULT;
+      if (name === largest && passed) {
         for (const path of mismatches(kit, env)) rmSync(path, { force: true });
         passesBack(kit, env);
       }
@@ -603,13 +608,14 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
       }
     }, BEAT_S * 1000);
     let child: ReturnType<typeof spawn> | undefined, kill: ReturnType<typeof setTimeout> | undefined;
+    const windows = windowsMeasurement();
     // The check ends what it started and writes its answer: so it alone is asked, and its helpers only when it does not.
     const stop = (reason: "stopped" | "timeout") => {
       if (why !== null) return;
       why = reason;
       if (reason === "stopped" && !io.json) say("Stopping. The check has to free the GPU first. That can take a minute.");
       // Windows has no gentle stop for a program without a window, and would leave what the check started on the GPU.
-      if (process.platform === "win32") { if (child?.pid) void endTreeOnWindows(child.pid).then(ended => { if (!ended) child?.kill(); }); return; }
+      if (windows && child) return windows.stop(child);
       child?.kill("SIGTERM");
       kill = setTimeout(() => child?.kill("SIGKILL"), o.stopMs ?? 60_000);
     };
@@ -645,6 +651,7 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
       for (const t of [limit, test, kill]) clearTimeout(t);
       clearInterval(beat);
       clearInterval(watch);
+      await windows?.end();
       line.stop();
       for (const s of signals) process.off(s, pressed);
       io.signal?.removeEventListener("abort", pressed);
@@ -805,7 +812,8 @@ export function forgetAnswers(kit: StepKit, work: string, env: Env): void {
 /** The last look beside the person's own server, or null: none, or one of which nobody knows beside what it was. */
 export function besideKept(kit: StepKit, env: Env): StepAnswer | null {
   try {
-    const work = ensureVerifyWork(kit.manifest.kit_id, env), on = JSON.parse(readFileSync(join(work, BESIDE_ON), "utf8")) as { port?: unknown; started_ms?: unknown }, a = readAnswer(readFileSync(keptPath(work, BESIDE), "utf8"), ownSha(kit), kit.step.answers.grade, { saved: true });
+    const work = ensureVerifyWork(kit.manifest.kit_id, env), a = readAnswer(readFileSync(keptPath(work, BESIDE), "utf8"), ownSha(kit), kit.step.answers.grade, { saved: true });
+    const on = a.measured ?? JSON.parse(readFileSync(join(work, BESIDE_ON), "utf8")) as { port?: unknown; started_ms?: unknown };
     return a.quick && typeof on.port === "number" && typeof on.started_ms === "number" ? { ...a, beside: { port: on.port, started_ms: on.started_ms } } : null;
   } catch { return null; }
 }

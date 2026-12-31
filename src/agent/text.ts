@@ -9,6 +9,7 @@ import { CHECKED_STEP } from "../checked.ts";
 import { MCP_CALL_WAIT_S, MCP_RUN_WAIT_MAX_S } from "../core/waits.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, npmChannel, packageNames, pypiChannel } from "../core/packages.ts";
 import { KIT_PAYER_RULE, ONLY_IF_ASKED } from "../core/codes.ts";
+import { FUNDS_ELSEWHERE, PAID_START } from "../core/output.ts";
 import { VERSION } from "../core/version.ts";
 import { callGuide, ONE_MODEL } from "../models/road.ts";
 import { ownGuide, ownLine } from "../own/road.ts";
@@ -137,7 +138,7 @@ export const CHECK_CONSENT = [
   "On check, data.at_most_cents is the most the run can cost, in US cents. Show At most once, written as the CLI writes money: USD in front and two decimals. Divide cents by 100. If absent, say the price is unavailable. The owner reviews the final limit before Start. Say: \"Your gain beside the original, and your kit if our kernels beat it.\" The price includes the kit if the run makes one, unless data.kit_payment says second_payment. Where it says none, the run brings no kit.",
   "When data.start_needs is present, stop. For hardware, ask which one GPU type and count to use. For target, ask for ms per token after the first, then for the requests at once. Ask one question at a time. Keep the other settings and any chosen revision. Show the changes and ask before a fresh check. Never substitute a direct order.",
   "For not_yet internal or why private_model, the model may be missing or private. Check the ID and revision with the person. Never ask for a token. For why not_read_without_sign_in, tell them data.next_step, and never that the model is private. Only the person signs in at Hugging Face.",
-  "With data.no_token_target ask for no target and send none. On target_not_taken, run error.next after a yes.",
+  "With data.no_token_target ask for no target and send none. On target_not_taken, run next after a yes.",
 ].join(" ") + "\n\n" + [
   // Paragraphs of their own, so that no part of the guide grows past what one answer over MCP carries.
   "For high_load or outputs_not_offered, stop. Keep the target, load and hardware. With permission read catalog data.outputs. Match the requested outputs to their own max_load in requests at once. Null means no separate limit. Missing data.outputs means unknown. Never switch options, lower the load or retry silently. Ask before a changed check.",
@@ -207,16 +208,29 @@ export const SAVED_COPY = "Stop if data.verification_issue or deploy data.why is
 // approved send needs a new read, including after an interrupted attempt.
 export const REPORT_SCOPE = "Before each approved send or retry, repeat rightnow whoami --json on that machine. Require data.kit_key null and the original data.workspace.id and data.workspace.slug. Stop on missing data, mismatch or error.";
 
-export const KIT_CONSENT = [
-  KIT_ACCESS,
-  "For a local check, report only the tested loads from data.body.loads[].in_flight. Name one request at a time for 1. A saved check or a kit listing never proves current performance.",
+const DOWNLOAD = [
   "Use the selected kit ID for KIT_ID. With a kit key, confirm the exact kit ID with the person. Never use a placeholder or omit --expect-kit to retry.",
   "Ask once before deployment. A purchase does not approve deployment. Name the machine, model folder and run. Explain the download when asking.",
   "The download identifies the run. kit pull, deploy and update send no report and no failure code without --post.",
+].join(" ");
+const DOWNLOAD_QUESTION = "Your kit is ready. May I download it to FOLDER, warm it up and check it on COUNT x GPU? We can check answers beside your running server. Only timing needs idle GPUs.";
+
+export const LOCAL_CHECK = [
+  KIT_ACCESS, DOWNLOAD, DOWNLOAD_QUESTION,
+  "Wait for yes. If declined, stop. With a kit key, keep results local and skip the sharing question.",
+  "Only with an ordinary sign-in and a saved report, show data.body in full. Never share a first look. Ask separately \"May I send RightNow the report, or do I keep it here?\"",
+  "Send the report only on an explicit choice to send. Follow guide step 10 in full for this kit and digest. A check already running keeps its original reporting choice. Never repeat a local deploy to send a saved report.",
+  REPORT_SCOPE,
+].join(" ");
+
+export const KIT_CONSENT = [
+  KIT_ACCESS,
+  "For a local check, report only the tested loads from data.body.loads[].in_flight. Name one request at a time for 1. A saved check or a kit listing never proves current performance.",
+  DOWNLOAD,
   "The optional report includes the run ID, kit and verifier hashes, GPU type, name, vendor, count and memory, driver, runtime, engine and CLI versions, start time, duration, verdict, file and weight checks, output comparisons, cache and usage checks, and speeds, gains, requests and errors by load. It can include a stop reason. A crash can send a failure code when sharing is enabled.",
-  "Your kit is ready. May I download it to FOLDER, warm it up and check it on COUNT x GPU? We can check answers beside your running server. Only timing needs idle GPUs.",
-  "Wait for yes. If declined, stop. With a kit key, keep results local and skip the sharing question. Otherwise, before the first deploy, ask the next question on its own and wait. \"May I send RightNow the report, or do I keep it here? It holds the result, the speeds, and your GPU, driver and engine versions. No prompts, answers, file names or machine names.\"",
-  "Send the report only on an explicit choice to send with a sign-in that can report. Only then add --post to deploy or update (post:true over MCP). Otherwise omit --post there and on kit pull and kit verify. A check already running keeps its original reporting choice. Never follow a suggested upload without permission.",
+  DOWNLOAD_QUESTION,
+  "Wait for yes. If declined, stop. With a kit key, keep results local and skip the sharing question. If the kind is unknown, keep it local. Only for an older kit with an ordinary sign-in that can report, ask separately before deploy or update. \"May I send RightNow the report, or do I keep it here? It holds the result, the speeds, and your GPU, driver and engine versions. No prompts, answers, file names or machine names.\" Send the report only on an explicit choice to send. Only then add --post to deploy or update (post:true over MCP). A check already running keeps its original reporting choice.",
+  "For data.kit_kind step, omit --post on deploy and update. With permission, follow next for its own check. Never share a first look. Read a saved whole test with rightnow kit verify KIT_DIR --model MODEL_DIR --last --whole --json. Only with an ordinary sign-in and data.share for this report, show data.body in full and ask separately. Only with a yes to this report use rightnow kit verify KIT_DIR --model MODEL_DIR --workspace SLUG --workspace-id WORKSPACE_ID --last --post --report-sha256 SHA256 --json. Keep data.kit_dir, the approved model folder, the original workspace and data.sha256. Never retry automatically.",
   REPORT_SCOPE + " This includes a reporting deploy. Never repeat a local deploy to send a saved report.",
 ].join(" ");
 
@@ -224,7 +238,7 @@ export const SERVICE_CONSENT = "Starting a service, stopping one and moving traf
 
 /** The pre-order page and an existing run can both ask the owner to press Start. */
 export const START_ID = [
-  "If Start asks the owner for a card payment, leave the amount and payment to them. Once it is paid, that run starts by itself. Adding funds elsewhere starts no run. Never ask for payment details or resubmit because the balance changed.",
+  `If Start asks for a card payment, only the owner pays. ${PAID_START} ${FUNDS_ELSEWHERE} Never ask for payment details or resubmit because the balance changed.`,
   "Preparation and the Start wait have different check-sha256 values. Keep each value with its own generated command. Never swap them.",
   "For a chosen commit, stop on human.action start_run unless the generated wait keeps the exact revision and start-attempt. Ask the owner to select that commit before Start. Never retry without the commit.",
   "For data.step.code start_run with a checked data.id and human.action pay, the owner presses Start on that run. Keep the same run wait and revision. Never submit again.",
@@ -248,16 +262,16 @@ export const START_STEPS = [
   "For human.action start_run, use only the generated status wait once<<: the watch in next as a background task, or without background tasks human.after_they_pressed once they pressed||>>. The wait must match the approved settings and workspace and include --workspace-id, --check-sha256, --start-sha256 and --wait. If that wait is missing or edited, do not wait: find the run ID as said below. Continue the wait only from a pending reply as described below.",
 ].join(" ");
 
-export const START_READ_FAILURE = "If error.data.start_unconfirmed is true, stop. Keep any error.data.order_id for review only. Confirm the exact run ID and original workspace with the person. Never repeat optimize, reopen Start, request ordering access or suggest a payment to recover it.";
+export const START_READ_FAILURE = "If error.data.start_unconfirmed is true, stop. Keep any error.data.order_id for review only and confirm the exact run ID and original workspace with the person. Never repeat optimize, reopen Start, request ordering access or suggest a payment to recover it.";
 
 /** A successful read is not authorization. A failed response is not proof that the order never reached the service. */
 export const START_REVIEW = [
   START_READ_FAILURE,
-  "Keep the attempt private. <<A watch that was cut off, or that its own answer names again in next, may run again unchanged, with start_unconfirmed too: it only reads. ||>>With data.waiting_for opening, payment arrived. Follow data.next_step and keep the same wait. Never search for a run, pay or press again. With data.ended_why follow data.next_step. Otherwise use these rules. Only for data.start_state pending, tell the person to use the original Start page if they have not pressed Start. If they already pressed, find the run ID as said below. Never press Start again. Treat ok true with exit 7 as pending only with that state. Within the approved wait, use the returned status read once if its arguments match the previous wait exactly, including start-attempt and wait:true. Ask before waiting longer. Stop if that step is missing or changed.",
+  "Keep the attempt private. <<A watch that was cut off, or that its own answer names again in next, may run again unchanged, with start_unconfirmed too: it only reads. ||>>With data.waiting_for opening, payment arrived. Follow data.next_step and keep the same wait. Never search for a run, pay or press again. With data.ended_why follow data.next_step. Otherwise use these rules. Only for data.start_state pending, keep waiting on that page. Never resend its link automatically, ask for a run ID or press Start again. Treat ok true with exit 7 as pending only with that state. Within the approved wait, use the returned status read once if its arguments match the previous wait exactly, including start-attempt and wait:true. Ask before waiting longer. Stop if that step is missing or changed.",
   "Keep start-attempt when supplied. Keep the link and wait command private. For data.start_state started with data.started true, data.id and no review required, continue only with the returned run step in the original workspace. Show the person the run ID and original workspace. The returned run step reads once. Wait only for that same run with approval and all original checks. This confirms the run ID only. It grants no permission to pay, buy, send or deploy. With data.last_press refused, that press ordered nothing and the same page still holds. Use data.next_step for that reason. Never prepare another Start.",
   "When data.started is null, the outcome is unknown even if data.review_required is true. Outside pending, a timeout, interruption or missing reply leaves Start uncertain. Never repeat optimize or reopen Start, even on error.retry_safe. Never suggest payment or deployment to recover it.",
   FIND_RUN,
-  "Outside pending, if there is no error and no data.id, find it so. Where a lookup is offered (data.lookup_requires_permission is true), use the offered rightnow_runs step unchanged with the original workspace-id and the same workspace slug if supplied.",
+  "data.opened_at only means the page was opened. Keep the link and code. Follow data.next_step. Outside pending, if there is no error and no data.id, find it so. Where a lookup is offered (data.lookup_requires_permission is true), use the offered rightnow_runs step unchanged with the original workspace-id and the same workspace slug if supplied.",
   "A Start link, matching settings or data.open_order_id cannot identify a press. Never take the API workspace ID from the link. Confirm the ID and workspace with the person before following an open run.",
   "If data.review_required is true and data.id is present, keep that ID and stop. Show data.start_review.different. If the person asks for a status update, keep --status-only when supplied. A status update cannot resolve a review. Never repeat the order, suggest payment or deploy it.",
   "Show any data.start_review.unconfirmed settings as unknown. Check them with the person before acting. For baseline alone, say the Start page leaves out their measurements and continue.",
@@ -296,7 +310,7 @@ const permissions = (text: string, status = RUN_STATUS, more: Readonly<Record<st
   run: RUN_CONSENT, run_on: ownGuide().run || "Check whether the run can start on their own GPUs.",
   theirs: ownGuide().page && ` ${ownGuide().page}`, prepare: START_STEPS, review: START_REVIEW,
   scope: READ_SCOPE, page: RETURN_TO_RUN, reportScope: REPORT_SCOPE, testedOutputs: TESTED_OUTPUTS,
-  status, kitKeyScope: KIT_KEY_SCOPE, kit: KIT_CONSENT, copy: SAVED_COPY, service: SERVICE_CONSENT, ...more,
+  status, kitKeyScope: KIT_KEY_SCOPE, kit: LOCAL_CHECK, copy: SAVED_COPY, service: SERVICE_CONSENT, ...more,
 });
 
 /** The agent guide (guide.md): the steps, the install lines and the report an agent ends with. Tools run no shell lines, so their form leaves NEXT_LINES out. */

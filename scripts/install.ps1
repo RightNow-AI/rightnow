@@ -30,13 +30,14 @@
 # window you ran it in, so `rightnow` works there at once; that change ends with
 # the window.
 #
-# OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
-# take parameters, so set the variable first, or run the script as a block:
+# OPTIONS. `irm | iex` cannot take parameters. Set an environment variable
+# first or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.42'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.42
+#   $env:RIGHTNOW_VERSION = '2.6.43'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.43
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Connect -ConnectArgs @('--hours', '4')
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.42" or "v2.6.42".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.43" or "v2.6.43".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -91,12 +92,18 @@
 # .PARAMETER BaseUrl
 # Use a signed HTTPS or file:/// mirror. To replace a different copy, name the
 # exact version with -Version or RIGHTNOW_VERSION. The same minimum applies.
+# .PARAMETER Connect
+# Run rightnow connect with the program just installed. It asks before lending.
+# .PARAMETER ConnectArgs
+# With -Connect, pass one string per argument, as in -ConnectArgs @('--hours', '4').
 param(
 	[string]$Version = '',
 	[string]$InstallDir = '',
 	[string]$BaseUrl = '',
 	[switch]$AddToPath,
-	[switch]$Login
+	[switch]$Login,
+	[switch]$Connect,
+	[string[]]$ConnectArgs = @()
 )
 
 # Everything below stands in one pair of braces, and the last of them is the
@@ -113,13 +120,63 @@ $rightnowInstallAsFile = [bool]$PSCommandPath
 $rightnowInstallFailed = $false
 $rightnowInstallAt = ''
 $rightnowSignIn = [bool]$Login -or $env:RIGHTNOW_LOGIN -eq '1'
-# Run as a file, an option this script does not know lands in $args. Refuse it
-# rather than install the newest release into the default folder. (Under
-# `irm | iex` there are no options, and $args is your window's own.)
-if ($rightnowInstallAsFile -and $args.Count -gt 0) {
-	Write-Host ('rightnow install: unknown option ' + ($args -join ' ') + '. The options are -Version, -InstallDir, -BaseUrl, -AddToPath and -Login. Nothing has been installed.') -ForegroundColor Red
+# Under `irm | iex` there are no options, and $args is your window's own.
+$rightnowOptionError = ''
+if (($rightnowInstallAsFile -or $PSBoundParameters.Count -gt 0) -and $args.Count -gt 0) {
+	$rightnowOptionError = 'unknown option ' + (([string]$args[0]) -replace '=.*$', '') + '. The options are -Version, -InstallDir, -BaseUrl, -AddToPath, -Login, -Connect and -ConnectArgs. Nothing has been installed.'
+} elseif (-not $Connect -and $PSBoundParameters.Keys -contains 'ConnectArgs') {
+	$rightnowOptionError = 'Use -ConnectArgs only with -Connect.'
+} elseif ($Connect) {
+	$rightnowOptionError = & {
+		# Legacy native argument passing loses empty strings and embedded quotes.
+		# A trailing backslash can also escape the closing quote around a path.
+		$legacy = [version]$PSVersionTable.PSVersion -lt [version]'7.3' -or $PSNativeCommandArgumentPassing -notin 'Windows', 'Standard'
+		foreach ($word in $ConnectArgs) {
+			# --% changes how PowerShell passes the rest of a native command.
+			if ($null -eq $word -or $word.Contains([char]0) -or $word -eq '--%' -or
+				($legacy -and ($word -eq '' -or $word.Contains('"') -or ($word -match '\s' -and $word.EndsWith('\'))))) {
+				return 'PowerShell cannot pass one of these arguments unchanged.'
+			}
+		}
+
+		# Inspect the words in place. Only the original array goes to the program.
+		$connectOptions = '--hours --until --between --weekend --model --fetch-model --revision --disk-gb --gpus --ask-each' -split ' '
+		$seen = @{}
+		for ($i = 0; $i -lt $ConnectArgs.Count; $i++) {
+			$parts = $ConnectArgs[$i] -split '=', 2
+			$option = $parts[0]
+			if (-not $connectOptions.Contains($option)) {
+				if ($option -cmatch '\A--(stop|go|not-now|remove-python|force|agreed|status|watch|show)\z') {
+					return "$option can't be handed on here. Run rightnow connect $option yourself."
+				}
+				return "--connect takes only: $($connectOptions -join ', ')."
+			}
+			if ($seen.ContainsKey($option)) { return "Give $option only once." }
+			$seen[$option] = $true
+			if ($option -ceq '--ask-each') {
+				if ($parts.Count -ne 1) { return "$option takes no value." }
+				continue
+			}
+			if ($parts.Count -eq 2) {
+				$value = $parts[1]
+			} else {
+				$i++
+				if ($i -ge $ConnectArgs.Count -or $ConnectArgs[$i].StartsWith('--', [StringComparison]::Ordinal)) {
+					return "$option needs a value."
+				}
+				$value = $ConnectArgs[$i]
+			}
+			if ($value.Length -eq 0) { return "$option needs a value." }
+			if ($value -match '\A\s*y(es)?\s*\z') { return "$option can't take an answer here." }
+		}
+	}
+}
+if ($rightnowOptionError) {
+	if (-not $rightnowInstallAsFile) { throw "rightnow install: $rightnowOptionError" }
+	Write-Host "rightnow install: $rightnowOptionError" -ForegroundColor Red
 	exit 2
 }
+Remove-Variable rightnowOptionError
 & {
 	param([string]$Version, [string]$InstallDir, [string]$BaseUrl, [bool]$AddToPath)
 
@@ -173,7 +230,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.42'
+	$MIN_RELEASE = '2.6.43'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -287,7 +344,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			$joined = if ($raw) { $raw.TrimEnd(';') + ';' + $Folder } else { $Folder }
 			$envKey.SetValue('Path', $joined, [Microsoft.Win32.RegistryValueKind]::ExpandString)
 		} finally { $envKey.Dispose() }
-		[Environment]::SetEnvironmentVariable('RIGHTNOW_PATH_REFRESH', $null, 'User')
+		[Environment]::SetEnvironmentVariable('RIGHTNOW_PATH_REFRESH', [NullString]::Value, 'User')
 	}
 
 	# The failure, then each indented line of context under it. The message
@@ -728,7 +785,8 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		$bunKept = @{}
 		foreach ($bunName in @('BUN_OPTIONS', 'BUN_BE_BUN', 'RIGHTNOW_INSTALL_COPY')) {
 			$bunValue = [Environment]::GetEnvironmentVariable($bunName, 'Process')
-			if ($null -ne $bunValue) { $bunKept[$bunName] = $bunValue; [Environment]::SetEnvironmentVariable($bunName, $null, 'Process') }
+			# PowerShell hands $null on as an empty text, and a newer .NET then keeps the variable, empty. NullString takes it away in each.
+			if ($null -ne $bunValue) { $bunKept[$bunName] = $bunValue; [Environment]::SetEnvironmentVariable($bunName, [NullString]::Value, 'Process') }
 		}
 		try {
 			if (-not $Mirror -and $signatureChecked -and -not $Version) {
@@ -736,7 +794,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			}
 			$process = [System.Diagnostics.Process]::Start($info)
 		} finally {
-			[Environment]::SetEnvironmentVariable('RIGHTNOW_INSTALL_COPY', $null, 'Process')
+			[Environment]::SetEnvironmentVariable('RIGHTNOW_INSTALL_COPY', [NullString]::Value, 'Process')
 			foreach ($bunName in @($bunKept.Keys)) { [Environment]::SetEnvironmentVariable($bunName, $bunKept[$bunName], 'Process') }
 		}
 		try {
@@ -868,14 +926,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.42'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.43'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,20})?$') {
 				# What came is never shown: it is not signed, and it can be a page of something in between.
 				if (-not $Version) { Fail 'could not work out the newest release. Nothing has been installed.' @($BLOCKED_HINT, $OTHER_WAY_HINT) }
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.42.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.43.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -1304,7 +1362,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			Say '  To type only rightnow in every new terminal, this line goes into your user PATH:'
 			Say "  $InstallDir"
 			Say '  Back again: delete that line.'
-			if (Test-PersonHere) {
+			if (-not $Connect -and (Test-PersonHere)) {
 				# Only y and yes are a yes. Enter, the end of the input and any other
 				# word are a no.
 				Write-Host 'Write it? [y/N] ' -NoNewline
@@ -1316,7 +1374,6 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 				}
 			}
 		}
-		Set-Variable -Name rightnowInstallAt -Value $destination -Scope 1
 		if ($sourceIsRelease -and $signatureChecked -and -not $Version -and $installNote -and [IO.File]::Exists($installNote)) {
 			try {
 				if ([IO.Directory]::Exists($marker)) { throw 'Automatic updates are off for this copy.' }
@@ -1325,8 +1382,25 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} catch { Say '  Automatic updates are off for this copy.' }
 		}
 		Say ''
-		Say $(if ($rightnowSignIn) { "  Signing in:  $rn login" } else { "  Next, type:  $rn" })
-		if (-not $firstOther -and ($pathAdded -or ($onUserPath -and $rn -ne 'rightnow'))) { Say '  In a new terminal, rightnow is enough.' }
+		if ($Connect) {
+			if (-not (Test-PersonHere)) {
+				Say '  Nothing was offered. To connect, run this in your own terminal:'
+				Say "  $rn connect"
+				return
+			}
+			# Quote for the screen only. Make literal backslashes distinct from controls.
+			$line = "  Running  $rn connect"
+			foreach ($word in $ConnectArgs) {
+				$quoted = $word.Replace('\', '\\') -replace "['\u2018\u2019\u201A\u201B]", '$&$&'
+				$quoted = [regex]::Replace($quoted, '[\p{Cc}\u200B-\u200F\u202A-\u202E\u2066-\u2069]', { param($m) '\x{0:X2}' -f [int][char]$m.Value })
+				$line += " '$quoted'"
+			}
+			Say $line
+		} else {
+			Say $(if ($rightnowSignIn) { "  Signing in:  $rn login" } else { "  Next, type:  $rn" })
+			if (-not $firstOther -and ($pathAdded -or ($onUserPath -and $rn -ne 'rightnow'))) { Say '  In a new terminal, rightnow is enough.' }
+		}
+		if ($Connect -or $rightnowSignIn) { Set-Variable -Name rightnowInstallAt -Value $destination -Scope 1 }
 	} catch {
 		Write-Host $_.Exception.Message -ForegroundColor Red
 		# The block's caller reads this; nothing is returned through the
@@ -1365,22 +1439,34 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	}
 } $Version $InstallDir $BaseUrl ([bool]$AddToPath)
 
-$rightnowInstallFailedNow = $rightnowInstallFailed
-# Under `irm | iex` the parameters above land in your window; take them back out.
-# The sign-in, where it was asked for: the very file that was checked and placed
-# above, by its full path, so another program of that name on PATH never runs.
-$rightnowSignInWith = if (-not $rightnowInstallFailedNow -and $rightnowSignIn) { $rightnowInstallAt } else { '' }
-Remove-Variable rightnowInstallFailed, rightnowInstallAsFile, rightnowInstallAt, rightnowSignIn -ErrorAction SilentlyContinue
-if (-not $PSCommandPath) { Remove-Variable Version, InstallDir, BaseUrl, AddToPath, Login -ErrorAction SilentlyContinue }
-if ($rightnowInstallFailedNow) {
-	Remove-Variable rightnowInstallFailedNow -ErrorAction SilentlyContinue
-	if ($PSCommandPath) { exit 1 }
-	throw 'rightnow install did not finish (the reason is above).'
+# Only the checked file, after cleanup. Connect handles sign-in itself.
+try {
+	if ($rightnowInstallFailed) {
+		if ($PSCommandPath) { exit 1 }
+		throw 'rightnow install did not finish (the reason is above).'
+	}
+	if ($rightnowInstallAt) {
+		if ($Connect) {
+			# As for --version, keep Bun from starting a different program.
+			$PSNativeCommandUseErrorActionPreference = $false
+			$bunKept = @{}
+			try {
+				foreach ($bunName in @('BUN_OPTIONS', 'BUN_BE_BUN', 'RIGHTNOW_INSTALL_COPY')) {
+					$bunValue = [Environment]::GetEnvironmentVariable($bunName, 'Process')
+					if ($null -ne $bunValue) { $bunKept[$bunName] = $bunValue; [Environment]::SetEnvironmentVariable($bunName, [NullString]::Value, 'Process') }
+				}
+				& $rightnowInstallAt connect @ConnectArgs
+			} finally {
+				foreach ($bunName in $bunKept.Keys) { [Environment]::SetEnvironmentVariable($bunName, $bunKept[$bunName], 'Process') }
+			}
+		} else {
+			& $rightnowInstallAt login
+		}
+		if ($PSCommandPath) { exit $LASTEXITCODE }
+	}
+} finally {
+	# Under `irm | iex` the parameters above land in your window. Take them back out.
+	Remove-Variable rightnowInstallFailed, rightnowInstallAsFile, rightnowInstallAt, rightnowSignIn -ErrorAction SilentlyContinue
+	if (-not $PSCommandPath) { Remove-Variable Version, InstallDir, BaseUrl, AddToPath, Login, Connect, ConnectArgs -ErrorAction SilentlyContinue }
 }
-Remove-Variable rightnowInstallFailedNow -ErrorAction SilentlyContinue
-if ($rightnowSignInWith) {
-	& $rightnowSignInWith login
-	if ($PSCommandPath) { exit $LASTEXITCODE }
-}
-Remove-Variable rightnowSignInWith -ErrorAction SilentlyContinue
 }

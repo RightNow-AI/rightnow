@@ -5,7 +5,7 @@ import { personsScreen, typedHere } from "./screen.ts";
 import { jsonByItself, servesKits } from "./agent.ts";
 import { ERRORS, INSTALL_BY_PERSON, retrySafe, SIGN_IN_HINT, SIGN_IN_NEXT } from "./codes.ts";
 import { blocksRetry, CliError, EXIT, type ExitName } from "./errors.ts";
-import { typedInCode } from "./human.ts";
+import { ownBill, typedInCode } from "./human.ts";
 import { lastStartIn, lastStartWords, type LastSaid } from "./last-start.ts";
 import { BREAKS, usd, type KitPayment } from "./money.ts";
 import { writeProgress } from "./stderr.ts";
@@ -159,8 +159,9 @@ export function humanLoginLine(step: Next): string {
  */
 export function humanLines(h: Human, person = false, next?: readonly Next[], narrow?: { width: number; page?: string; singleRun?: boolean }, io?: Io): string[] {
   const lines = actionLines(h, person, next, narrow, io);
-  // The points of a Start page do not open with the text: on their own GPUs the one about money has that place's sentence.
-  const before = h.action === "start_run" ? beforeStart(h.say.includes(OWN_CHARGED)) : h.action === "pay" ? beforeStartOf(h.say) : null;
+  // Use only the local wording, with the same fixed part as the numbered Start invitation.
+  const before = h.action === "start_run" ? [ownBill(true), ownBill(false)].find(bill => h.say.includes(bill)) ?? beforeStart(h.say.includes(OWN_CHARGED))
+    : h.action === "pay" ? beforeStartOf(h.say) : null;
   if (before === null) return lines;
   const width = narrow?.width ?? terminalWidth(io?.tty?.out ? io.tty.outColumns : undefined);
   return [fitHint(before, width), ...(h.action === "start_run" ? [...lastStartWords(lastStartIn(h.say)).lines, fitHint(DASHBOARD_FUNDS, width)] : []), ...lines];
@@ -446,6 +447,9 @@ function inHint(line: string, next: readonly Next[] = []): string {
 
 const [SIGN_IN_FROM, SIGN_IN_TO] = SIGN_IN_HINT.split("rightnow login --json") as [string, string];
 
+/** current() gives a missing sign-in a short title. An unreadable one keeps the reader's message and login action. */
+export const unreadSignIn = (e: CliError): boolean => e.code === "signed_out" && e.title === undefined && "person" in e && e.human?.action === "sign_in";
+
 /**
  * The hint of an answer whose one next step is the sign-in it names: short, for that sign-in's own answer says what follows it.
  * Without that step, or with another line in it, the hint keeps every word. So does the one of a sign-in that ran out: where a
@@ -472,6 +476,7 @@ const I_WATCH = "I watch for your press and follow the run while this session st
 const I_CANNOT_WATCH = "I cannot watch for your press from here. Tell me once you pressed Start, and I look the run up.";
 /** How show_first ends: the turn ends with the message, and the next command waits for the person's word. */
 const endTurn = (said: string, then: string): string => `Write this to your person and end your turn. When they say that ${said}, ${then}`;
+const READ_FIRST = "Before you run anything else, your person has to read this:";
 
 /**
  * What the agent reads before anything else: the message its person needs now, and what comes after their answer.
@@ -497,7 +502,7 @@ function showFirst(h: Human, said: string, after: AfterPress | undefined, watch:
     `2. Write this to your person as the last message of your turn:\n\n${message}`,
     `Without background tasks start nothing now, and write this in place of the last line: ${I_CANNOT_WATCH}\nWhen they say that ${said}, run${byName ? " human.after_they_pressed.command." : `:\n${after.command}`}`,
   ].join("\n\n");
-  return `Before you run anything else, your person has to read this:\n\n${message}\n\n${endTurn(said, after ? `run:\n${after.command}` : "go on.")}`;
+  return `${READ_FIRST}\n\n${message}\n\n${endTurn(said, after ? `run:\n${after.command}` : "go on.")}`;
 }
 
 /** Which call sees the press of Start over MCP: a host without a watch looks for it once the person is back. */
@@ -641,7 +646,8 @@ export function resultBody(r: Result, tools = false): Record<string, unknown> {
   };
   const whole = made(false);
   // A long name, a full commit and the file of a recorded call stand in each line. Both lines stay in the answer, each once.
-  return !once || bytesOf(whole) <= START_MOST ? whole : made(true);
+  if (!once || bytesOf(whole) <= START_MOST) return whole;
+  return guardLongStart(made(true));
 }
 const bytesOf = (body: Record<string, unknown>): number => Buffer.byteLength(JSON.stringify(body));
 
@@ -649,6 +655,17 @@ const bytesOf = (body: Record<string, unknown>): number => Buffer.byteLength(JSO
 export const ANSWER_MOST = 8_192;
 /** From here on the answer with a Start page names its two lines in show_first. The rest is room for a word that a newer RightNow adds. */
 export const START_MOST = 7_900;
+
+/** A joint Start can still exceed the host's display after shortening. Keep every pinned command and put the warning before the invitation. */
+export function guardLongStart(body: Record<string, unknown>): Record<string, unknown> {
+  if (body.command !== "optimize" || (body.human as { action?: string } | undefined)?.action !== "start_run") return body;
+  const first = body.show_first, data = body.data as { runs?: unknown; record_sha256?: unknown } | undefined;
+  if (!Array.isArray(data?.runs) || typeof data.record_sha256 !== "string" || typeof first !== "string" ||
+      !first.startsWith(READ_FIRST) || bytesOf(body) <= ANSWER_MOST) return body;
+  const lead = "Before you run anything else, read through the workspace step in next. If the reply is cut off, stop. Do not repeat the request. Read the full original reply before sharing the link. Your person has to read this:";
+  return { ...body, show_first: lead + first.slice(READ_FIRST.length) };
+}
+
 /** Counted as it is printed, on one line, with the envelope and every step. */
 export const answerBytes = (r: Result): number => bytesOf(resultBody(r));
 /** `room` is for what the command around this one still puts into the answer. */
@@ -684,7 +701,7 @@ export function errorBody(command: string, e: CliError, options?: { retry?: fals
 
 function document(io: Io, body: Record<string, unknown>): void {
   const news = io.cliUpdate?.();
-  io.out(JSON.stringify(news ? { ...body, cli_update: news } : body, forShell));
+  io.out(JSON.stringify(news ? guardLongStart({ ...body, cli_update: news }) : body, forShell));
 }
 
 export function emit(io: Io, r: Result): number {
@@ -1321,7 +1338,7 @@ export const nextLine = (n: Next, keepJson = false, shell: LineShell = lineShell
 export const scopedLine = (n: Next): string => lineOf(n, false, lineShell());
 function lineOf(n: Next, keepJson: boolean, shell: LineShell): string {
   // A step for another machine, and a program that is not this one, keep the name that they have.
-  const all = n.argv[0] === selfBin() ? [shownBin(), ...n.argv.slice(1)] : n.argv;
+  const all = !n.run_on && n.argv[0] === selfBin() ? [shownBin(), ...n.argv.slice(1)] : n.argv;
   if (keepJson || all.at(-1) !== "--json") return commandLine(all, shell);
   const argv = all.slice(0, -1);
   if (humanReadLine(n)) argv.push("--human");

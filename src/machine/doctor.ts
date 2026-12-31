@@ -8,13 +8,13 @@ import { runChild } from "../core/child.ts";
 import { firstOnPath, isSystemProgram, outsideProject, personsOwn, personsProgram, systemHome, systemPath, systemProgram, type Look } from "../core/programs.ts";
 import { homeMask } from "../core/files.ts";
 import { GB } from "../core/size.ts";
-import { ALL_GPUS, closedToday, containerShare, IN_WINDOWS, kitsOn, MAC_TODAY, macToday, nameOf, sharedGpuFile, systemHere, WINDOWS_DRIVE, WSL_ROAD, WSL_UNREAD, WSL_USE } from "../own/able.ts";
-import { homeSpace } from "../own/road.ts";
+import { ALL_GPUS, closedToday, containerShare, IN_WINDOWS, kitsOn, MAC_TODAY, macToday, nameOf, RENT_GPU, sharedGpuFile, systemHere, WINDOWS_DRIVE, WSL_ROAD, WSL_UNREAD, WSL_USE } from "../own/able.ts";
+import { homeSpace, ownCommand } from "../own/road.ts";
 import { AMD_PICKS, NVIDIA_PICKS } from "./gpu-languages.ts";
 import { readDriverFiles, runtimeSays, sureName, type FilesRead } from "./driver-files.ts";
 import { personsScreen } from "../core/screen.ts";
 import { pythonFiles } from "./python-files.ts";
-import { devices, systemDevices, type SystemDevices } from "./setup-devices.ts";
+import { acceleratorRows, devices, systemDevices, type SystemDevices } from "./setup-devices.ts";
 import { amount, checkedSpace, diskSpace, numberRead, Reads } from "./setup-read.ts";
 import type { DisplayRead } from "./setup.ts";
 
@@ -141,12 +141,19 @@ export function runtimeCards(cards: readonly GpuUse[], pci: boolean): Map<number
 const HELD = new WeakSet<GpuUse>();
 export const heldOnly = (g: GpuUse): boolean => HELD.has(g);
 const held = (g: GpuUse, active: boolean): GpuUse => { if (g.busy && !active) HELD.add(g); return g; };
+// Memory still decides busy as before. Remember separately when it was all we could read.
+const memoryAlone = new WeakSet<GpuUse>();
+export const programsUnread = (g: GpuUse): boolean => memoryAlone.has(g);
+function usageRead(g: GpuUse, memoryOnly: boolean): GpuUse {
+  if (memoryOnly) memoryAlone.add(g);
+  return g;
+}
 
 /** A system sighting alone cannot select a GPU. */
 export interface GpuWithoutDriver { maker: string; count: number }
 
 /** A diagnosis from the tool or the system. The text they supplied stays here. */
-export interface DriverSays { maker: string; state: "versions_differ" | "not_running" | "no_right" | "gpu_lost" | "no_answer" | "no_access" | "compute_unknown" | "no_tool" }
+export interface DriverSays { maker: string; state: "versions_differ" | "not_running" | "no_right" | "gpu_lost" | "no_answer" | "no_access" | "compute_unknown" | "no_tool" | "needs_reset" | "did_not_answer" }
 /** What NVIDIA's tool ends with, and what it prints, for each state that has a known way out. Anything else is `no_answer`: no reason is guessed. */
 const TOOL_SAYS: readonly { state: DriverSays["state"]; code: number; words: RegExp }[] = [
   { state: "versions_differ", code: 18, words: /driver\/library version mismatch/i },
@@ -196,6 +203,7 @@ export interface Report {
   gpu_by_driver?: Gpu;
   gpu_without_driver?: GpuWithoutDriver;
   gpu_driver?: DriverSays;
+  gpu_notice?: string;
   gpu_tool?: GpuTool;
   /** Only where a setting that hides GPUs from programs may hide some of these: its name, never its value. */
   gpu_setting?: string;
@@ -219,6 +227,7 @@ export interface Report {
 
 /** A specific diagnosis from the driver or the OS takes precedence over a generic inventory note. */
 export function driverNotice(r: Report): string | undefined {
+  if (r.gpu_notice) return r.gpu_notice;
   const why = r.checks.find(c => c.id === "gpu")?.why;
   if (r.gpu_driver || r.gpu_without_driver || r.gpu_by_driver || (r.gpu_tool && r.gpu_tool.state !== "no_answer") ||
     why?.includes(WSL_UNREAD)) return why;
@@ -374,8 +383,10 @@ export const typeOf = (gpu: Pick<Gpu, "sm" | "type">): string | null => typed(gp
 const NV_FIELDS = "name,memory.total,driver_version,index,uuid,memory.used";
 const NV_COLUMNS = NV_FIELDS.split(",").length;
 
-type Card = Pick<Gpu, "name" | "memory_gb" | "sm" | "type" | "shared"> & { index: number; total_mib?: number; /** Where it sits, if it was read with its number. */ bus?: string };
+type Card = Pick<Gpu, "name" | "memory_gb" | "sm" | "type" | "shared"> & { index: number; total_mib?: number; slices?: number; /** Where it sits, if it was read with its number. */ bus?: string };
 /** A driver's own word that the chip has no such number, never a number that could not be read. */
+/** What the tool prints in place of a number when the GPU itself is at fault. Any other word in brackets is a number that this user may not read or that this GPU does not have, and the GPU is as good as it was. */
+const BROKEN = /^\[?(?:ERR!|ERROR|UNKNOWN ERROR|GPU IS LOST|(?:GPU )?(?:(?:NEEDS|REQUIRES)(?: A)? RESET|RESET(?: REQUIRED| NEEDED)?))\]?$/i;
 const none = (v: string | undefined): boolean => /^\[?(?:N\/A|Not Supported)\]?$/i.test(v ?? "");
 
 /** Check the host's own figures before applying a container limit or converting units. */
@@ -393,6 +404,15 @@ async function computerMemory(run: Run) {
 }
 // Local matching only. The aggregate report never includes a list of device identities.
 const inventory = new WeakMap<Gpu, readonly Card[]>();
+const omitted = new WeakMap<Gpu, number[]>();
+export const gpuReportedError = (gpu: Gpu, index: number): boolean => omitted.get(gpu)?.includes(index) ?? false;
+export function gpuNotice(gpu: Gpu): string {
+  const left = omitted.get(gpu);
+  if (!left?.length) return "";
+  const n = left.length, all = gpu.count + n, named = left.every(Number.isSafeInteger);
+  if (n === 1) return `${named ? `GPU ${left[0]}` : "One"} of the ${all} GPUs reports an error and is left out.`;
+  return `${named ? `GPUs ${left.slice(0, -1).join(", ")} and ${left.at(-1)}` : n} of the ${all} GPUs report errors and are left out.`;
+}
 
 /** Keep the driver's exact capacity beside the whole GiB used for matching a kit. */
 function capacity(bytes: number | null): Pick<Card, "memory_gb" | "total_mib"> {
@@ -425,7 +445,20 @@ export function inventoryIncludes(gpu: Gpu, indexes: readonly number[]): boolean
 
 /** Local capacity before display rounding. */
 export const totalMiB = (gpu: Gpu, index: number): number | undefined => inventory.get(gpu)?.find(c => c.index === index)?.total_mib;
+export const slicesAt = (gpu: Gpu, index: number) => inventory.get(gpu)?.find(c => c.index === index)?.slices;
 export const typeAt = (gpu: Gpu, index: number) => typeOf(inventory.get(gpu)?.find(c => c.index === index) ?? gpu);
+
+/** Only the local display sees slices. The GPU numbers used to check and lend are the physical ones. */
+export function migNotice(read: Gpu | readonly { tool_index: number | null; partitions: number | null }[]): string {
+  const cards = "count" in read ? (inventory.get(read) ?? []).map(c => ({ tool_index: c.index, partitions: c.slices })) : read;
+  const empty = cards.filter(c => c.partitions === 0 && Number.isSafeInteger(c.tool_index));
+  const step = empty.length ? `Show this to whoever runs this computer. ${empty.map(c => `GPU ${c.tool_index} has MIG on and no slice.`).join(" ")} Switch MIG off to use the whole GPU.` : "";
+  const split = cards.filter(c => c.partitions && Number.isSafeInteger(c.tool_index));
+  if (!split.length) return step;
+  const count = split.reduce((n, c) => n + c.partitions!, 0);
+  const who = split.length === 1 ? `GPU ${split[0]!.tool_index} is` : `${split.length} GPUs are`;
+  return [`${who} split into ${count} MIG slice${count === 1 ? "" : "s"}. A run takes whole GPUs, never one slice.`, step].filter(Boolean).join(" ");
+}
 
 // A worker's copy loses the private inventory. Restore just the numbers it actually listed for lending.
 const displayed = new WeakMap<Gpu, number[]>();
@@ -487,7 +520,7 @@ export function selectedGpu(gpu: Gpu, indexes: readonly number[]): Gpu | null {
  * every GPU has the same one. Conflicting device identities cannot establish a GPU count. The use is null when
  * a line's index or memory used does not read.
  */
-async function readNvidiaAll(run: Run, platform: string, unread?: (q: RunOut) => void, inside = false): Promise<{ gpu: Gpu; gpus: GpuUse[] | null; available_mib?: number } | null> {
+async function readNvidiaAll(run: Run, platform: string, unread?: (q: RunOut) => void, inside = false): Promise<{ gpu: Gpu; gpus: GpuUse[] | null; available_mib?: number } | { gpu: null; gpus: null; gpu_driver: DriverSays } | null> {
   const query = (fields: string) => ask(run, ["nvidia-smi", `--query-gpu=${fields}`, "--format=csv,noheader,nounits"], 20_000);
   const head = ask(run, ["nvidia-smi"], 20_000);
   const desktop = platform === "win32" || inside;
@@ -503,9 +536,10 @@ async function readNvidiaAll(run: Run, platform: string, unread?: (q: RunOut) =>
   const cards: Card[] = [];
   // Several chips on one memory would each be said to have all of it, so only a single one is read so.
   const { total_bytes: whole, free_bytes: available } = lines.length === 1 && none(lines[0]![1]) ? await computerMemory(run) : checkedSpace(null, null);
-  const addressed = lines.every(l => l.length > NV_COLUMNS && BUS.test(l.at(-1)!.toLowerCase()));
+  const usable: string[][] = [];
+  let state: DriverSays["state"] = "no_answer";
   for (const line of lines) {
-    const [name, mem, , rawIndex, id, , cap] = line;
+    const [, mem, , rawIndex, id, used, cap] = line;
     const index = rawIndex && /^\d+$/.test(rawIndex) ? Number(rawIndex) : NaN;
     if (Number.isSafeInteger(index)) {
       if (indexes.has(index)) return null;
@@ -515,12 +549,52 @@ async function readNvidiaAll(run: Run, platform: string, unread?: (q: RunOut) =>
       if (ids.has(id.toLowerCase())) return null;
       ids.add(id.toLowerCase());
     }
+    const error = [mem, rawIndex, used, cap].find(v => v && BROKEN.test(v));
+    if (!error) usable.push(line);
+    else if (/^\[(?:GPU )?(?:(?:needs|requires)(?: a)? reset|reset(?: required| needed)?)\]$/i.test(error)) state = "needs_reset";
+    else if (state === "no_answer" && !/^\[?(?:ERR!|ERROR)\]?$/i.test(error)) state = "did_not_answer";
+  }
+  if (!usable.length) return { gpu: null, gpus: null, gpu_driver: { maker: "nvidia", state } };
+  const addressed = usable.every(l => l.length > NV_COLUMNS && BUS.test(l.at(-1)!.toLowerCase()));
+  if (usable.length !== lines.length && addressed) {
+    const buses = lines.map(l => l.at(-1)!.toLowerCase()).filter(bus => BUS.test(bus));
+    if (new Set(buses).size !== buses.length) return null;
+  }
+  for (const line of usable) {
+    const [name, mem, , rawIndex, , , cap] = line;
+    const index = rawIndex && /^\d+$/.test(rawIndex) ? Number(rawIndex) : NaN;
     const mib = numberRead(mem);
     cards.push({ index, name: clean(name ?? ""), ...capacity(whole ?? (mib === null ? null : mib * 2 ** 20)), sm: smOf(cap),
       ...(addressed && { bus: line.at(-1)!.toLowerCase() }), ...(whole && { shared: true as const }) });
   }
-  const cuda = /CUDA Version:\s*([0-9.]+)/.exec((await head).out)?.[1] ?? null;
-  const gpu = summarize({ vendor: "nvidia", driver: version(lines[0]![2]) ?? "unknown", runtime: version(cuda ?? undefined) }, cards);
+  const summary = await head, cuda = /CUDA Version:\s*([0-9.]+)/.exec(summary.out)?.[1] ?? null;
+  // Only the MIG devices table lists GPU, GI, CI and device. The process table can repeat the same device.
+  if (summary.ok && !summary.timedOut) {
+    const [status, table] = summary.out.split(/^\s*\|\s*Processes:/im, 1)[0]!.split(/^\s*\|\s*MIG devices:/im, 2);
+    // The last column of the physical GPU's row says whether MIG is on, even with no devices table.
+    if (/\bMIG M(?:\.|ode\b)/i.test(status!)) {
+      let index: number | undefined;
+      for (const line of status!.split(/\r?\n/)) {
+        const row = /^\s*\|\s*(\d+)\s+\S/.exec(line);
+        if (row) index = Number(row[1]);
+        if (index !== undefined && /\|\s*Enabled\s*\|\s*$/i.test(line)) {
+          const card = cards.find(c => c.index === index);
+          if (card) card.slices = 0;
+        }
+      }
+    }
+    if (table) {
+      const slices = new Map<number, Set<string>>();
+      for (const row of table.matchAll(/^\s*\|\s*(\d+)\s+\d+\s+\d+\s+(\d+)\s*\|/gm)) {
+        const index = Number(row[1]);
+        if (!slices.has(index)) slices.set(index, new Set());
+        slices.get(index)!.add(row[2]!);
+      }
+      for (const card of cards) card.slices = slices.get(card.index)?.size ?? card.slices;
+    }
+  }
+  const gpu = summarize({ vendor: "nvidia", driver: version(usable[0]![2]) ?? "unknown", runtime: version(cuda ?? undefined) }, cards);
+  if (usable.length !== lines.length) omitted.set(gpu, lines.filter(l => !usable.includes(l)).map(l => /^\d+$/.test(l[3] ?? "") ? Number(l[3]) : NaN));
   // The driver counts no used memory on such a chip, but it knows what each program holds.
   if (whole && none(lines[0]![5])) {
     const held = await ask(run, ["nvidia-smi", "--query-compute-apps=used_memory", "--format=csv,noheader,nounits"], 20_000), each = held.ok && !held.timedOut ? rows(held.out).map(Number) : [NaN];
@@ -528,7 +602,7 @@ async function readNvidiaAll(run: Run, platform: string, unread?: (q: RunOut) =>
   }
   const left = whole && available !== null ? { available_mib: Math.floor(available / 2 ** 20) } : {};
   const seen: { index: number; uuid: string; mib: number; bus?: string }[] = [];
-  for (const l of lines) {
+  for (const l of usable) {
     const index = Number(l[3]);
     const mib = Number(l[5]);
     const bus = l.at(-1)?.toLowerCase();
@@ -536,24 +610,30 @@ async function readNvidiaAll(run: Run, platform: string, unread?: (q: RunOut) =>
     seen.push({ index, uuid: l[4] ?? "", mib, bus });
   }
   // Where the driver cannot list programs, use each card's own memory. WSL still asks.
-  const on = await apps, unanswered = inside && !(on.ok && !on.timedOut);
-  return { gpu, gpus: used(seen, runningApps(on), desktop, unanswered), ...left };
+  const on = runningApps(await apps);
+  return { gpu, gpus: used(seen, on, desktop, inside), ...left };
 }
 
 /** The programs that compute, as far as the tool names them. */
-const runningApps = (reply: RunOut): string[][] => (reply.ok ? rows(reply.out).filter(l => !none(l)).map(l => l.split(",").map(s => s.trim())) : []);
+function runningApps(reply: RunOut) {
+  const lines = reply.ok ? rows(reply.out) : [], unavailable = !reply.ok || !!reply.timedOut;
+  const apps = lines.filter(l => !none(l)).map(l => l.split(",").map(s => s.trim()));
+  const memoryOnly = unavailable || lines.some(none) ||
+    apps.some(([id, pid]) => !id || none(id) || !/^[1-9][0-9]*$/.test(pid ?? ""));
+  return { apps, unavailable, memoryOnly };
+}
 
 /** Each GPU's use, by its own memory and by the programs that compute, one row each: the GPU's UUID, the process, and on Windows its memory. */
-function used(seen: readonly { index: number; uuid: string; mib: number; bus?: string }[], apps: readonly string[][], desktop: boolean, unconfirmed = false): GpuUse[] {
+function used(seen: readonly { index: number; uuid: string; mib: number; bus?: string }[], { apps, unavailable, memoryOnly }: ReturnType<typeof runningApps>, desktop: boolean, inside: boolean): GpuUse[] {
   // Under Windows the driver names every program that draws, the desktop too, and says no memory of any. Such a row is no sign
   // that something computes: the card's own memory is, and what a person says of it.
   const on = new Set(apps.filter(a => !desktop || !none(a[2])).map(a => a[0]!.toLowerCase()));
   return seen.map((g) => {
     const active = !!g.uuid && !none(g.uuid) && on.has(g.uuid.toLowerCase());
-    const use: GpuUse = { index: g.index, memory_used_mib: Math.floor(g.mib), busy: unconfirmed || active || g.mib > BUSY_MIB };
+    const use: GpuUse = { index: g.index, memory_used_mib: Math.floor(g.mib), busy: (inside && unavailable) || active || g.mib > BUSY_MIB };
     identify(use, g.uuid, g.bus);
     held(use, active);
-    return use;
+    return usageRead(use, memoryOnly || !gpuUuid(use) || (desktop && apps.some(a => a[0]?.toLowerCase() === g.uuid.toLowerCase() && (!a[2] || none(a[2])))));
   });
 }
 
@@ -634,8 +714,8 @@ function amdUsage(devices: Map<number, AmdRow>, reply: RunOut, apps: RunOut, lin
     if (!total || amdMiB(memory.total_vram) !== total || used === null || used > total) return null;
     // A whole MiB at the cutoff may have lost a fraction above it. Never report that card as idle.
     if (!active && used === BUSY_MIB) return null;
-    usage.push(identify(held({ index, memory_used_mib: used, busy: active || used > BUSY_MIB }, active),
-      card.uuid, amdObject(card.bus).bdf ?? card.bdf, card.hip_id));
+    usage.push(usageRead(identify(held({ index, memory_used_mib: used, busy: active || used > BUSY_MIB }, active),
+      card.uuid, amdObject(card.bus).bdf ?? card.bdf, card.hip_id), memoryOnly));
   }
   return usage.sort((a, b) => a.index - b.index);
 }
@@ -730,8 +810,10 @@ function filledIn(gpu: Gpu, read: FilesRead | null): Gpu {
   const cards = inventory.get(gpu);
   if (!cards || !read) return gpu;
   const other = ofFiles(read).gpu, all = other.count === gpu.count && !other.mixed ? other : null, named = version(read.module ?? undefined);
-  return summarize({ vendor: gpu.vendor, driver: gpu.driver === "unknown" ? named ?? gpu.driver : gpu.driver, module: named, runtime: gpu.runtime ?? version(read.runtime ?? undefined) }, all === null ? cards : cards.map(c => ({
+  const filled = summarize({ vendor: gpu.vendor, driver: gpu.driver === "unknown" ? named ?? gpu.driver : gpu.driver, module: named, runtime: gpu.runtime ?? version(read.runtime ?? undefined) }, all === null ? cards : cards.map(c => ({
     ...c, ...(c.name === "unknown" && { name: all.name }), ...(!c.memory_gb && { memory_gb: all.memory_gb, total_mib: totalMiB(all, 0) }), ...(!c.sm && c.type === undefined && typed(all.type)) })));
+  if (omitted.has(gpu)) omitted.set(filled, omitted.get(gpu)!);
+  return filled;
 }
 
 /** For advice only. The class and device interface establish what was seen. */
@@ -740,7 +822,7 @@ export const pciMaker = (vendor: string | null) => vendor === "0x10de" ? "nvidia
 /** Discovery selected by class. A mixed count cannot be attributed to a single maker. */
 export function gpuWithoutDriver(system: SystemDevices): GpuWithoutDriver | undefined {
   if (system.incomplete || system.timedOut) return;
-  const missing = system.observations.filter(r => r.device.driver_loaded !== true);
+  const missing = acceleratorRows(system).filter(r => r.device.driver_loaded !== true);
   const first = missing[0]?.device;
   if (!first) return;
   const same = missing.every(r => r.device.maker === first.maker && r.device.vendor_id === first.vendor_id);
@@ -755,12 +837,18 @@ async function linuxDevices(root: string) {
 /** Only an open compute interface can establish a local GPU. The host may list many more. */
 function fromSystem(system: SystemDevices): Pick<Report, "gpu" | "gpu_driver" | "gpu_by_driver" | "gpu_without_driver"> | null {
   // A deadline can leave just the first few devices open. That is not a complete inventory.
-  if (system.timedOut && system.observations.length) return { gpu: null, gpu_driver: { maker: "unknown", state: "compute_unknown" } };
-  const rows = system.observations, cards = devices(rows, []);
+  const rows = acceleratorRows(system);
+  if (system.timedOut && rows.length) return { gpu: null, gpu_driver: { maker: "unknown", state: "compute_unknown" } };
+  const cards = devices(rows, []);
   const usable = cards.filter(d => rows[d.id]!.compute === true);
   if (!usable.length) {
     const denied = cards.find(d => rows[d.id]!.compute === false);
     if (denied) return { gpu: null, gpu_driver: { maker: pciMaker(denied.vendor_id) ?? denied.maker ?? "unknown", state: "no_access" } };
+    // A screen driver can leave a whole maker's devices without compute. Count just those devices, in tool order.
+    for (const maker of new Set(GPU_TOOLS.values())) {
+      const ofMaker = cards.filter(d => d.driver_loaded && (pciMaker(d.vendor_id) ?? d.maker) === maker);
+      if (ofMaker.some(d => d.reachable !== false)) return { gpu: null, gpu_without_driver: { maker, count: ofMaker.length } };
+    }
     const gpu_without_driver = gpuWithoutDriver(system);
     if (gpu_without_driver) return { gpu: null, gpu_without_driver };
   }
@@ -793,16 +881,21 @@ export function driverAdvice(gpu: GpuWithoutDriver, container = !!systemHere().c
   return [`An ${nvidia ? "NVIDIA" : "AMD"} GPU is in this computer, but its driver does not answer.`, asksFirst(`${install}, restart this computer, then run rightnow doctor again.`)];
 }
 
+/** A paid run belongs to this computer even when compute access could not be confirmed. */
+export const LOCAL_COMPUTE = "Compute access is not known. Check the GPU driver and device access on this computer.";
+
 /** What the maker's tool said, and the one step that usually mends it. */
 function driverSays(s: DriverSays, container: boolean): [string, string] {
   const again = "then run rightnow doctor again.", restart = asksFirst(`Restart ${container ? "the computer that runs this container" : "this computer"}, ${again}`);
   const given: [string, string] = ["NVIDIA's tool is in this container, but the container may not use the GPU.", "Start it with the GPU, such as docker run --gpus all."];
   switch (s.state) {
     case "no_access": return ["The accelerator has a driver, but this user cannot open its device file.", "Check access to the device, then run rightnow doctor again."];
-    case "compute_unknown": return ["The system sees an accelerator, but whether programs can compute on it is not known.", "Check whether your framework lists it."];
+    case "compute_unknown": return ["The system sees an accelerator, but whether programs can compute on it is not known.", `Run the same line on the computer that has it. ${RENT_GPU}`];
     case "no_tool": return ["The system read this accelerator, but its maker's tool is not known here.", "Its use is not known."];
     case "versions_differ": return ["Two parts of NVIDIA's driver have different versions here, as after an update.", restart];
     case "gpu_lost": return ["NVIDIA's driver has lost a GPU of this computer.", restart];
+    case "needs_reset": return ["The GPU needs a reset.", restart];
+    case "did_not_answer": return ["The GPU did not answer.", "Check the GPU with its maker's tool."];
     case "not_running": return container ? given : ["An NVIDIA GPU is in this computer, but its driver does not run. Its tool does not say why.", `${restart} If it says the same, install NVIDIA's driver again.`];
     case "no_right": return container ? given : ["NVIDIA's driver does not let this user use the GPU.", `Ask whoever runs this computer for access to it, ${again}`];
     case "no_answer": return ["NVIDIA's tool is here, but it names no GPU. The reason is not known.", `Read what nvidia-smi says, ${again}`];
@@ -854,6 +947,7 @@ export async function readGpus(run: Run = runLocal, platform: string = process.p
   let state: DriverSays["state"] | undefined;
   // The Windows driver can list desktop processes without a memory reading, and omit other processes.
   const said = await readTools(run, platform, q => { state = stateSaid(q); }, WSL_ROAD.open && inside), root = platform === "linux" ? files : null;
+  if (said.gpu_driver) return said;
   // Only a driver that is here has two versions, a right to ask for or a GPU to lose. The other two words need a GPU of this maker that something else here names.
   const why = (maker?: string): { gpu_driver?: DriverSays } => explain && !said.gpu && state &&
     (maker ? toolOf(maker) === "nvidia-smi" : state !== "not_running" && state !== "no_answer") ? { gpu_driver: { maker: "nvidia", state } } : {};
@@ -885,9 +979,10 @@ export function byDriverAlone(platform: string = process.platform, files: string
   return read && ofFiles(read);
 }
 /** The same by the makers' tools alone. */
-async function readTools(run: Run, platform: string, unread?: (q: RunOut) => void, inside = false): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null; available_mib?: number; other_gpus?: Report["other_gpus"] }> {
+async function readTools(run: Run, platform: string, unread?: (q: RunOut) => void, inside = false): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null; available_mib?: number; other_gpus?: Report["other_gpus"]; gpu_driver?: DriverSays }> {
   const [first, second] = await Promise.all([readNvidiaAll(run, platform, unread, inside), readRocmAll(run, platform === "linux" && !inside)]);
   if (!first) return second;
+  if (!first.gpu) return second.gpu ? second : first;
   return second.gpu ? { ...first, other_gpus: { gpu: second.gpu, gpus: second.gpus } } : first;
 }
 
@@ -995,9 +1090,8 @@ export async function nvidiaUseAt(at: { numbers: readonly number[]; cards: reado
   const each = at.cards.flatMap(c => seen.get(c) ?? []), ids = new Set(each.map(c => c.uuid));
   if (each.length !== at.cards.length || lines.length !== each.length || ids.size !== each.length) return null;
   const on = runningApps(apps);
-  if (on.some(([uuid]) => !ids.has(uuid!))) return null;
-  const unread = inside && !(apps.ok && !apps.timedOut);
-  return used(each.map((c, n) => ({ index: at.numbers[n]!, bus: at.cards[n], ...c })), on, desktop, unread);
+  if (on.apps.some(([uuid]) => !ids.has(uuid!))) return null;
+  return used(each.map((c, n) => ({ index: at.numbers[n]!, bus: at.cards[n], ...c })), on, desktop, inside);
 }
 
 /** Driver free bytes on the least free lent GPU. Never infer free from rounded capacity or read process names. */
@@ -1097,8 +1191,8 @@ async function readAmdUse(run: Run): Promise<GpuUse[] | null> {
     const raw = v?.["VRAM Total Used Memory (B)"];
     const mib = Number(raw) / 1024 ** 2;
     if (raw == null || String(raw).trim() === "" || !Number.isFinite(mib) || mib < 0) return null;
-    gpus.push(identify(held({ index: Number(index), memory_used_mib: Math.floor(mib), busy: mib > BUSY_MIB }, false),
-      v.UUID, v["PCI Bus"], v.hip_id));
+    gpus.push(usageRead(identify(held({ index: Number(index), memory_used_mib: Math.floor(mib), busy: mib > BUSY_MIB }, false),
+      v.UUID, v["PCI Bus"], v.hip_id), true));
   }
   if (gpus.some(g => !gpuIdentity(g))) {
     const buses = await ask(run, ["rocm-smi", "--showbus", "--json"], 20_000);
@@ -1349,7 +1443,9 @@ export async function doctor(run: Run | DisplayRead = runNamed, booted: () => bo
     (gpu && gpu.count > 1 && files !== null && sharedGpuFile(`${files}/dev`) ? ` ${ALL_GPUS}` : "");
   const memory = `${gpu?.memory_gb ? `${gpu.memory_gb} GB ${gpu.shared ? "shared with the computer" : "each"}` : "Memory not known"}${gpu?.virtual ? ", a virtual chip" : gpu?.chip_word ? `, type ${gpu.chip_word}` : ""}`;
   const advice = gpu ? null : unreadAdvice(unread, true, !!system.container, env.PATH, inside);
-  checks.push(advice ? { id: "gpu", state: "false", value: null, why: advice.join(" ") }
+  // The setup worker joins the lending record to this check when it assembles the report.
+  const lending = !inventory && !gpu && unread.gpu_driver?.state === "compute_unknown" && ownCommand()?.lendingForDoctor(env);
+  checks.push(advice ? { id: "gpu", state: "false", value: null, why: lending && "run_id" in lending ? LOCAL_COMPUTE : advice.join(" ") }
     : !gpu ? { id: "gpu", state: "false", value: null, why: `${platform === "darwin" ? "No Apple chip was read on this Mac. Checks and orders work from it." : `No GPU was read${linux ? ", neither by its maker's tool nor in the files of its driver" : " by its maker's tool"}. Check that its driver is installed. On Linux and Windows, check nvidia-smi, amd-smi or rocm-smi.`} This kit check does not block a benchmark on a running endpoint.` }
     : unread.gpu_driver ? { id: "gpu", state: "true", value: gpu.mixed ? `${gpu.count} GPUs` : `${gpu.count}x ${gpu.name}`,
         why: driverSays(unread.gpu_driver, !!system.container).join(" ") }
@@ -1393,8 +1489,9 @@ export async function doctor(run: Run | DisplayRead = runNamed, booted: () => bo
   // Then rightnow itself: the skill a coding agent reads, and what Bun reads before rightnow starts. Only when either has something to say.
   checks.push(...cliChecks());
   const graded = checks.map((c) => ({ ...c, result: gradeOf(c, allRead, inUse) }));
-  const list = gpu && gpu.count > 1 ? gpuList(gpu) : undefined;
-  return { os: platform, gpu, ...unread, ...(setting && { gpu_setting: setting }), engine, checks: graded, ...(closed && { own_run: { open: false as const, reason: closed.reason, says: said } }), gpus, ...(available_mib !== undefined && { available_mib }), free_gpus: gpus ? gpus.filter((g) => !g.busy).map((g) => g.index) : null,
+  const notice = gpu && gpuNotice(gpu);
+  const list = gpu && (gpu.count > 1 || notice) ? gpuList(gpu) : undefined;
+  return { os: platform, gpu, ...unread, ...(notice && { gpu_notice: notice }), ...(setting && { gpu_setting: setting }), engine, checks: graded, ...(closed && { own_run: { open: false as const, reason: closed.reason, says: said } }), gpus, ...(available_mib !== undefined && { available_mib }), free_gpus: gpus ? gpus.filter((g) => !g.busy).map((g) => g.index) : null,
     ...(list && { gpu_list: list.map(g => ({ ...g, busy: gpus?.find(u => u.index === g.index)?.busy ?? null })) }) };
 }
 

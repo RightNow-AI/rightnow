@@ -6,10 +6,10 @@ import { hfSeen, hfStart, type HfStart } from "../hf-line.ts";
 import { cacheRoot } from "../kit/uk.ts";
 import { ownRoot, systemHere, WSL_ROAD } from "../own/able.ts";
 import { hostFree, ownCommand, ownPythonToday, ownRefusesToday } from "../own/road.ts";
-import { allWorking, doctor, doctorReader, doctorVersions, driverNotice, ENGINE_START_MS, gradeOf, readLibrary, rememberGpuNumbers, runLocal, runNamed, typeOf, type Report, type Run, type VersionRead } from "./doctor.ts";
+import { allWorking, doctor, doctorReader, doctorVersions, driverNotice, ENGINE_START_MS, gradeOf, LOCAL_COMPUTE, readLibrary, rememberGpuNumbers, runLocal, runNamed, typeOf, type Report, type Run, type VersionRead } from "./doctor.ts";
 import { hfRoots } from "./hf.ts";
 import { kitDestination, readyFor } from "./ready.ts";
-import { devices, systemDevices, type SystemDevices } from "./setup-devices.ts";
+import { acceleratorRows, devices, systemDevices, type SystemDevices } from "./setup-devices.ts";
 import { readLimits } from "./setup-limits.ts";
 import { readModel, type ModelRead } from "./setup-model.ts";
 import { memoryBytes, mounts, Reads } from "./setup-read.ts";
@@ -20,6 +20,14 @@ type Machine = Report & { own_wall?: string; lending?: ReturnType<NonNullable<Re
 type Request = { until: number; systemOnly?: boolean } & ({ look: "machine" | "versions" | "download" } | { look: "model"; id: string; revision?: string; roots: ReturnType<typeof hfRoots> });
 type Reply = { machine: Machine; working: boolean; fallback?: ToolCard[] } | { tools: ToolCard[] } | { model: ModelRead } | { version: string | null | undefined }
   | VersionRead | { hf: HfStart } | { done: boolean } | { timedOut: true };
+
+/** Doctor and setup share this check, including when the lending record arrives after the device reading. */
+function gpuCheck(machine: Machine) {
+  const gpu = machine.checks.find(c => c.id === "gpu");
+  if (gpu && !machine.gpu && machine.gpu_driver?.state === "compute_unknown" && machine.lending && "run_id" in machine.lending)
+    gpu.why = LOCAL_COMPUTE;
+  return gpu;
+}
 
 async function localWarnings(machine: Machine, pending: (partial: Machine) => void) {
   const command = ownCommand();
@@ -71,10 +79,11 @@ async function blocking(request: Request, send: (reply: Reply) => void) {
   const tools = toolCards(run, process.platform, cards => send({ tools: cards }));
   const machine: Machine = await doctor(run);
   const working = !!machine.gpu && allWorking(machine.gpu, machine.gpus ?? null);
-  // Read exact capacities while the worker still has the driver's private inventory.
-  send({ machine, working, fallback: fallbackCards(machine) });
   const lending = ownCommand()?.lendingForDoctor(process.env);
   if (lending) machine.lending = lending;
+  // Even a partial report needs the waiting run before it can suggest another computer.
+  gpuCheck(machine);
+  send({ machine, working, fallback: fallbackCards(machine) });
   await localWarnings(machine, partial => send({ machine: partial, working }));
   send({ machine, working });
   await tools;
@@ -217,7 +226,8 @@ export async function readSetup(o: Options = {}) {
     const working = view.working ?? (!!machine.gpu && allWorking(machine.gpu, machine.gpus ?? null));
     const cards = [...view.tools.keys()].sort().flatMap(tool => view.tools.get(tool)!);
     const fallback = view.fallback ?? fallbackCards(machine);
-    if (!cards.length && (machine.gpu || !system.observations.length)) cards.push(...fallback);
+    const rows = acceleratorRows(system, cards);
+    if (!cards.length && (machine.gpu || !rows.length)) cards.push(...fallback);
     // Driver files have no tool indexes to join to sysfs. Keep their separate summary at report precision.
     if (machine.gpu_by_driver && fallback.length) {
       const sizes = fallback.map(c => memoryBytes(c.memory));
@@ -225,7 +235,7 @@ export async function readSetup(o: Options = {}) {
       const memory_gb = first && sizes.every(n => n === first) ? first / 2 ** 30 : null;
       machine = { ...machine, gpu_by_driver: { ...machine.gpu_by_driver, memory_gb } };
     }
-    const accelerators = devices(system.observations, cards);
+    const accelerators = devices(rows, cards);
     const forModel = (hf?: HfStart | null) => o.model && snapshot ? readyFor(o.model, machine, {
       kitDir: o.kitDir, revision: o.revision, hf, library: snapshot.library && version ? { name: snapshot.library, version } : null,
       library_unread: snapshot.library && version === undefined ? snapshot.library : undefined,
@@ -258,7 +268,7 @@ export async function readSetup(o: Options = {}) {
       accelerators, devices_read: system.known || accelerators.length > 0, ...resources,
       volumes: disks.volumes, model_and_work_share: disks.model_and_work_share, model: snapshot?.facts ?? null,
     };
-    const gpu = machine.checks.find(c => c.id === "gpu");
+    const gpu = gpuCheck(machine);
     if (!machine.gpu && gpu && !driverNotice(machine) && (accelerators.length || !setup.devices_read || inventoryTimedOut)) {
       gpu.why = accelerators.length ? "The system sees an accelerator. Check its loaded driver, device access and compute tool." : "The device reading is not known.";
       if (!accelerators.length || inventoryTimedOut) { gpu.state = "unknown"; gpu.result = "warn"; }

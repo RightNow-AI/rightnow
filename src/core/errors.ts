@@ -1,4 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, relative, sep } from "node:path";
 import { agentShell, jsonByItself } from "./agent.ts";
 import { ERRORS, OUTSIDE_SANDBOX, type ErrorCode } from "./codes.ts";
 import type { Human, Next } from "./output.ts";
@@ -265,6 +267,27 @@ function faultOf(error: unknown): string {
   return `${named}${place ? ` at ${place[1]}:${place[2]}` : ""}, rightnow ${VERSION}`;
 }
 
+const cacheBase = process.platform === "win32" ? "AppData/Local" : ".cache";
+const HOME_FOLDERS = [
+  "rightnow", ".rightnow",
+  ...(process.platform === "win32" ? ["AppData/Local/rightnow-cli"] : [".config/rightnow", ".config/rightnow-prepare", ".local/share/rightnow-cli"]),
+  ...["rightnow", "rightnow-brief", "rightnow-bench", "rightnow-copies", "rightnow-errors", "rightnow-faults", "rightnow-place"].map(name => cacheBase + "/" + name),
+];
+
+/** Only a known folder name can leave this lookup. Never copy a file name, a profile or a run ID from the failed path. */
+function writeFolder(error: unknown): string | undefined {
+  const path = error instanceof Error && (error as NodeJS.ErrnoException).path;
+  if (typeof path !== "string" || !isAbsolute(path)) return;
+  const current = process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME;
+  try {
+    const home = current && isAbsolute(current) ? current : homedir();
+    if (!isAbsolute(home)) return;
+    const inside = relative(home, path).split(sep).join("/");
+    const folder = HOME_FOLDERS.find(name => inside === name || inside.startsWith(name + "/"));
+    if (folder) return "~/" + folder;
+  } catch { /* No home to compare with. */ }
+}
+
 /** An unexpected error is reported by its type and its place in the program: its message may carry a path or a value. */
 export function describeUnexpected(error: unknown): CliError {
   if (error instanceof CliError) return error;
@@ -277,7 +300,7 @@ export function describeUnexpected(error: unknown): CliError {
     return new CliError("local_read", "This user cannot read a file that this command needs.", "machine",
       "The file belongs to another user, or its rights keep you out. Give your user the right to read it, or run rightnow as the user who owns it. Then run the same command again.");
   }
-  // A write this machine refused is the person's to fix, never RightNow's: no path goes into the words or the data.
+  // A refused write is the person's to fix. Only the screen and data.folder name a known folder under ~.
   const reason = localWriteReason(error);
   if (reason !== null && (error as { code?: unknown }).code === "ENAMETOOLONG") {
     return new CliError("local_write", "A file's path is too long for this disk.", "machine",
@@ -285,6 +308,13 @@ export function describeUnexpected(error: unknown): CliError {
   }
   if (reason !== null) {
     const message = reason === "disk_full" ? "The disk is full, so the file could not be written." : "This user cannot write to the folder it needs.";
+    const folder = reason === "not_writable" && writeFolder(error);
+    if (folder) {
+      const hint = process.platform === "win32" ? "Make that folder writable for your account." : "Make that folder writable, or set HOME to a folder you can write to.";
+      const e = new CliError("local_write", message, "machine", hint, { data: { reason, folder } });
+      e.title = `This user cannot write to ${folder}.`;
+      return e;
+    }
     const home = process.platform === "win32" ? "your profile" : "your home folder";
     const hint = `Free disk space, or name a folder this user can write (--dir for a kit, --out for a file). For the sign-in, set RIGHTNOW_CONFIG_DIR to the full path of a new folder in ${home} that only rightnow uses. Then run the same command again.`;
     return new CliError("local_write", message, "machine", hint, { data: { reason } });

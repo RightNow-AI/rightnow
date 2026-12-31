@@ -347,7 +347,11 @@ describe("the guide and the prompt that starts an optimization", () => {
         expect(known, `${w} on rightnow ${c!.name}`).toBe(true);
       }
     }
-    for (const name of ["doctor", "whoami", "login", "optimize", "runs", "run", "kit pull", "kit check", "kit warm", "kit verify", "kit serve", "kit rollback"]) expect(named.has(name), name).toBe(true);
+    for (const name of ["doctor", "whoami", "login", "check", "runs", "run", "kit pull", "kit check", "kit warm", "kit verify", "kit serve", "kit rollback"]) expect(named.has(name), name).toBe(true);
+    // The exact optimize line comes from the approved check. A static example would omit the selection it binds.
+    expect(commandOf(["optimize"])?.name).toBe("optimize");
+    expect(named.has("optimize")).toBe(false);
+    expect(GUIDE).toContain("Never build an optimize command yourself.");
     const flags = new Set(catalog.commands.flatMap((c) => c.params.filter((p) => !p.positional).map((p) => `--${p.name}`)));
     for (const [w] of GUIDE.matchAll(/(?<![\w-])--[a-z][a-z0-9-]*/g)) expect(globalFlag(w) || flags.has(w), w).toBe(true);
   });
@@ -365,18 +369,25 @@ describe("the guide and the prompt that starts an optimization", () => {
       "## 4. Measure yours today, after one yes",
       "`rightnow bench --url ENGINE --model SERVED_NAME --json --out yours-today.json`",
       "`rightnow catalog --json`",
-      "`rightnow check ORG/NAME --gpu KINDS --count N --workspace-id WORKSPACE_ID --json`",
+      "`rightnow check ORG/NAME --gpu KINDS --count N --workspace-id WORKSPACE_ID --dry-run --json`",
+      "Show data.ask and data.body and wait.",
+      "`rightnow check ORG/NAME --gpu KINDS --count N --workspace-id WORKSPACE_ID --body-sha256 SHA --json`",
+      "only as the preview's data.if_yes gives it, once after a yes.",
       "Use the check's exact rightnow optimize step once, from next now or from data.if_yes after the person's yes.",
+      "includes --workspace-id and --check-sha256.",
       "Require --start-only.",
+      "Stop if a chosen --revision is missing.",
       "`rightnow runs --workspace-id WORKSPACE_ID --json`",
       "`rightnow run RUN --workspace-id WORKSPACE_ID --wait --until done --news-exit 0 --json`",
       "## 7. On the GPU machine",
       "`rightnow kit pull RUN --dir ~/rightnow/RUN --expect-kit KIT_ID --workspace-id WORKSPACE_ID --json`",
       "`rightnow kit check KIT --json`",
       "Never download weights",
-      "Ask the person once before the engine starts",
+      "Ask before using idle GPUs or serving.",
       "`rightnow kit warm KIT --model MODEL_DIR --json`",
-      "`rightnow kit verify KIT --model MODEL_DIR --json` sends nothing.",
+      "`rightnow kit verify KIT --model MODEL_DIR --json`",
+      "While running, poll `rightnow kit verify KIT --model MODEL_DIR --last --json`",
+      "Only with explicit permission to send this report to this run",
       "`rightnow kit verify KIT --model MODEL_DIR --workspace SLUG --workspace-id WORKSPACE_ID --last --post --report-sha256 REPORT_SHA256 --json`",
       "`rightnow kit serve KIT --model MODEL_DIR --json`",
       "Never start it yourself",
@@ -447,12 +458,15 @@ describe("the guide and the prompt that starts an optimization", () => {
       "Never ask for a password, key, token or card.",
       "Never send my prompts, weights, file paths or host names.",
       "Follow data.guide and data.never.",
-      "Everything else in data.never holds.",
+      "My yes covers only the four things above.",
       "Unless stopped, run the line in next, unchanged, when offered.",
+      "Never repeat an order.",
       "Never run next automatically after a stop.",
       "Never repeat the offer automatically.",
       "When I say that I pressed, run data.resume.",
-      "data.if_yes is there: show me data.say and data.question word for word.",
+      "Show me data.say whole and any data.question word for word.",
+      "With data.if_yes, wait for my yes unless my approval above covers all of it. Then run data.if_yes unchanged.",
+      "Show me the whole preview and data.ask. Only after my yes run its data.if_yes unchanged.",
     ]) expect(p.toLowerCase(), line).toContain(line.toLowerCase());
     for (const line of [
       "Never authorize, pay, accept terms or sign in for me, even in a browser.",
@@ -466,7 +480,7 @@ describe("the guide and the prompt that starts an optimization", () => {
       "Call nothing a gain without a confirmed measurement.",
       "If your own host refuses a rightnow command, stop and show me the exact line: an administrator may have to allow it. Never try it another way.",
     ]) expect(NEVER, line).toContain(line);
-    expect(linesOf(p)).toEqual([["guide", "--json"], ["prepare", "MODEL", "--gpu", "here", "--json"], ["connect", "--status", "--json"], ["login", "--json"]]);
+    expect(linesOf(p)).toEqual([["version", "--json"], ["guide", "--json"], ["prepare", "ORG/NAME", "--gpu", "here", "--json"], ["connect", "--status", "--json"], ["login", "--json"]]);
   });
 
   test("the prompt and the guide agree on starting a kit: the person runs the line in their own terminal, never the agent", async () => {
@@ -474,8 +488,11 @@ describe("the guide and the prompt that starts an optimization", () => {
     // One source for the Never lines: the guide's first answer carries never.md whole, and the prompt starts with it.
     const p = NEVER, g = GUIDE;
     expect(NEVER).toContain("Never run that line yourself. If deploy prints start_here instead, show me that exact line after my yes.");
+    expect(p).toContain("rightnow deploy RUN --start --yes");
+    expect(g).toContain("Only after a typed yes show the exact line for the person's own terminal.");
+    expect(g).toContain("Keep the exact start_beside or start_kit line in data.lines with its original --dir and --model.");
+    expect(g).toContain("Use start_here instead when given");
     for (const text of [p, g]) {
-      expect(text).toContain("rightnow deploy RUN --start --yes");
       expect(text).toMatch(/[Nn]ever (run|start) (that|it) (line )?yourself/);
       expect(text).not.toMatch(/--start --yes(?: --json)?`? in a shell/);
     }

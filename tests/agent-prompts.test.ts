@@ -5,6 +5,8 @@ import { buildCatalog } from "../scripts/catalog.ts";
 import { VERIFY_POLL_S } from "../src/kit/deploy.ts";
 import { START_WAY } from "./start-way.ts";
 import { GUIDE } from "../src/agent/text.ts";
+import { handle, INSTRUCTIONS, WAY_LIST } from "../src/mcp.ts";
+import { skillBody } from "../src/setup/agent.ts";
 
 // The review and continue prompts beside agent_prompt: built through the same guard (a command or flag the CLI does not
 // have fails the build), each with the {run} and {model} stand-ins, sheet fields only, and the money and serving rules.
@@ -142,6 +144,48 @@ test("every run and log read in the guide and copied briefs carries the original
   }
   expect(GUIDE).toContain("data.run_url");
   expect(GUIDE).not.toContain("/dashboard/optimizations/RUN");
+});
+
+test("both MCP tool lists distinguish the two saved report offers before the agent opens the guide", async () => {
+  for (const registry of [WAY_LIST, undefined]) {
+    const reply = await handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, {}, registry) as { result: { instructions: string } };
+    const opening = reply.result.instructions.slice(0, 2_000);
+    expect(opening).toContain("Ask separately before sharing a report");
+    expect(opening).toContain("data.share for a step kit or post in data.if_yes for an older kit");
+    expect(opening).not.toContain("First send needs post in data.if_yes.");
+  }
+});
+
+test("the deployment prompt, agent setup and MCP keep a saved whole check on the same model and workspace", () => {
+  const { agent_prompt: deploy } = buildCatalog();
+  for (const text of [deploy, skillBody(), INSTRUCTIONS]) {
+    expect(text).toContain("For data.kit_kind step, omit --post on deploy and update.");
+    const read = text.indexOf("kit verify KIT_DIR --model MODEL_DIR --last --whole --json");
+    expect(read).toBeGreaterThan(0);
+    const review = text.indexOf("show data.body in full", read);
+    expect(review).toBeGreaterThan(read);
+    const send = text.indexOf("kit verify KIT_DIR --model MODEL_DIR --workspace SLUG --workspace-id WORKSPACE_ID --last --post --report-sha256 SHA256 --json", review);
+    expect(send).toBeGreaterThan(review);
+    expect(text.slice(read, send)).toContain("data.share");
+    expect(text.slice(review, send)).toContain("Only with a yes");
+    expect(text).not.toContain("kit verify KIT_DIR --last");
+    expect(text).toContain("Before each approved send or retry, repeat rightnow whoami --json");
+  }
+  expect(deploy).toMatch(/A deploy sends only for an older kit\. Only with an ordinary sign-in and my approval to send, use [^\n]+--expect-kit KIT_ID --post --json/);
+  expect(INSTRUCTIONS).toContain("For a step kit require data.share");
+  expect(INSTRUCTIONS).toContain("For an older kit require post true in data.if_yes");
+  expect(INSTRUCTIONS).not.toContain("offer a first Send only if next");
+});
+
+test("continuing an existing run keeps deployment local and sends only through the separate report review", () => {
+  const { agent_continue_prompt: text } = buildCatalog();
+  expect(text).toContain("deploy {run} --expect-kit KIT_ID --no-send --workspace-id WORKSPACE_ID --json");
+  expect(text).not.toMatch(/`rightnow (?:deploy|update) [^`]*--post/);
+  expect(text).toContain("Never share a first look.");
+  expect(text).toContain("Follow guide step 10 in full for this kit and digest.");
+  expect(text).toContain("rightnow guide --step 10 --all --json");
+  expect(GUIDE).toContain("--last reads a saved result");
+  expect(text).toContain("Never repeat a local deploy to send a saved report.");
 });
 
 test("a ready deployment offers only the confirmed line after a separate decision", () => {

@@ -172,6 +172,7 @@ itSigns("target help explains the local version check and a build that cannot ru
 	const help = runInstall(shippedScript, f, ["--help"]);
 	expect(help.status, output(help)).toBe(0);
 	expect(output(help)).toMatch(/--target NAME[^\n]*\n\s+It must run on this machine for the --version check\./u);
+	expect(output(help).replace(/\s+/gu, " ")).toContain("The installer checks the release signature with openssl (OpenSSL 3.0 or newer), ssh-keygen (OpenSSH 8.2 or newer) or Python 2.6 or newer, in that order.");
 	const installed = path.join(f.install, "rightnow");
 	writeFileSync(installed, f.bytes, { mode: 0o755 });
 	writeMirror(f, "rightnow-linux-x64", "#!/bin/sh\nexit 126\n");
@@ -283,11 +284,23 @@ itSigns("as shipped, the installer refuses a release signed by any other key", (
 const homebrewOpenssl = ["/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"].some((p) => existsSync(p));
 const hasSsh = spawnSync(shell, ["-c", "command -v ssh-keygen"], { encoding: "utf8", windowsHide: true }).status === 0;
 const itNoVerifier = it.skipIf(homebrewOpenssl);
+const noPython = ["python3", "python", "python2", "/usr/bin/python3", "/usr/bin/python", "/usr/libexec/platform-python"];
+const noNativeChecker = ["openssl", "*/openssl", "brew", "ssh-keygen"];
 
 const runHttpsInstall = (f: Fixture, envExtra: Record<string, string> = {}, options: {
 	official?: boolean; detect?: boolean; libressl?: boolean; opensslVersion?: string; script?: string; args?: string[]; before?: string[]; ssh?: "real" | "agrees";
+	without?: string[];
 } = {}): ReturnType<typeof spawnSync> => {
 	const wrapper = path.join(f.root, "run.sh");
+	// Hide tools at the same lookup as a missing PATH entry, including the
+	// absolute Homebrew and platform-python paths on the machine running this.
+	let script = options.script ?? shippedScript;
+	if (options.without?.length) {
+		const source = readFileSync(script, "utf8").replaceAll("\r\n", "\n");
+		script = path.join(f.root, "install-limited.sh");
+		const missing = options.without.join(" | ");
+		writeFileSync(script, source.replace("have() {", () => `have() {\n\tcase "$1" in ${missing}) return 1 ;; esac`));
+	}
 	// A stand-in program, not a shell function: dash takes no hyphen in a function's name.
 	mkdirSync(path.join(f.root, "stub"), { recursive: true });
 	writeFileSync(path.join(f.root, "stub/ssh-keygen"), options.ssh === "agrees"
@@ -301,25 +314,24 @@ const runHttpsInstall = (f: Fixture, envExtra: Record<string, string> = {}, opti
 		options.libressl && options.ssh !== "real" ? 'REAL_SSH_KEYGEN="$(command -v ssh-keygen || true)"; export REAL_SSH_KEYGEN; PATH="$PWD/stub:$PATH"' : "",
 		options.libressl ? `openssl() { case "$1" in version) echo "${options.opensslVersion ?? "LibreSSL 3.3.6"}" ;; *) return 1 ;; esac; }` : "",
 		`set -- ${options.detect ? "" : "--target linux-x64"} ${source} --install-dir installed ${(options.args ?? []).map(quote).join(" ")}`,
-		`. ${quote(shellPath(options.script ?? shippedScript))}`,
+		`. ${quote(shellPath(script))}`,
 	].join("\n"));
 	const env = { ...cleanedEnv(f.root), ...envExtra };
 	return spawnSync(shell, [shellPath(wrapper)], { cwd: f.root, env, encoding: "utf8", windowsHide: true, timeout: 30_000 });
 };
 
-// The newest OpenSSL of Ubuntu 20.04, Debian 11 and RHEL 8 cannot check a signature like ours, so "install openssl" is no
-// help there. Where its ssh-keygen is missing the line names that (scripts/dry-release.sh, Ubuntu 20.04); where that cannot
-// either, the ways that work are npm and pip.
-itNoVerifier("an OpenSSL 1 beside an ssh-keygen that is too old is told of npm and pip, never to install openssl", () => {
+itNoVerifier("an installed OpenSSL 1 and no usable Python get the python3 line and the minimums for npm and pip", () => {
 	const f = fixture();
-	writeMirror(f, "rightnow-linux-x64", f.bytes);
-	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), Buffer.alloc(64, 1));
-	const result = runHttpsInstall(f, {}, { libressl: true, opensslVersion: "OpenSSL 1.1.1w  11 Sep 2023", before: ["uname() { echo Linux; }"] });
+	const result = runHttpsInstall(f, {}, {
+		libressl: true, opensslVersion: "OpenSSL 1.1.1w  11 Sep 2023", without: noPython,
+		before: ["uname() { echo Linux; }", "dnf() { return 1; }"],
+	});
 	expect(result.status, output(result)).toBe(1);
 	expect(output(result)).toContain("OpenSSL 1.1.1w");
-	expect(output(result)).toMatch(/^ {4}npm install -g rightnow-cli$/mu);
-	expect(output(result)).toMatch(/^ {4}pip install rightnow-cli$/mu);
-	expect(output(result)).not.toMatch(/install openss[lh]/u);
+	expect(output(result)).toMatch(/^ {4}(?:sudo )?dnf install python3$/mu);
+	expect(output(result)).toContain("For npm, use Node.js 18 or newer. For pip, use Python 3.8 or newer.");
+	expect(output(result)).not.toMatch(/install openss[lh]|too old for the installer/u);
+	expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
 	expect(readdirSync(f.install)).toEqual([]);
 });
 
@@ -327,7 +339,7 @@ itNoVerifier("over HTTPS, an openssl that cannot verify Ed25519 stops the instal
 	const f = fixture();
 	writeMirror(f, "rightnow-linux-x64", f.bytes);
 	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), Buffer.alloc(64, 1));
-	const result = runHttpsInstall(f, {}, { libressl: true, before: ["uname() { echo Darwin; }"] });
+	const result = runHttpsInstall(f, {}, { libressl: true, without: noPython, before: ["uname() { echo Darwin; }"] });
 	expect(result.status, output(result)).toBe(1);
 	expect(output(result)).toContain("The release signature cannot be checked here: no openssl here can verify Ed25519");
 	expect(output(result)).toContain("LibreSSL 3.3.6");
@@ -340,17 +352,38 @@ itNoVerifier("over HTTPS, an openssl that cannot verify Ed25519 stops the instal
 
 // 2026-12-22: on a bare Fedora image the installer looked the release up, printed its plan and made ~/.local/bin, and
 // only then named four package managers. The missing package comes first now, with this machine's own line.
-itNoVerifier("a machine that cannot check the signature hears its one line before a lookup, a plan or a folder", () => {
+it("without openssl the local package version decides the one line before a lookup, a plan or a folder", () => {
+	for (const [version, want] of [["1.1.1k", "python3"], ["1:3.0.7", "openssl"], ["", "python3"]] as const) {
+		const f = fixture();
+		rmSync(f.install, { recursive: true });
+		const dnf = `dnf() { case " $* " in *" --cacheonly "*) echo "Version : ${version}" ;; *) return 1 ;; esac; }`;
+		const result = runHttpsInstall(f, {}, {
+			official: true, without: [...noNativeChecker, ...noPython],
+			before: ["uname() { echo Linux; }", "id() { echo 1000; }", dnf],
+		});
+		expect(result.status, output(result)).toBe(1);
+		expect(output(result)).toContain("openssl is not installed");
+		expect(output(result).match(/^ {4}\S.*$/gmu)).toEqual([`    sudo dnf install ${want}`]);
+		for (const other of ["brew install", "apt-get", "apk add", "RightNow CLI"]) expect(output(result)).not.toContain(other);
+		expect(output(result)).toContain("https://www.rightnowai.co/docs/optimizations/cli");
+		expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
+		expect(existsSync(f.install)).toBe(false);
+		expect(readdirSync(path.join(f.root, "temp"))).toEqual([]);
+	}
+}, 60_000);
+
+it("with no known package manager or checker the installer names python3 and guesses no commands", () => {
 	const f = fixture();
-	rmSync(f.install, { recursive: true });
-	const result = runHttpsInstall(f, {}, { official: true, libressl: true, before: ["uname() { echo Linux; }", "dnf() { return 1; }"] });
+	const result = runHttpsInstall(f, {}, {
+		official: true, before: ["uname() { echo Linux; }"],
+		without: [...noNativeChecker, ...noPython, "dnf", "microdnf", "yum", "apt-get", "apk", "zypper", "pacman"],
+	});
 	expect(result.status, output(result)).toBe(1);
-	expect(output(result)).toMatch(/^ {4}(?:sudo )?dnf install openssl$/mu);
-	for (const other of ["brew install", "apt-get", "apk add", "RightNow CLI"]) expect(output(result)).not.toContain(other);
-	expect(output(result)).toContain("https://www.rightnowai.co/docs/optimizations/cli");
+	expect(output(result)).toContain("Install Python 3 (python3) with this system's package manager, then run this again.");
+	expect(output(result)).toContain("For npm, use Node.js 18 or newer. For pip, use Python 3.8 or newer.");
+	expect(output(result)).not.toMatch(/^ {4}\S|install openss[lh]/mu);
 	expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
-	expect(existsSync(f.install)).toBe(false);
-	expect(readdirSync(path.join(f.root, "temp"))).toEqual([]);
+	expect(readdirSync(f.install)).toEqual([]);
 });
 
 itNoVerifier("only the default release source can use the deliberate exception on a machine without a verifier", () => {
@@ -358,29 +391,30 @@ itNoVerifier("only the default release source can use the deliberate exception o
 	writeMirror(f, "rightnow-linux-x64", f.bytes);
 	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), Buffer.alloc(64, 1));
 	writeFileSync(path.join(f.mirror, "latest"), floor + "\n");
-	const result = runHttpsInstall(f, { RIGHTNOW_ALLOW_UNSIGNED: "1" }, { official: true, libressl: true });
+	const result = runHttpsInstall(f, { RIGHTNOW_ALLOW_UNSIGNED: "1" }, { official: true, libressl: true, without: noPython });
 	expect(result.status, output(result)).toBe(0);
 	expect(output(result)).toContain("RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked");
 	expect(output(result)).toContain(` RightNow ${floor} is installed.\n`);
 	expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
 });
 
-// A new Mac: its openssl is LibreSSL and its ssh-keygen can check the same key's signature in ssh's form.
 // BusyBox's awk, on Alpine, takes no `length` without brackets before a block. The whole program then says nothing.
 it("the installer's awk names what it measures", () => {
 	const script = readFileSync(path.resolve(import.meta.dir, "../scripts/install.sh"), "utf8");
 	expect(script.match(/\blength\b(?!\()/g)).toBeNull();
 });
 
+const signed = (): { f: Fixture; script: string } => {
+	const f = fixture();
+	writeMirror(f, "rightnow-linux-x64", f.bytes);
+	return { f, script: signSums(f) };
+};
+const fetched = (f: Fixture): string[] => readFileSync(path.join(f.root, "fetched"), "utf8").trim().split("\n").map((u) => u.split("/").pop()!);
+
+// A new Mac: its openssl is LibreSSL and its ssh-keygen can check the same key's signature in ssh's form.
 describe("a machine whose ssh-keygen checks the release", () => {
 	const itSsh = it.skipIf(homebrewOpenssl || !hasSsh);
-	const signed = (): { f: Fixture; script: string } => {
-		const f = fixture();
-		writeMirror(f, "rightnow-linux-x64", f.bytes);
-		return { f, script: signSums(f) };
-	};
 	const onMac = (f: Fixture, script: string, extra = {}) => runHttpsInstall(f, {}, { libressl: true, ssh: "real" as const, script, ...extra });
-	const fetched = (f: Fixture): string[] => readFileSync(path.join(f.root, "fetched"), "utf8").trim().split("\n").map((u) => u.split("/").pop()!);
 
 	itSsh("installs, with the signature checked and nothing asked of the person", () => {
 		const { f, script } = signed();
@@ -424,11 +458,115 @@ describe("a machine whose ssh-keygen checks the release", () => {
 
 	itSsh("an ssh-keygen that says yes to everything is not trusted", () => {
 		const { f, script } = signed();
-		const result = onMac(f, script, { ssh: "agrees" as const });
+		const result = onMac(f, script, { ssh: "agrees" as const, without: noPython });
 		expect(result.status, output(result)).toBe(1);
 		expect(output(result)).toContain("The release signature cannot be checked here");
 		expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
 	});
+});
+
+describe("a machine whose Python checks the release", () => {
+	const python = Bun.which("python3") ?? Bun.which("python") ?? Bun.which("python2") ?? Bun.which("/usr/libexec/platform-python");
+	const itPython = it.skipIf(!python);
+	const onPython = (f: Fixture, script: string, env = {}, official = false) => runHttpsInstall(f, env, { script, official, without: noNativeChecker, before: ["uname() { echo Linux; }"] });
+	const stub = (f: Fixture, name: string, body: string) => {
+		mkdirSync(path.join(f.root, "stub"), { recursive: true });
+		writeFileSync(path.join(f.root, "stub", name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+	};
+	const before = ["uname() { echo Linux; }", 'PATH="$PWD/stub:$PATH"'];
+
+	itPython("installs with a raw or wrapped base64 signature, even beside a local hashlib and a hostile PYTHONPATH", () => {
+		for (const official of [true, false]) {
+			const { f, script } = signed();
+			if (official) {
+				writeFileSync(path.join(f.mirror, "latest"), floor + "\n");
+			} else {
+				const file = path.join(f.mirror, "SHA256SUMS.sig");
+				const text = readFileSync(file).toString("base64");
+				writeFileSync(file, text.slice(0, 64) + "\r\n" + text.slice(64) + "\r\n");
+			}
+			const home = path.join(f.root, "home");
+			for (const dir of [f.root, home]) {
+				writeFileSync(path.join(dir, "hashlib.py"), "open(__file__ + '.loaded', 'w').close()\nraise RuntimeError('local module')\n");
+			}
+			const result = onPython(f, script, {
+				PYTHONPATH: shellPath(home), PYTHONHOME: shellPath(home), PYTHONSTARTUP: shellPath(path.join(home, "hashlib.py")),
+			}, official);
+			expect(result.status, output(result)).toBe(0);
+			expect(output(result)).toMatch(/^ {2}[+\u2713] Signature verified$/mu);
+			expect(output(result)).toContain(`RightNow ${floor} is installed. Its signature was checked.`);
+			expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+			expect(fetched(f)).toContain("SHA256SUMS.sig");
+			expect(fetched(f)).not.toContain("SHA256SUMS.sshsig");
+			for (const dir of [f.root, home]) expect(existsSync(path.join(dir, "hashlib.py.loaded"))).toBe(false);
+		}
+	}, 60_000);
+
+	itPython("refuses a changed list, changed signature, another key and signatures of 63 or 65 bytes", () => {
+		for (const fault of ["list", "signature", "other key", "short", "long"] as const) {
+			const { f, script } = signed();
+			const sums = path.join(f.mirror, "SHA256SUMS"), file = sums + ".sig";
+			const sig = readFileSync(file);
+			switch (fault) {
+				case "list": writeFileSync(sums, readFileSync(sums, "utf8") + "\n"); break;
+				case "signature": sig[0] = sig[0]! ^ 1; writeFileSync(file, sig); break;
+				case "other key": writeFileSync(file, cryptoSign(null, readFileSync(sums), generateKeyPairSync("ed25519").privateKey)); break;
+				case "short": writeFileSync(file, sig.subarray(0, 63)); break;
+				case "long": writeFileSync(file, Buffer.concat([sig, Buffer.alloc(1)])); break;
+			}
+			const result = onPython(f, script);
+			expect(result.status, `${fault}: ${output(result)}`).toBe(1);
+			expect(output(result), fault).toContain(fault === "short" || fault === "long"
+				? "SHA256SUMS.sig is not an Ed25519 signature" : "SIGNATURE VERIFICATION FAILED on SHA256SUMS");
+			expect(readdirSync(f.install)).toEqual([]);
+		}
+	}, 60_000);
+
+	itPython("a good word with exit 1, a silent exit 0 and extra output all fail at the probe or at verification", () => {
+		const real = `${quote(shellPath(python!))} "$@"`;
+		for (const probe of [true, false]) for (const reply of [`${real}; exit 1`, `exec ${real} >/dev/null`, `${real} && printf '\\n'`]) {
+			const { f, script } = signed();
+			const requests = path.join(f.root, "fetched");
+			// Always let Python report its own supported flags. In the second
+			// case also let the real probe through before altering the answer.
+			const forward = probe ? "" : `[ -f ${quote(shellPath(requests))} ] || exec ${real}\n`;
+			stub(f, "python3", `case " $* " in *" -c "*) exec ${real} ;; esac\n${forward}${reply}`);
+			const result = runHttpsInstall(f, {}, {
+				script, before: [...before, "dnf() { return 1; }"],
+				without: [...noNativeChecker, ...noPython.slice(1)],
+			});
+			expect(result.status, output(result)).toBe(1);
+			if (probe) {
+				expect(output(result)).toContain("dnf install python3");
+				expect(existsSync(requests)).toBe(false);
+			} else expect(output(result)).toContain("SIGNATURE VERIFICATION FAILED on SHA256SUMS");
+			expect(readdirSync(f.install)).toEqual([]);
+		}
+	}, 60_000);
+
+	itPython("a Mac never starts Python, whose stand-in there may open a window of Apple's", () => {
+		const { f, script } = signed();
+		const tried = path.join(f.root, "tried");
+		stub(f, "python3", `echo python3 >>${quote(shellPath(tried))}\nexec ${quote(shellPath(python!))} "$@"`);
+		const result = runHttpsInstall(f, {}, { script, before: ["uname() { echo Darwin; }", 'PATH="$PWD/stub:$PATH"'], without: noNativeChecker });
+		expect(result.status, output(result)).toBe(1);
+		expect(output(result)).toContain("brew install openssl@3");
+		expect(existsSync(tried)).toBe(false);
+	});
+
+	itPython("OpenSSL takes precedence, and only a failed Python probe can give way to the next interpreter", () => {
+		for (const openssl of hasEd25519 ? [true, false] : [false]) {
+			const { f, script } = signed();
+			const tried = path.join(f.root, "tried");
+			stub(f, "python3", `echo python3 >>${quote(shellPath(tried))}\nexit 1`);
+			stub(f, "python", `echo python >>${quote(shellPath(tried))}\nexec ${quote(shellPath(python!))} "$@"`);
+			const result = runHttpsInstall(f, {}, { script, before, without: openssl ? ["ssh-keygen"] : noNativeChecker });
+			expect(result.status, output(result)).toBe(0);
+			expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+			if (openssl) expect(existsSync(tried)).toBe(false);
+			else expect(readFileSync(tried, "utf8")).toMatch(/^(python3\n)+(python\n)+$/u);
+		}
+	}, 60_000);
 });
 
 // With an openssl that can verify, an HTTPS mirror is held to the release rule.
@@ -1108,39 +1246,98 @@ printf 'rightnow ${floor}\\n'
 # ${OURS}
 if [ "\${1:-}" = connect ]; then
   [ -z "\${BUN_OPTIONS+x}\${BUN_BE_BUN+x}\${RIGHTNOW_INSTALL_COPY+x}" ] || exit 8
-  printf 'CONNECT %s\\n' "$0"; exit 7
+  printf '%s\\000' "$@" >"$HOME/connect-args"
+  printf 'CONNECT %s\\n' "$0"
+  [ -t 0 ] && IFS= read -r reply && [ "$reply" = here ] || exit 9
+  exit 7
 fi
 printf 'rightnow ${version}\\n'
 `);
 		return { f, script: signSums(f), env: pathEnv(f, usual), other, ours: shellPath(path.join(f.root, "home/.local/share/rightnow-cli/bin/rightnow")) };
 	};
+	it("refuses unknown words, actions and malformed connect options before downloading", () => {
+		const f = fixture();
+		const refused = (args: string[], why: string) => {
+			const r = runInstall(shippedScript, f, args);
+			expect(r.status, output(r)).toBe(1);
+			expect(output(r).trim(), JSON.stringify(args)).toBe("rightnow install: " + why);
+			expect(readdirSync(f.install)).toEqual([]);
+		};
+		refused(["--", "--connect", "private-value"], "Use -- only after --connect.");
+		refused(["--install-dir", "--"], "--install-dir needs a path.");
+		refused(["--connect", "--unknown=private-value", "--"], "unknown option: --unknown\n  Run with --help to see what this accepts.");
+		const tail = ["--connect", "--"];
+		const only = "--connect takes only: --hours, --until, --between, --weekend, --model, --fetch-model, --revision, --disk-gb, --gpus, --ask-each.";
+		for (const option of ["--stop", "--go", "--not-now", "--remove-python", "--force", "--agreed", "--status", "--watch", "--show"]) {
+			const why = option + " can't be handed on here. Run rightnow connect " + option + " yourself.";
+			refused([...tail, option], why);
+			refused([...tail, "--model", "private-value", option + "=private-value"], why);
+		}
+		for (const word of ["--json", "--future=private-value", "--HOURS", "--hours --until", "--", "--yes", "-y", "private-value", "Y", " \tYeS\n"]) {
+			refused([...tail, "--ask-each", word], only);
+		}
+		for (const words of [["--hours"], ["--hours="], ["--hours", ""], ["--hours", "--stop"], ["--hours", "--model=private-value"]]) {
+			refused([...tail, ...words], "--hours needs a value.");
+		}
+		refused([...tail, "--hours=4", "--hours", "8"], "Give --hours only once.");
+		refused([...tail, "--ask-each", "--hours=4", "--ask-each"], "Give --ask-each only once.");
+		refused([...tail, "--ask-each=private-value"], "--ask-each takes no value.");
+		refused([...tail, "--ask-each="], "--ask-each takes no value.");
+		refused([...tail, "--model", "private-value", "another-value"], only);
+		for (const word of ["Y", "yes", " \tYeS\n"]) {
+			refused([...tail, "--model", word], "--model can't take an answer here.");
+			refused([...tail, "--model=" + word], "--model can't take an answer here.");
+		}
+	}, 30_000);
 	for (const ci of [true, false]) itSigns(`--connect with ${ci ? "CI" : "no terminal and no agent"} ends with directions and never starts connect`, () => {
 		const { f, script, env } = connectInstall();
-		const r = runInstall(script, f, ["--version", floor, "--connect"], { ...env, ...(ci && { CI: "true" }) }, "", "");
+		const tail = ci ? ["--", "--model=private-value", "--hours=4", "--until", "noon", "--between=18:00-08:00", "--weekend", "same",
+			"--fetch-model", "org/name", "--revision=one", "--disk-gb", "8", "--gpus=0,1", "--ask-each"] : [];
+		const r = runInstall(script, f, ["--version", floor, "--connect", ...tail], { ...env, ...(ci && { CI: "true" }) }, "", "");
 		expect(r.status, output(r)).toBe(0);
 		expect(output(r)).toContain("Downloading rightnow-linux-x64, 0 s so far.");
 		expect(output(r)).toContain("Nothing was offered.");
 		expect(output(r)).toContain("~/.local/share/rightnow-cli/bin/rightnow connect");
-		expect(output(r)).not.toMatch(/CONNECT |THE OTHER ONE|Next, type|Signing in|about a minute/);
+		expect(output(r)).not.toMatch(/CONNECT |THE OTHER ONE|Next, type|Signing in|about a minute|private-value/);
 		expect(readdirSync(path.join(f.root, "temp"))).toEqual([]);
 	});
-	it.skipIf(process.platform === "win32" || !hasEd25519)("--connect runs the checked file from its own folder at a terminal, even behind another rightnow", async () => {
-		for (const mode of ["person", "CI", "wrong version"]) {
+	itPosix("--connect keeps each argument and the keyboard for the checked file, even through a pipe behind another rightnow", async () => {
+		for (const mode of ["person", "pipe", "CI", "wrong version"]) {
 			const { f, script, env, other, ours } = connectInstall(mode === "wrong version" ? "0.0.1" : floor);
-			let screen = "";
-			const child = Bun.spawn([shell, script, "--target", "linux-x64", "--base-url", "file://" + encodeURI(f.mirror), "--version", floor, "--connect"], {
+			const words = [
+				"--hours", "4", "--until=noon", "--between", "18:00-08:00", "--weekend=same", "--ask-each",
+				"--model", "private folder's \"copy\" $(touch dollar-ran) `touch tick-ran` $HOME * ;",
+				"--fetch-model=--stop=still-data", "--revision", "one\ttwo\r\x1b\\x1B\x7f\u009b\u202e\u200b\u2066\n", "--disk-gb=8", "--gpus", "0,1",
+			];
+			const shown = "'--hours' '4' '--until=noon' '--between' '18:00-08:00' '--weekend=same' '--ask-each'" +
+				" '--model' 'private folder'\\''s \"copy\" $(touch dollar-ran) `touch tick-ran` $HOME * ;'" +
+				" '--fetch-model=--stop=still-data' '--revision' 'one\\x09two\\x0D\\x1B\\\\x1B\\x7F\\x9B\\xE2\\x80\\xAE\\xE2\\x80\\x8B\\xE2\\x81\\xA6\\x0A' '--disk-gb=8' '--gpus' '0,1'";
+			const pipe = path.join(f.root, "pipe.sh");
+			writeFileSync(pipe, `cat ${quote(script)} | sh -s -- "$@"\n`);
+			const args = ["--target", "linux-x64", "--base-url", "file://" + encodeURI(f.mirror), "--version", floor, "--connect"];
+			if (mode === "pipe") args.push("--", ...words);
+			let screen = "", answered = false;
+			const child = Bun.spawn([shell, mode === "pipe" ? pipe : script, ...args], {
 				cwd: f.root, env: { ...cleanedEnv(f.root), ...env, TERM: "xterm", NO_COLOR: "1", BUN_BE_BUN: "1",
 					BUN_OPTIONS: "--preload ./absent.ts", RIGHTNOW_INSTALL_COPY: "stale", ...(mode === "CI" && { CI: "true" }) },
-				terminal: { cols: 200, rows: 40, data: (_, d) => { screen += new TextDecoder().decode(d); } },
+				terminal: { cols: 200, rows: 40, data: (t, d) => {
+					screen += new TextDecoder().decode(d);
+					if (!answered && screen.includes("CONNECT ")) { answered = true; t.write("here\n"); }
+				} },
 			});
 			const status = await child.exited;
 			child.terminal?.close();
-			expect(screen).not.toMatch(/THE OTHER ONE|Next, type/);
+			expect(screen).not.toMatch(/THE OTHER ONE|Next, type|Write it\?/);
+			for (const name of ["dollar-ran", "tick-ran"]) expect(existsSync(path.join(f.root, name))).toBe(false);
 			expect(readFileSync(other, "utf8")).toBe("#!/bin/sh\necho THE OTHER ONE\n");
-			if (mode === "person") {
+			const received = path.join(f.root, "home/connect-args");
+			if (mode === "person" || mode === "pipe") {
 				expect(status, screen).toBe(7);
-				expect(screen).toContain(`CONNECT ${ours}`);
+				const running = "  Running  ~/.local/share/rightnow-cli/bin/rightnow connect" + (mode === "pipe" ? " " + shown : "");
+				expect(screen.replaceAll("\r\n", "\n")).toContain(`${running}\nCONNECT ${ours}`);
+				expect(readFileSync(received, "utf8").split("\0")).toEqual(["connect", ...(mode === "pipe" ? words : []), ""]);
 			} else {
+				expect(existsSync(received)).toBe(false);
 				expect(screen).not.toContain("CONNECT ");
 				if (mode === "CI") expect(status, screen).toBe(0);
 				else expect(status, screen).not.toBe(0);
@@ -1706,7 +1903,7 @@ describe("a download that does not arrive says why", () => {
 
 	itNoVerifier("a full temporary folder is named before a missing package, because the check proves itself on small files", () => {
 		const f = withProgram();
-		const run = (free: number) => failed(runHttpsInstall(f, {}, { libressl: true, before: ["uname() { echo Linux; }", df(free)] }));
+		const run = (free: number) => failed(runHttpsInstall(f, {}, { libressl: true, without: noPython, before: ["uname() { echo Linux; }", df(free)] }));
 		expect(run(0)).toContain(`rightnow install: not enough free space in ${printedPath(path.join(f.root, "temp"))}\n  It has 0 MB free and RightNow needs 1 MB there. Nothing has been installed.\n`);
 		expect(run(500)).toContain("The release signature cannot be checked here: no openssl here can verify Ed25519");
 		untouched(f);

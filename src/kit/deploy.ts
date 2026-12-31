@@ -229,10 +229,18 @@ function onGpuMachine(id: string, gpu: string | undefined, noSend: boolean, expe
 /** kit_os's sentence: deploy's steps run on the Linux machine with the GPUs, and nowhere else. It is said of the command: no kit is known yet. */
 const LINUX_ONLY = "rightnow deploy runs only on Linux, on the machine with the GPUs.";
 
-/** The kit can also go there from this computer: as one file, or as the folder where this system keeps a file's run permission. The pull itself says which. */
-const carryWords = (id: string, expectKit: string | undefined, noSend: boolean): string => {
-  const line = (path: string[]) => nextLine(nextStep(path, { name: "id", value: id }, path[1] === "pull" ? { "expect-kit": expectKit, ...(noSend ? { "no-send": true } : { post: true }) } : {}), true);
-  return ` The kit can also go there from this computer. As one file, for a computer without internet: ${line(["kit", "pack"])}. Or as a folder: ${line(["kit", "pull"])}. Its answer says whether that folder can be copied there.`;
+const packLine = (kit: string) => nextLine(nextStep(["kit", "pack"], { name: "kit", value: kit }), true);
+
+/** Packing by run downloads again. Only pull can keep a GPU, a kit and the original file checks. */
+const carryWords = (id: string, gpu: string | undefined, expectKit: string | undefined, noSend: boolean, mcp: boolean): string => {
+  const pull = nextStep(["kit", "pull"], { name: "id", value: id }, { dir: mcp ? "KIT_HOME" : undefined, gpu, "expect-kit": expectKit, ...reporting(noSend) });
+  const a = pull.arguments, line = nextLine(pull, true);
+  if (mcp || gpu || expectKit || a.workspace || a["workspace-id"] || a["expect-files"]) {
+    // The other machine's shell line ends here. A local MCP download needs the approved absolute folder.
+    const here = mcp ? "From this machine, ask before downloading and packing. Use the approved absolute folder for KIT_HOME" : "To download the selected kit here";
+    return ` ${here}: ${line}. For a computer without internet, replace KIT_DIR with the exact folder from that download (data.kit_dir): ${packLine("KIT_DIR")}.`;
+  }
+  return ` The kit can also go there from this computer. As one file, for a computer without internet: ${packLine(id)}. Or as a folder: ${line}. Its answer says whether that folder can be copied there.`;
 };
 
 /**
@@ -434,6 +442,9 @@ function keptVerify(verified: Record<string, unknown>, fits: Record<string, unkn
   return { program, note, server, posted: verified.posted === true, missing, latest, unconfirmed, reached, ok: counts.ok, why: counts.why };
 }
 
+/** Only the local driver check can return the exact command before opening the kit. */
+class LocalGpuUnread extends CliError {}
+
 /** `rightnow deploy`: every step it takes reads the kit, and the kit's files are hashed once for all of them (kitOpensOnce). */
 export function deploy(o: Parameters<typeof deployOnce>[0], steps = REAL, system = REAL_SYSTEM): Promise<Result> {
   const keepHere = o.resumeKit !== undefined || o.post !== true || kitKeySet(process.env);
@@ -443,6 +454,7 @@ export function deploy(o: Parameters<typeof deployOnce>[0], steps = REAL, system
     // and local commands share the same machine cache across profiles.
     return profile ? withProfile(undefined, () => deployOnce(o, steps, system, profile)) : deployOnce(o, steps, system);
   }).catch((e: unknown) => {
+    if (e instanceof LocalGpuUnread) throw e; // A poll still carries its original --resume-kit.
     // A status read never offers a download, new measurement or an unguarded deployment retry.
     if (o.resumeKit !== undefined && e instanceof CliError) {
       throw new CliError(e.code, e.message, e.exit,
@@ -518,14 +530,21 @@ async function deployOnce(o: { id: string; expectKit?: string; backgroundWarm?: 
   if (o.stop === true) return stopKit({ id: o.id, kitDir: dir, io: o.io, instance: o.stopInstance }, system);
   // The same deploy, as typed on the Linux machine with the GPUs: its own default folder, and the GPU type when given.
   const there = () => online(() => onGpuMachine(o.id, o.gpu, noSend, o.expectKit));
-  const carry = () => online(() => carryWords(o.id, o.expectKit, noSend));
+  const carry = (folder?: string) => folder
+    ? ` From this machine, pack this checked folder for offline use only with permission: ${packLine(folder)}.`
+    : online(() => carryWords(o.id, o.gpu, o.expectKit, noSend, o.io.entry === "mcp"));
   // Off Linux nothing is pulled: the kit can never run here, so exit 8 ends an agent's loop at once, with the way there.
   requireLinux(null, system.platform, LINUX_ONLY, onLinuxHint(there(), "Nothing was downloaded.") + carry());
-  // Linux with no GPU driver's device file: the same dead end caught before anything is downloaded. This is where
-  // servesKits() sends a run whose kit is clearing (remote.ts pullNext), so the refusal carries the way there.
-  if (system.platform === "linux" && system.gpuPresent !== undefined && !system.gpuPresent()) {
-    throw new CliError("gpu_unread", "This Linux machine has no GPU a kit runs on.", "machine",
-      onLinuxHint(there(), "Nothing was downloaded. This machine has no NVIDIA or AMD GPU."));
+  if (system.platform === "linux" && system.gpuPresent !== undefined && !await system.gpuPresent()) {
+    // This retry stays on the same machine. Keep its selections, never a start or idle-GPU approval.
+    const here = online(() => nextStep(["deploy"], { name: "id", value: o.id }, {
+      ...reporting(noSend), dir: o.dir, model: o.model, gpu: o.gpu, "expect-kit": o.expectKit, on: o.on,
+      "background-warm": o.backgroundWarm || undefined, start: o.start || undefined, port: o.port, "resume-kit": o.resumeKit,
+    }));
+    const action = polling ? "repeat this status check." : o.start || o.backgroundWarm || !noSend
+      ? "review this command. It needs fresh approval." : "run this command again.";
+    throw new LocalGpuUnread("no_gpu", "The GPU could not be read on this computer.", "machine",
+      `Nothing was downloaded. Run rightnow doctor to check the driver and device access. Once it reads the GPU, ${action}\n${nextLine(here, true)}`);
   }
   const log: { step: string; result: StepResult }[] = [];
   let kitDir = dir;
@@ -698,7 +717,7 @@ async function deployOnce(o: { id: string; expectKit?: string; backgroundWarm?: 
     [...stepLines(log, pulled, checked, verify, sends), ...head, ...(nextText ? [`Next: ${nextText}`] : [])].join("\n");
   // A kit that can never run here ends the loop with exit 8: running the same line again changes nothing.
   const fitsHere = record(checked.fits);
-  if (checked.runs_here === false) throw new CliError("kit_os", LINUX_ONLY, "machine", onLinuxHint(there(), "Nothing was started.") + carry());
+  if (checked.runs_here === false) throw new CliError("kit_os", LINUX_ONLY, "machine", onLinuxHint(there(), "Nothing was started.") + carry(checkedDir));
   if (fitsHere.gpu === "false" || fitsHere.engine === "false") {
     throw online(() => doesNotFit(checked, fitsHere, { id: o.id, kitDir, same: nextLine(next[0]!, true), again: next[0]! }, { run: o.id, kit_dir: kitDir, steps: log }));
   }
@@ -1204,7 +1223,7 @@ export const DEPLOY_ID = "For a first download, use the full run ID with a serve
 
 export const DEPLOY_COMMAND: Command = {
   words: ["deploy"],
-  summary: "Download and check a run's kit on this machine. Follow next for verification, then serving or use in your own code. For data.kit_kind step, run kit verify only with approval. A person here can also approve a first look in this terminal. This occupies the GPU for minutes. Older kits warm and verify in the background. Private kits verify first. It sends no measurement and no error report unless you add --post. Exit 8 is this machine: kit_os, kit_does_not_fit, needs_free_gpu or gpu_unread. Only the person frees GPUs. Exit 3 with data.state not_verified means verification did not pass. An older kit starts only with --start --yes in your own shell. It leaves your server running. If data.switch requires all GPUs, stop that server yourself first. RightNow does not host kits. --on rightnow is refused.",
+  summary: "Download and check a run's kit on this machine. Follow next for verification, then serving or use in your own code. For data.kit_kind step, run kit verify only with approval. A person here can also approve a first look in this terminal. This occupies the GPU for minutes. Older kits warm and verify in the background. Private kits verify first. It sends no measurement and no error report unless you add --post. Exit 8 means kit_os, no_gpu, kit_does_not_fit, needs_free_gpu or gpu_unread. Only the person frees GPUs. Exit 3 with data.state not_verified means verification did not pass. An older kit starts only with --start --yes in your own shell. It leaves your server running. If data.switch requires all GPUs, stop that server yourself first. RightNow does not host kits. --on rightnow is refused.",
   params: [
     { name: "id", type: "string", positional: true, required: true, description: DEPLOY_ID },
     { name: "dir", type: "string", description: "Where the kit lives (default ~/rightnow/RUN)." },
@@ -1245,7 +1264,7 @@ export const DEPLOY_COMMAND: Command = {
       start: bool(p, "start"), yes: bool(p, "yes"), stop: bool(p, "stop"), stopInstance: str(p, "stop-instance"), port: num(p, "port", 1024, 65535), allowUnread: bool(p, ALLOW_UNREAD_PARAM.name), post: bool(p, "post"), noSend: bool(p, "no-send") });
     // A run without a kit has none on another machine either. A kit that the line names is there, so nothing is read for it.
     return asked.catch(async (e: unknown) => {
-      if (!(e instanceof CliError) || (e.code !== "kit_os" && e.code !== "gpu_unread") || bool(p, "stop") || p.flags.has("resume-kit") || p.flags.has("expect-kit")) throw e;
+      if (!(e instanceof CliError) || (e.code !== "kit_os" && e.code !== "no_gpu" && e.code !== "gpu_unread") || bool(p, "stop") || p.flags.has("resume-kit") || p.flags.has("expect-kit")) throw e;
       throw await (await import("../remote.ts")).noKitAnywhere(e, id, io);
     });
   }, 1),

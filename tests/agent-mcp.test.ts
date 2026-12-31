@@ -1050,7 +1050,7 @@ test("Start and owner waits surface once without exposing a link or model", () =
   send({ ...wait, action: "start_run" });
   send({ ...wait, action: "pay" });
   expect(events).toEqual([
-    { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: "handle", progress: 0, message: "Waiting for you to press Start on the Start page." } },
+    { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: "handle", progress: 0, message: "Waiting for the Start page to report the result." } },
     { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: "handle", progress: 1, message: "Waiting for the owner to review the run page." } },
   ]);
   expect(progressOf({ ...wait, action: "other" })).toBeNull();
