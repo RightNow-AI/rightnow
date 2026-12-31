@@ -93,6 +93,7 @@ function currentExpiry(value: unknown, now: number): boolean {
 }
 
 /** When the page was opened: a moment that has been. Who opened it is not said, and nothing here asks. */
+export const PAGE_OPENED = "The page was opened. No Start has reached RightNow yet.";
 function openedAt(value: unknown, now: number): string | null {
   return typeof value === "string" && value.length === 20 && utcTime(value) && Date.parse(value) <= now + CLOCK_SKEW_MS ? value : null;
 }
@@ -139,6 +140,12 @@ export type StartRead = { state: "started"; id: string }
   | { state: "pending"; until: string; paying?: true; opening?: Opening; opened?: string; poll_after_s?: number }
   | { state: "ended"; why?: EndedWhy; works_for?: string; update?: OwnUpdate; no?: No }
   | { state: "unknown" };
+/** Only a read of the private reference can add an opening time to a repeat Check. */
+export function pendingPage(read: Extract<StartRead, { state: "pending" }>): Pending {
+  return { state: "pending", expires_utc: read.until, ...(read.opened && { opened_at: read.opened }),
+    ...(read.opening ?? (read.paying ? { waiting_for: "payment" as const } : {})) };
+}
+
 /** Their own computer is there and works for another run of this workspace. That it is not connected would be untrue. */
 export const WORKS_SAY = "Your computer is working on another run.";
 /** Why a press ended without a run, in the closed words of RightNow. Another word makes the answer unknown. */

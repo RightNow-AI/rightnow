@@ -30,9 +30,18 @@ let last: Seen & { from: string } | null = null;
 /** A name in quotes: one that could end them, or that moves the cursor, is not said. */
 const NAME = /^[^"\p{C}\p{Zl}\p{Zp}]{1,60}$/u;
 /** How a list calls its GPUs, in the members of RightNow's own answer, for a later command that asks nobody. A maker's word that says nothing stays such a word. */
-function namesIn({ gpus, suppliedVendors, ownCards, ownBoards, ownStarts, anyOwnCard, startsNow, lendOne }: Catalog): GpuNames {
+function namesIn({ gpus, suppliedVendors, ownCards, ownBoards, boardKinds, ownStarts, anyOwnCard, startsNow, lendOne }: Catalog): GpuNames {
   const rows = gpus.map(({ kind, vendor, counts, places, memory_gb }) => ({ kind, ...(vendor !== null && { vendor }), counts, ...(places && { places }), ...(memory_gb !== undefined && { memory_gb }) }));
-  const chip = (card: string): string => ownBoards?.get(card) ?? card, cards = ownStarts?.map(({ card, counts }) => ({ chip: chip(card), ...(counts && { own_counts: counts }) })) ?? (ownCards && [...ownCards].map(card => ({ chip: chip(card) })));
+  const mapped = new Map<string, { maker: string; kind: string } | null>();
+  for (const { card, maker, kind } of boardKinds ?? []) {
+    const was = mapped.get(card);
+    mapped.set(card, was === undefined || (was !== null && was.maker === maker && was.kind === kind) ? { maker, kind } : null);
+  }
+  const chip = (card: string) => {
+    const exact = mapped.get(card);
+    return { chip: ownBoards?.get(card) ?? card, ...(exact && { gpu_kind: exact.kind, ...(exact.maker && { maker: exact.maker }) }) };
+  };
+  const cards = ownStarts?.map(({ card, counts }) => ({ ...chip(card), ...(counts && { own_counts: counts }) })) ?? (ownCards && [...ownCards].map(chip));
   return { gpus: [...rows, ...(suppliedVendors ?? []).filter(claim => !rows.some(row => row.kind === claim.kind && row.vendor === claim.vendor)).map(({ kind, vendor }) => ({ kind, vendor: vendor ?? "?" }))], ...(cards && { own_cards: cards }), ...(anyOwnCard && { any_own_card: anyOwnCard }), ...startsNow, ...(lendOne && { lend_one: lendOne }) };
 }
 export const rememberList = (list: Catalog, at = Date.now(), workspace?: string): Catalog => (

@@ -1,7 +1,7 @@
 import { marks } from "../core/style.ts";
 import { commandLine, fitHint } from "../core/output.ts";
 import { IN_WINDOWS, macToday, nameOf, systemWord } from "../own/able.ts";
-import { DISK_GUIDE, driverNotice, generalGpuAdvice, gpuToolName, onMacChip, ROOT_CHECK } from "./doctor.ts";
+import { DISK_GUIDE, driverNotice, generalGpuAdvice, gpuToolName, migNotice, onMacChip, ROOT_CHECK } from "./doctor.ts";
 import { LANGUAGES } from "./gpu-languages.ts";
 import { checkNote, fixWords, shownAs } from "./ready.ts";
 import { checkedName, gpuName, namesHere, version } from "./report.ts";
@@ -65,7 +65,7 @@ function cardLines(cards: Card[]) {
       c.program_count === null ? "" : c.program_count + (c.program_count === 1 ? " program" : " programs"),
       c.screen ? "screen attached" : "", c.free_bytes === null ? "free memory not known" : size(c.free_bytes, true) + " free",
       c.guest ? "virtual function" : "", c.virtual_functions ? c.virtual_functions + " virtual functions" : "",
-      c.partitions ? c.partitions + " partitions" : c.partition_mode,
+      c.partitions ? c.partitions + (c.partitions === 1 ? " MIG slice" : " MIG slices") : c.partition_mode,
     ].filter(Boolean).join(", "));
     show(c => [
       c.link.width !== null || c.link.gt_s !== null ? "Link x" + (c.link.width ?? "?") + " at " + (c.link.gt_s ?? "?") + " GT/s" : many ? "Link not known" : "",
@@ -127,10 +127,12 @@ function sharedCard(c: Card, names: string[]) {
 export function setupData(look: LocalSetup, next?: string) {
   const { setup: s } = look, { memory, cgroup, service, model } = s;
   const names = namesHere(), cards = deviceMemory(s.accelerators).map(c => sharedCard(c, names));
+  const slices = migNotice(s.accelerators);
   const host = checkedSpace(memory.total_bytes, memory.available_bytes), limit = checkedSpace(memory.limit_bytes, memory.free_bytes);
   const group = checkedSpace(cgroup.memory_bytes, cgroup.remaining_bytes);
   const data = {
     privacy: s.privacy, timed_out: s.timed_out, readings_complete: s.readings_complete, devices_read: s.devices_read,
+    ...(slices && { gpu_says: slices }),
     processors: { ...s.processors, effective: s.processors.effective === cgroup.cpu_quota ? rate(cgroup.cpu_quota) : s.processors.effective },
     memory: { total_bytes: memoryBytes(host.total_bytes), available_bytes: memoryBytes(host.free_bytes),
       limit_bytes: memoryBytes(limit.total_bytes), free_bytes: memoryBytes(limit.free_bytes) },
@@ -171,6 +173,8 @@ export function setupText(look: LocalSetup, intro = "", counts = "", next = setu
     ...(!cards.length ? ["Accelerators " + (s.devices_read ? "none listed" : unknown)] : cardLines(cards)),
   ];
   if (cards.length) {
+    const slices = migNotice(cards);
+    if (slices) lines.push(slices);
     const test = !generalGpuAdvice(machine) && LANGUAGES.some(row => row.on.includes(machine.os))
       && cards.some(c => c.reachable !== false && c.driver_loaded !== false);
     lines.push(test ? "Seen, not tried: rightnow gpu-test runs a small test on it." : "Seen, not tried.");

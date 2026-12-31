@@ -18,7 +18,7 @@ export function noGainReturns(word: unknown): string[] {
 export const MOST_FIXED = "Most of the charge is the fixed amount for your GPU, which is charged once GPU work has started.";
 
 /** The same for a company's run on its own GPUs, in the run page's own words. */
-export const MOST_FIXED_THEIRS = "Most of this is the fixed amount per GPU. The rest is for the work done.";
+export const MOST_FIXED_THEIRS = "Most of this is the fixed amount per GPU. It applied when our first version was made available to your machine. The rest is for the work done.";
 
 /** What was charged for. It names the run and no part of it: the fixed amount is most of some charges. `stopped`: its buyer pressed Stop run. */
 export const chargedFor = (stopped: boolean): string => (stopped ? "for this run up to the stop" : "for this run");

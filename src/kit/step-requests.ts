@@ -6,7 +6,7 @@ import { pathArg } from "../core/files.ts";
 import { fmt, nextLine, nextStep, type Next, type Result } from "../core/output.ts";
 import { marks, rows as styleRows } from "../core/style.ts";
 import { uniqueNames } from "./contract.ts";
-import type { StepKit } from "./local.ts";
+import { SPEED_WARNING, type StepKit } from "./local.ts";
 import { gradeWords } from "./step.ts";
 import { cleanEnd, ORIGINAL_ONLY, OWN_RESULT as KEPT, keepMismatch, recordedCall, ownSha, silentSays, startCheck, UNKNOWN, unread, WORDS, type CheckOptions, type StepAnswer } from "./step-check.ts";
 import { machineAt, type StepMachine } from "./step-report.ts";
@@ -229,7 +229,7 @@ export function readOwn(text: string, own: string, grade: string, form: Requests
 }
 
 /** What is kept of such a check on this machine: counts, and no name, no single example and no place. */
-export interface OwnKept { word: string; seconds: number; examples: number; judges: number; different: number; counts: Record<State, number>; speed: OwnSpeed | null; table: boolean; ended_ms: number }
+export interface OwnKept { speed_warning?: "gpu_unread"; word: string; seconds: number; examples: number; judges: number; different: number; counts: Record<State, number>; speed: OwnSpeed | null; table: boolean; ended_ms: number }
 export interface OwnRun extends OwnKept { numbers?: Partial<Record<State, number[]>>; table_at?: { path: string; rows: number; names: boolean } | null; table_failed?: boolean; names?: boolean; hidden?: number }
 
 function keep(work: string, own: string, k: OwnKept): void {
@@ -248,7 +248,7 @@ export function keptOwn(kit: StepKit, work: string): OwnKept | null {
     if (o.schema !== KEPT_SCHEMA || o.manifest_sha256 !== ownSha(kit) || !(knownWord(o.word) || o.word === "unknown") || typeof o.table !== "boolean" || ![o.seconds, o.examples, o.judges, o.different, o.ended_ms].every(v => n(v)) || !STATES.every(s => n(o.counts[s], 10_000))) return null;
     const s = o.speed;
     if (s !== null && (![s.kit_s, s.original_s].every(t => typeof t === "number" && t > 0) || !count(s.at_once, 4096) || typeof s.sure !== "boolean" || (s.beside !== "best_settings" && s.beside !== "as_it_is"))) return null;
-    return { word: o.word, seconds: o.seconds, examples: o.examples, judges: o.judges, different: o.different, counts: Object.fromEntries(STATES.map(k => [k, o.counts[k]])) as Record<State, number>, speed: s, table: o.table, ended_ms: o.ended_ms };
+    return { word: o.word, seconds: o.seconds, examples: o.examples, judges: o.judges, different: o.different, counts: Object.fromEntries(STATES.map(k => [k, o.counts[k]])) as Record<State, number>, speed: s, ...(o.speed_warning === "gpu_unread" && { speed_warning: o.speed_warning }), table: o.table, ended_ms: o.ended_ms };
   } catch { return null; }
 }
 
@@ -315,7 +315,7 @@ export function ownTime(kit: StepKit, x: Pick<Examples, "form" | "examples">) {
 }
 
 /** Compare the kit with the original on the person's examples, and keep the counts alone. */
-export async function runOwn(kit: StepKit, model: string, x: Examples, o: Omit<CheckOptions, "beside" | "look">, w: { table: string | null; names: boolean; on: StepMachine }): Promise<OwnRun> {
+export async function runOwn(kit: StepKit, model: string, x: Examples, o: Omit<CheckOptions, "beside" | "look">, w: { table: string | null; names: boolean; on: StepMachine; warning?: "gpu_unread" }): Promise<OwnRun> {
   const own = ownSha(kit), n = x.examples.length;
   return (await startCheck(kit, model, { ...o, more: [...(o.more ?? []), "--requests", x.folder] }, {
     name: "step-requests-answer.json", words: [], ...ownTime(kit, x), own: { most: answerMost(n) },
@@ -327,7 +327,7 @@ export async function runOwn(kit: StepKit, model: string, x: Examples, o: Omit<C
       const numbers: Partial<Record<State, number[]>> = {}, counts = Object.fromEntries(STATES.map(s => [s, 0])) as Record<State, number>;
       a.rows.forEach(([s], i) => { counts[s]++; if (s !== "inside" && s !== "not_asked" && (numbers[s] ??= []).length < MOST_NUMBERS) numbers[s]!.push(i + 1); });
       const wanted = w.table !== null && a.rows.length > 0, written = wanted && writeTable(w.table!, tableText(a.rows, w.names ? x.examples : null));
-      const k: OwnKept = { word: a.word, seconds: a.seconds, examples: n, judges: x.form.judges, different: a.different, counts, speed: a.speed, table: written, ended_ms: Date.now() };
+      const k: OwnKept = { word: a.word, seconds: a.seconds, examples: n, judges: x.form.judges, different: a.different, counts, speed: a.speed, ...(w.warning && { speed_warning: w.warning }), table: written, ended_ms: Date.now() };
       keep(work, own, k);
       return { ...k, numbers, hidden: x.hidden, names: w.names, table_at: written ? { path: w.table!, rows: a.rows.length, names: w.names } : null, table_failed: w.table !== null && !written };
     },
@@ -372,10 +372,13 @@ function soFar(kit: StepKit, r: OwnRun): { head: string; says: string; rows: [st
 
 /** The counts as data, for this result and for a later one that only names them. */
 export function ownData(kit: StepKit, r: OwnRun) {
-  const c = r.counts, [verdict, meant] = meaning(r.word), says = r.word === "kernel_silent" ? silentOf(r) : meant, times = r.speed && Number(share(r.speed.original_s / r.speed.kit_s)), many = c.inside + c.outside, own = c.handed_on > 0;
+  const c = r.counts, [verdict, meant] = meaning(r.word), says = r.word === "kernel_silent" ? silentOf(r) : meant, many = c.inside + c.outside, own = c.handed_on > 0;
+  const speed = verdict === "passed" && r.speed ? { ...r.speed, sure: r.speed.sure && !r.speed_warning } : null;
   return { verdict, reason: r.word, says: verdict === "passed" && own ? `the kit's answers to ${fmt(many)} of your ${fmt(r.examples)} examples held its rule` : verdict === "too_few" ? soFar(kit, r).says : says, examples: r.examples, compared: many, different: r.different, inside: c.inside, outside: c.outside, unreadable: c.unreadable, original_failed: c.original_failed, kit_failed: c.kit_failed, not_asked: c.not_asked, handed_on: c.handed_on, judges: r.judges,
     ...(r.numbers && { outside_numbers: r.numbers.outside ?? [], unreadable_numbers: r.numbers.unreadable ?? [], original_failed_numbers: r.numbers.original_failed ?? [], kit_failed_numbers: r.numbers.kit_failed ?? [], handed_on_numbers: r.numbers.handed_on ?? [] }),
-    rule: gradeWords(kit.step.answers.grade), speed: verdict === "passed" && r.speed ? { ...r.speed, times, says: `${speedSays(r.speed).join(", ")}${own ? `, for the ${fmt(many)} that the kit answers itself` : ""}` } : null };
+    rule: gradeWords(kit.step.answers.grade), ...(speed && r.speed_warning && { speed_warning: r.speed_warning }),
+    speed: speed && { ...speed, times: Number(share(speed.original_s / speed.kit_s)),
+      says: `${speedSays(speed).join(", ")}${own ? `, for the ${fmt(many)} that the kit answers itself` : ""}${r.speed_warning ? ". " + SPEED_WARNING : ""}` } };
 }
 
 /** A row whose words fit beside its label in a usual window: what is longer goes on below. */
@@ -386,7 +389,7 @@ function fold([label, text]: [string, string]): [string, string][] {
 }
 /** What a person and an agent read of it. `check`: what the kit's own check said here, beside which this stands. */
 export function ownResult(kit: StepKit, r: OwnRun, from: { source: "fresh" | "saved"; work: string; model: string | null; check: StepAnswer | null; checkPassed: boolean; checkNext: Next; took: (s: number) => string }): Result {
-  const { verdict, reason, says, ...counts } = ownData(kit, r), on = machineAt(from.work, OWN_ON), c = r.counts, all = fmt(r.examples), many = fmt(counts.compared), handed = c.handed_on;
+  const { verdict, reason, says, speed_warning, ...counts } = ownData(kit, r), on = machineAt(from.work, OWN_ON), c = r.counts, all = fmt(r.examples), many = fmt(counts.compared), handed = c.handed_on;
   const line = requestsNext(kit.dir, from.model), good = verdict === "passed";
   /** A count, and the first of its examples by number. */
   const told = (label: string, what: string, state: State): [string, string] => {
@@ -417,7 +420,7 @@ export function ownResult(kit: StepKit, r: OwnRun, from: { source: "fresh" | "sa
     ...(counts.compared ? [told("answers", `${fmt(c.inside)} inside the rule, ${fmt(c.outside)} outside`, "outside")] : []),
     ["the rule", counts.rule],
     ...(good && c.outside ? [["", "It is about the answers together, and together they held it"]] as [string, string][] : []),
-    ...(counts.speed ? [["speed", speedSays(r.speed!)[0]], ["", `${speedSays(r.speed!)[1]}, for ${handed ? `the ${many} compared` : "these examples"} alone`]] as [string, string][] : []),
+    ...(counts.speed ? [["speed", speedSays(counts.speed)[0]], ["", `${speedSays(counts.speed)[1]}, for ${handed ? `the ${many} compared` : "these examples"} alone`], ...(speed_warning ? [["", SPEED_WARNING]] : [])] as [string, string][] : []),
     ["table", r.table_at ? r.table_at.path : r.table_failed ? c.inside + c.outside + c.unreadable + c.original_failed + c.kit_failed + c.not_asked + handed ? "not written: its place is taken or cannot be written" : "not written: there is nothing to put into it" : r.table ? "written where --table said" : "none. --table FILE.csv writes one, with a line for each example"],
     ...(r.table_at ? [["", r.table_at.names ? "With the names of your examples" : "By number, in the order of their names. --table-names adds those"]] as [string, string][] : []),
     ["the kit's check", from.check === null ? "not run here yet" : from.checkPassed ? "passed here too" : "has not passed here"],
@@ -427,7 +430,7 @@ export function ownResult(kit: StepKit, r: OwnRun, from: { source: "fresh" | "sa
   ];
   return {
     command: "kit verify",
-    data: { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, verification_source: from.source, verdict, reason, says, requests: counts,
+    data: { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, verification_source: from.source, verdict, reason, says, requests: counts, ...(speed_warning && { speed_warning }),
       table: r.table_at ?? null, ...(r.table && !r.table_at && { table_written: true }), ...(r.table_failed && { table_failed: true }),
       kit_check: from.check === null ? null : { verdict: from.check.verdict, reason: from.check.word, passed: from.checkPassed }, measured_on: on, seconds: r.seconds, posted: false, next_step: step },
     text: [`${good ? marks().done : verdict === "failed" ? marks().failed : marks().going} Kit ${kit.manifest.kit_id}: ${head}`, ...styleRows(pairs.flatMap(p => p[1] === r.table_at?.path ? [p] : fold(p))), ...(few ? [] : step.split(/(?<=\.) (?=[A-Z])/)), ...next.map(l => `Next: ${nextLine(l)}`)].join("\n"),

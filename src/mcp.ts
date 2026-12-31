@@ -14,9 +14,9 @@ import { exactDecimal, meantOption, parse, type Parsed } from "./core/args.ts";
 import { CliError, describeUnexpected, usage } from "./core/errors.ts";
 import { ERRORS, isErrorCode } from "./core/codes.ts";
 import type { RunOnly } from "./core/run-only.ts";
-import { barePage, forOrder, lostStart } from "./core/human.ts";
+import { barePage, forOrder, lostStart, typedInCode } from "./core/human.ts";
 import { kitLastStart, lastStartWords, addLastStart } from "./core/last-start.ts";
-import { START_MOST, beforeStartOf, errorBody, NEWS_TOLD, nextLine, resultBody, showFirstOverMcp, STILL_WAITING, type AfterPress, type AgentEvent, type Io, type Next } from "./core/output.ts";
+import { START_MOST, beforeStartOf, errorBody, guardLongStart, NEWS_TOLD, nextLine, resultBody, showFirstOverMcp, STILL_WAITING, type AfterPress, type AgentEvent, type Io, type Next } from "./core/output.ts";
 import { NOT_ANSWERED, saysWhenSlow } from "./core/slow.ts";
 import { VERSION } from "./core/version.ts";
 import { checkPreview, COMPARISON_FLAGS, previewGoalHint, previewParams, selectedRunStatus } from "./remote.ts";
@@ -223,12 +223,12 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   },
   rightnow_doctor: {
     dependentRequired: { "kit-dir": ["for"] },
-    description: "Ask first. Local unless network is set. See data.setup for devices, limits and disks. With a model see data.for.",
+    description: "Ask first. Local unless network is set. See data.setup and, for a local model check, data.for.",
     params: {
-      for: "Model ID. Local only.",
+      for: "Model ID.",
       "kit-dir": "Ask first. Absolute folder to check disk space.",
       report: "For their review only. Sends nothing.",
-      network: "Alone, probe addresses. No machine details.",
+      network: "Probe addresses. With a model, ask Hugging Face. No machine details.",
     },
   },
   rightnow_gpu_test: {
@@ -275,10 +275,10 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
     },
   },
   rightnow_kit_pack: {
-    description: "Ask first. Pack signed kit for offline use, with CLI if signed download succeeds. Show data.bring. Unpack and check with data.unpack_line. No sign-in, key or computer name.",
+    description: "Ask first. Pack signed kit for offline use, with CLI if available. Show data.bring and data.next_step. Match SHA256 before unpacking. No sign-in, key or computer name.",
     params: {
       ...SCOPE,
-      kit: "Run ID (downloads kit) or data.kit_dir.",
+      kit: "Exact data.kit_dir. Run ID downloads again.",
       out: "New absolute path. Default beside kit.",
       arch: "Target CPU if unspecified (default x64).",
     },
@@ -570,11 +570,12 @@ const OPENING = [
   "Ask before reading files or calling a service, prepare and sign-in aside. Show exactly what would leave the machine and where it would go.",
   "Never send prompts, answers, source, weights, keys, host names or local paths to RightNow. A check never authorizes an order.",
   "Get explicit permission for the download and GPU use. Ask separately before sharing a report. Nothing is shared without post:true. Set it only with that permission.",
-  'First send needs post in data.if_yes. Use "report-sha256" set to the data.sha256 the person approved.',
+  'Use "report-sha256" set to the data.sha256 the person approved.',
   "Kit keys only pull kits of paid runs, never post or read runs.",
   READ_STEP,
   "Keep the same workspace, run ID and verified kit folder or stop. Never repeat an order to recover a wait.",
   "Stop on copy_unconfirmed or verify_not_run. No Send or Serve.",
+  "First send needs data.share for a step kit or post in data.if_yes for an older kit.",
   MAKES,
 ].join(" ");
 
@@ -620,7 +621,7 @@ const REFERENCE = [
   `A new run starts with rightnow_prepare. These separate steps are for a standalone check or an existing run. For a model check, preview and send rightnow_check before any sign-in, and sign in only when its answer asks for it: the yes to data.ask covers that sign-in. For anything else that needs a sign-in, call rightnow_whoami first within the requested task. Keep data.workspace.id and data.workspace.slug. Stop on a workspace mismatch. Reuse the matching sign-in. ${CHECK_ACCESS} Use the catalog only for needed details and with permission. Never request more access to read it. On access errors, stop unless error.code is signed_out and human.action is sign_in. Use plain rightnow_login and include workspace when known. Only the owner authorizes a new sign-in. After login, data.workspace of its answer is the one to confirm. Keep start-only:true when supplied. Never request more access for browser review. A generated Start wait only reads status. Use plain login for status after sign-out, then confirm the run ID. Never retry a failed or interrupted Start wait.`,
   "Stop if a chosen revision is missing.",
   "Before reading or signing in, read the next part. For a chosen commit and its wait read The Start page.",
-  "With data.waiting_for opening, payment arrived. Follow data.next_step and keep waiting with the same read. Never search for a run, pay or press again. With data.ended_why follow data.next_step. Otherwise, if the wait ends without an ID, only for data.start_state pending, use the returned read once. Then ask once if you may list the runs, and read rightnow_runs. Exactly one run for this model and these GPUs made after the Start page was shown: tell the person its exact run ID and read it, unless they object. Ask for the ID only with a no, or when none or more than one fits.",
+  "With data.waiting_for opening, payment arrived. Follow data.next_step and keep waiting with the same read. Never search for a run, pay or press again. With data.ended_why follow data.next_step. With data.start_pending, data.start_state pending or data.opened_at, use only the original page and its wait. Never resend the link or ask for an ID. Otherwise, if the wait ends without an ID, ask once if you may list the runs, and read rightnow_runs. Exactly one run for this model and these GPUs made after the Start page was shown: tell the person its exact run ID and read it, unless they object. Ask for the ID only with a no, or when none or more than one fits.",
   ), part("What to ask before reading and signing in",
   READ_CONSENT, LOGIN_DISPLAY, LOGIN_WAIT,
   "For a check or an existing run use plain rightnow_login with the original workspace only when signed out. Confirm the original data.workspace.id and data.workspace.slug with rightnow_whoami before resuming that run. Never repeat an order to recover a wait.",
@@ -654,19 +655,19 @@ const REFERENCE = [
   ), part("The kit, with one call",
   "Once the kit is ready on the computer with the GPUs, " + KIT_CONSENT + " " + SERVICE_CONSENT,
   ), part("Checking the kit on the GPU computer",
-  "Only after the kit decision call rightnow_deploy {id, expect-kit:KIT_ID, workspace-id:WORKSPACE_ID} for local verification. Only with an ordinary sign-in and explicit approval to send, use rightnow_deploy {id, expect-kit:KIT_ID, post:true}. While data.state is verifying, wait data.poll_after_s seconds before each status read. Use only the returned next arguments, including resume-kit, dir, model, any gpu and no-send unchanged. A running verification keeps its reporting choice: no-send is the default and changes nothing. data.verification_started_now tells whether this call began the measurement. data.post is the original reporting choice, never confirmation of receipt. The poll changes neither. Only data.posted:true confirms receipt. If the poll stops, do not retry the initial deploy. When data.state is needs_model, repeat the initial call with model (the weights' folder). At ready, keep data.lines private. Confirm what is serving if data.started is present. With data.use or data.words the kit has no server and no port: show those lines for the person's own program. Otherwise stop if the port or start line is missing. Only after a typed yes to starting that kit on that port, show just that line. Never repeat deploy to find a port. A combined stop and rollback needs separate decisions to stop the kit and start stock. For any other end explain why it stopped. When data.switch is true, the kit needs every GPU here: data.lines names stop_serving first (the person stops what serves there, never you), then start_kit. On error.code needs_free_gpu (fewer free GPUs than the kit needs) show the person its free_gpus human block: what serves on those GPUs is theirs to stop. Call rightnow_deploy again only once they say it is stopped, never in a loop. It never starts serving: the person starts the kit in their own terminal. The whole journey is in rightnow_guide, one step at a time with rightnow_guide {step:N}.",
+  "Only after the kit decision call rightnow_deploy {id, expect-kit:KIT_ID, workspace-id:WORKSPACE_ID} for local verification. Only for an older kit with an ordinary sign-in and explicit approval to send, use rightnow_deploy {id, expect-kit:KIT_ID, post:true}. While data.state is verifying, wait data.poll_after_s seconds before each status read. Use only the returned next arguments, including resume-kit, dir, model, any gpu and no-send unchanged. A running verification keeps its reporting choice: no-send is the default and changes nothing. data.verification_started_now tells whether this call began the measurement. data.post is the original reporting choice, never confirmation of receipt. The poll changes neither. Only data.posted:true confirms receipt. If the poll stops, do not retry the initial deploy. When data.state is needs_model, repeat the initial call with model (the weights' folder). At ready, keep data.lines private. Confirm what is serving if data.started is present. With data.use or data.words the kit has no server and no port: show those lines for the person's own program. Otherwise stop if the port or start line is missing. Only after a typed yes to starting that kit on that port, show just that line. Never repeat deploy to find a port. A combined stop and rollback needs separate decisions to stop the kit and start stock. For any other end explain why it stopped. When data.switch is true, the kit needs every GPU here: data.lines names stop_serving first (the person stops what serves there, never you), then start_kit. On error.code needs_free_gpu (fewer free GPUs than the kit needs) show the person its free_gpus human block: what serves on those GPUs is theirs to stop. Call rightnow_deploy again only once they say it is stopped, never in a loop. It never starts serving: the person starts the kit in their own terminal. The whole journey is in rightnow_guide, one step at a time with rightnow_guide {step:N}.",
   ), part("A trace",
   `A trace is optional. It is a local summary of the traffic. It stays on this machine, and no run reads it. Make one only with the person's yes: rightnow_trace_import from a log they name, or rightnow_trace_metrics, which reads the engine's /metrics twice to generate synthetic rows. When a file is ready, check data.fields for source, arrivals and counts. For estimated log counts set counts to estimated. A stored zero can mean that the cache count was unknown. rightnow_trace_record needs their client pointed at it, which only the person does. A window that may fill a ${MCP_CALL_WAIT_S} s call, including up to 10 s for outstanding recorded replies, returns at once with data.state watching or recording. Call the same tool with the same arguments again while it reads so, until data.file names the trace. Review the summary with rightnow_trace_check and a sample with rightnow_trace_show. Both give the same data.sha256 for the same trace. The average uses the saved rows, and stream flags can be defaults. A trace holds numbers and a few fixed words (timings, token counts, the kind of serving engine), never a prompt or an output. rightnow_runs lists the runs.`,
   ), part("The kit, step by step",
   "For separate kit steps, apply the same choice to download, GPU use and sharing. Use rightnow_kit_pull {id, dir, expect-kit:KIT_ID, workspace-id:WORKSPACE_ID} for a checked download. Use the workspace ID from the original sign-in. Stop on a mismatch. Keep the exact data.kit_dir for every step, never its parent or a wildcard. After the pull, call rightnow_kit_check. If data.verify_blocked is present, stop. For cli_outdated, keep the kit and any saved result. Ask before updating the CLI, then check the same folder with a compatible version. If data.fits.engine is the string 'false', stop before warming, verifying or serving. Show data.order.engine and data.order.engine_version. Never guess an installation source. Check the same folders again with the matching build. Follow next for rightnow_kit_warm only when kit_check says warm is true, then rightnow_kit_verify and show the person the numbers. With data.private_model, call rightnow_kit_verify first: its next names rightnow_kit_warm once it passed, then rightnow_kit_serve. rightnow_kit_pull downloads a finished kit and checks it, and installs nothing. It takes no model. For a cluster without internet, mirror the image of rightnow_kit_manifest first. In rightnow_kit_check, model names the folder. The string data.model_matches compares its name with the revision. A matching GPU and engine do not confirm the weights, answers or speed. rightnow_kit_warm, rightnow_kit_verify, rightnow_kit_serve and rightnow_update need model, the absolute folder with the weights. Without it they take RIGHTNOW_MODEL_DIR, then MODEL, and rightnow_kit_check looks in the Hugging Face cache too. Keep the same model folder for a stock command. A step kit can give rollback instructions without it.",
   ), part("Warming and verifying",
   "rightnow_kit_warm and rightnow_kit_verify run the kit's own programs on this machine's GPU: require kit approval for both steps. A warm step can take minutes. Ask before warming and verifying a public kit in the background after disconnect. Only with approval set background-warm:true on the initial rightnow_deploy or a rightnow_update check. Follow the returned read-only poll. Never repeat deploy or update to check progress. " + SESSION_WARM[0] + "A finished warm-up describes that attempt only. It grants no permission to verify or serve. " + SESSION_WARM[1] + "A private kit warms only after its own verify passed. If your host cancels a foreground warm, it stops and the same call starts it over. If your host drops the call without a cancel, the warm runs on here, and the same call is refused (call_running) until it ends. Before starting a long warm, choose one approved route. A fresh shell command can start work again. Preserve the exact folders and any GPU selection. Use --post on deploy and update only when reporting was approved. If a call was interrupted, check the original work before doing anything else. rightnow_kit_verify starts the engine twice. How long it takes is data.verify_s of rightnow_kit_check, up to data.verify_most_s where that stands (null there: or much longer). Where verify_s is null the kit names no length, so say none. Over MCP it starts in the background and returns at once. Then call rightnow_kit_verify {dir, model, last:true} every minute or so: data.state is running while it runs, with data.seconds and data.phase. Once it ends, the same call returns the numbers, or the error that ended it. If last:true finds no saved result, confirm the original machine, system account, cache and kit copy. For status in a shell use rightnow kit verify KIT_DIR --model MODEL_DIR --last --json. Only a new check uses --detach.",
-  "A rightnow_kit_verify call sends nothing unless post is true. Include model on every last:true call. For a running check, data.post_unrecorded true means the reporting choice is unknown. Otherwise data.post true means reporting was requested for this kit ID. False means no request was recorded. Neither confirms receipt or authorizes a resend. Once the check ends, last:true reads a saved result. It takes no new measurements. Stop on copy_unconfirmed or verify_not_run. With a kit key, skip Send and report recovery. Otherwise offer a first Send only if next names the same kit, model and report with post true. Show the person data.body first. Never resend automatically on post_unconfirmed. A run read cannot confirm a report. After any retry_after_s wait, review the saved check again. Only if post_recovery is review_required and the person approves one retry, add \"retry-report\":true to the approved Send. Keep the workspace, run, folders and digest. The CLI requires the original key and identical bytes. A conflict stops recovery. Only with explicit permission to send this report to this run use rightnow_kit_verify {dir, model, workspace:SLUG, \"workspace-id\":WORKSPACE_ID, last:true, post:true, \"report-sha256\":data.sha256}. Never substitute a new digest. Use the same verified kit folder and model directory every time.",
+  "A rightnow_kit_verify call sends nothing unless post is true. Include model on every last:true call. For a running check, data.post_unrecorded true means the reporting choice is unknown. Otherwise data.post true means reporting was requested for this kit ID. False means no request was recorded. Neither confirms receipt or authorizes a resend. Once the check ends, last:true reads a saved result. It takes no new measurements. Stop on copy_unconfirmed or verify_not_run. With a kit key, skip Send and report recovery. For a step kit require data.share from the saved whole test (last:true, whole:true). Never use retry-report for it. For an older kit require post true in data.if_yes for a first Send. Match the kit, model and report. Show the person data.body first. Never resend automatically on post_unconfirmed. A run read cannot confirm a report. After any retry_after_s wait, review the saved check again. Only if post_recovery is review_required and the person approves one retry, add \"retry-report\":true to the approved Send. Keep the workspace, run, folders and digest. The CLI requires the original key and identical bytes. A conflict stops recovery. Only with explicit permission to send this report to this run use rightnow_kit_verify {dir, model, workspace:SLUG, \"workspace-id\":WORKSPACE_ID, last:true, post:true, \"report-sha256\":data.sha256}. Never substitute a new digest. Use the same verified kit folder and model directory every time.",
   ), part("Serving the verified kit",
   "rightnow_kit_serve and rightnow_kit_rollback run nothing here. Rollback restores no kit and stops no service. If rollback returns no data.line, show data.next_step and let the person return to their original setup. Never invent a command. When present, data.line is for the person's own process manager. An optimized kit serves only after its own verify passed on that model folder: until then data.verify_needed says why, and the person's start of the line refuses (start_refused). Give only data.line: an optimized kit has no engine line, and after the double dash its engine takes only a host and a port. Offer the serve line only when the latest rightnow_kit_verify result lists rightnow_kit_serve in next. Otherwise show the person why it did not pass (data.priced.missing, data.verdict, data.program.verdict, data.serve_withheld). Keep the exact verified kit folder. Serve and rollback stay on that kit after an update. With a kit key, skip every rightnow_update call, including checks and rollback. Otherwise ask separately before rightnow_update takes the run's newest kit. While verifying, check status with rightnow_kit_verify {dir:data.new_kit.dir, model, last:true}. Use the approved model folder. Continuing the update can switch kits.",
   "A tool call cannot choose the GPUs (it cannot set CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES), so one warm or verify runs on them at a time here. On gpu_busy, follow its hint: run the line it gives in a shell, or wait for the step it names to end, or give it to the person. On gpu_unread, ask the person: \"Are these GPUs idle, with no engine or server running on them?\" Only on their clear yes, call the same tool again with allow_unread_gpus true. If they say no or are not sure, stop: nothing was started.",
   ), part("Update and go back",
-  "A rightnow_update check is a read. Include the approved dir and model. Show the current and offered kit IDs. Use data.take unchanged only after approval to download and verify on idle GPUs. If data.prior_check exists, read it with next. A new verification requires data.retry_check and separate approval. Stop if missing or refused. Ask separately before switching. A kit is switched to, forward or back, only after its own verify passed on that model folder: start_refused otherwise, and nothing switches. Ask separately before reporting. Use post:true (in a shell the flag of that name) only when approved. Without it an update sends nothing. A running verification keeps its original choice.",
+  "A rightnow_update check is a read. Include the approved dir and model. Show the current and offered kit IDs. Use data.take unchanged only after approval to download and verify on idle GPUs. If data.prior_check exists, read it with next. A new verification requires data.retry_check and separate approval. Stop if missing or refused. Ask separately before switching. A kit is switched to, forward or back, only after its own verify passed on that model folder: start_refused otherwise, and nothing switches. Ask separately before reporting. Only for an older kit with an ordinary sign-in and explicit approval use post:true. Without it an update sends RightNow no measurement. A running verification keeps its original choice.",
   "Keep data.finish from the original update separate from progress. For rightnow_kit_verify, post_unrecorded means the reporting choice is unknown. Show the completed result. Only after it passes on the intended machine and the person approves switching, use data.finish unchanged. Stop if missing or refused. Never substitute a new update.",
   "Only with an ordinary sign-in, begin an update rollback by inspecting the kit home with rightnow_update {check:true}. When a child folder was inspected, data.home_selection describes the actual home. Ask before restoring the reviewed pair. Use its current.dir as dir, back:true, its previous.kit_id as expect-previous and the previous kit's verified model folder. Stop if either selection is missing or changes. Never repeat an unguarded swap. No running process changes. Check the GPU before Serve: with an unknown GPU only the exact checked optimized selection comes back, and a private kit needs its own pass on that folder. no-verify skips only the fresh check: the warm step can still run.",
   ), part("Waiting",
@@ -679,7 +680,7 @@ export const MCP_PARTS: readonly GuidePart[] = [part("How to read an answer", RE
 /** The same parts whole: the opening and everything after it. */
 export const INSTRUCTIONS = [OPENING, ...MCP_PARTS.map((p, i) => `## ${i + 1}. ${p.title}\n\n${p.text}`)].join("\n\n");
 /** What a host is given as it connects. */
-export const HOST_INSTRUCTIONS = OPENING + " " + HOST_RESULTS + " For help, rightnow_guide with no arguments is the whole way on one page. Read rightnow_guide {step:N} when something is not on it. For what neither names, rightnow_guide {mcp:true} lists how these tools work together in parts: read the one part that covers your next step.";
+export const HOST_INSTRUCTIONS = OPENING + " " + HOST_RESULTS + " For help, rightnow_guide with no arguments is the whole way on one page. Read rightnow_guide {step:N} for details. For tool guidance, use rightnow_guide {mcp:true} and read the part for your next step.";
 
 export function toolName(c: Command): string {
   return "rightnow_" + c.words.join("_").replaceAll("-", "_");
@@ -797,7 +798,8 @@ export function toolBody(body: Record<string, unknown>, shown?: Shown): Record<s
   const c = COMMANDS.filter((x) => x.words.join(" ") === body.command);
   const outside = new Set(Array.isArray(body.untrusted) ? body.untrusted as string[] : []);
   const said = (v: unknown, path: string, tells: boolean): unknown => {
-    if (outside.has(path)) return v;
+    // The unpack and check line runs on the destination computer, never through this host's tools.
+    if (outside.has(path) || (body.command === "kit pack" && path === "data.next_step")) return v;
     if (typeof v === "string") return tells ? callWordsFor(shown, v, ...c) : hostWords(v, shown);
     if (Array.isArray(v)) return v.map((x, i) => said(x, `${path}[${i}]`, tells));
     if (v === null || typeof v !== "object") return v;
@@ -806,30 +808,33 @@ export function toolBody(body: Record<string, unknown>, shown?: Shown): Record<s
       ? x : said(x, `${path}.${k}`, tells && path.startsWith("human") || TELLS.test(k))]));
   };
   const out: Record<string, unknown> = { ...body, ...("data" in body && { data: said(body.data, "data", false) }) };
+  if (Array.isArray(body.next)) out.next = body.next.map(n => typedStep(n, shown));
   if (body.human) {
     out.human = said(body.human, "human", true);
     // The step for after the person's word keeps its line beside the call, and what the person reads first stays as it is.
-    const after = (body.human as { after_they_pressed?: AfterPress }).after_they_pressed;
+    const { action, after_they_pressed: after, say } = body.human as { action?: string; after_they_pressed?: AfterPress; say?: string };
+    const start = action === "start_run";
     if (after) {
       // A tool that the host does not list leaves the line alone, in both places.
       const { command } = after, then: AfterPress = after.tool && lists(after.tool, shown) ? after : { command };
       (out.human as Record<string, unknown>).after_they_pressed = then.tool ? { command, ...typedStep(then, shown) as object } : then;
-      const start = (body.human as { action?: string }).action === "start_run";
       out.show_first = showFirstOverMcp(String(body.show_first), then, start);
-      // A folder's Start can be too long with two copies of the person's message. Keep it whole in show_first.
-      if (start && (body.data as { own_files?: unknown } | undefined)?.own_files && Buffer.byteLength(JSON.stringify(out)) > START_MOST)
-        delete (out.human as Record<string, unknown>).say;
     }
+    // A joint Start has no wait. Like a folder's Start, keep one complete message when two would crowd out the next step.
+    const data = body.data as { own_files?: unknown; runs?: unknown; record_sha256?: unknown } | undefined;
+    const joint = body.command === "optimize" && Array.isArray(data?.runs) && typeof data?.record_sha256 === "string";
+    if (start && (after && data?.own_files || joint) && typeof say === "string" && typeof out.show_first === "string" &&
+      out.show_first.includes(typedInCode(say)) && Buffer.byteLength(JSON.stringify(out)) > START_MOST)
+      delete (out.human as Record<string, unknown>).say;
   }
   const e = body.error as Record<string, unknown> | null | undefined;
   if (e) {
     out.error = { ...e, ...(typeof e.message === "string" && { message: c[0] ? argWords(e.message, c[0], shown) : e.message }),
       ...(typeof e.hint === "string" && { hint: callWordsFor(shown, e.hint, ...c) }), ...("data" in e && { data: said(e.data, "error.data", false) }) };
   }
-  if (Array.isArray(body.next)) out.next = body.next.map(n => typedStep(n, shown));
   // A shell ends such a wait with the number of a failure to reach RightNow. A tool has no exit, so ok true never stands beside one.
   if (body.ok === true && (body.exit_means === STILL_WAITING || body.exit_means === NEWS_TOLD)) out.exit = 0;
-  return out;
+  return guardLongStart(out);
 }
 
 /** What only the person does, as an agent asks for it by a tool's name, and the tool that leads there. */
@@ -1578,7 +1583,7 @@ export function progressOf(e: AgentEvent): Progress | null {
       // One of the two texts of this CLI, by itself, and never what else an event carries.
       const last = kitLastStart(e.last_start), opens = beforeStartOf(e.before_start), before = opens && addLastStart(opens, last);
       const notice = before && before === e.before_start ? before + " " : last ? lastStartWords(last).says + " " : "";
-      if (e.action === "start_run") return { phase: "await_start", progress: 0, total: null, message: notice + "Waiting for you to press Start on the Start page." };
+      if (e.action === "start_run") return { phase: "await_start", progress: 0, total: null, message: notice + "Waiting for the Start page to report the result." };
       if (e.action === "pay") return { phase: "await_owner", progress: 0, total: null, message: notice + "Waiting for the owner to review the run page." };
       return null;
     }
@@ -1760,8 +1765,9 @@ export async function serve(input: AsyncIterable<Uint8Array> = Bun.stdin.stream(
     if (!update && words === null) return msg;
     const { ok, show_first, ...rest } = result.structuredContent;
     const said = words === null ? result.structuredContent : { ok, ...(show_first !== undefined && { show_first }), note: words, ...rest };
-    return { ...(msg as object), result: { ...result, ...(words !== null && { content: [{ type: "text", text: JSON.stringify(said) }] }),
-      structuredContent: update ? { ...said, cli_update: update } : said } } as Json;
+    const structuredContent = guardLongStart(update ? { ...said, cli_update: update } : said);
+    const { cli_update: _update, ...text } = structuredContent;
+    return { ...(msg as object), result: { ...result, content: [{ type: "text", text: JSON.stringify(text) }], structuredContent } } as Json;
   };
 
   /** A tools/call: its answer once it ends (undefined when it was cancelled), or a refusal at once. */

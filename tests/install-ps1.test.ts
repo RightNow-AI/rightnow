@@ -22,7 +22,8 @@ const shippedSh = readFileSync(path.resolve("scripts/install.sh"), "utf8");
 
 // powershell.exe is Windows PowerShell 5.1, the one every Windows 10 and 11 has; pwsh is PowerShell 7 where installed.
 const powershell = process.platform === "win32" ? "powershell.exe" : null;
-const anyPowerShell = powershell ?? (Bun.which("pwsh") ? "pwsh" : null);
+const pwsh = Bun.which("pwsh");
+const anyPowerShell = powershell ?? pwsh;
 const itPs = it.skipIf(anyPowerShell === null);
 const itWin = it.skipIf(powershell === null);
 
@@ -146,7 +147,20 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 
 	const buildExe = (dir: string, line: string) => {
 		const exe = path.join(dir, "fake.exe");
-		const source = `public static class P { public static void Main() { System.Console.WriteLine(${JSON.stringify(line)}); } }`;
+		const source = `using System;
+public static class P {
+    public static int Main(string[] args) {
+        if (args.Length > 0 && args[0] == "connect") {
+            foreach (string name in new[] { "BUN_OPTIONS", "BUN_BE_BUN", "RIGHTNOW_INSTALL_COPY" })
+                if (Environment.GetEnvironmentVariable(name) != null) return 8;
+            System.IO.File.WriteAllText(Environment.GetEnvironmentVariable("RN_TEST_CONNECT"), string.Join("\\0", Environment.GetCommandLineArgs()));
+            Console.WriteLine("CONNECT");
+            return Console.ReadLine() == "here" ? 7 : 9;
+        }
+        Console.WriteLine(${JSON.stringify(line)});
+        return 0;
+    }
+}`;
 		const built = run(powershell!, [
 			"-Command",
 			`Add-Type -TypeDefinition '${source}' -OutputAssembly '${exe}' -OutputType ConsoleApplication`,
@@ -169,7 +183,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			.replace("[Environment]::GetEnvironmentVariable('Path', 'User')", "$env:RN_TEST_USER_PATH")
 			// Nor is it ever written: a file stands in for the key, and nothing is announced.
 			.replace("[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)", () => KEY)
-			.replace("[Environment]::SetEnvironmentVariable('RIGHTNOW_PATH_REFRESH', $null, 'User')", "$null = 'announced'");
+			.replace("[Environment]::SetEnvironmentVariable('RIGHTNOW_PATH_REFRESH', [NullString]::Value, 'User')", "$null = 'announced'");
 		expect(swapped).toContain(fingerprint);
 		expect(swapped).toContain("$env:RN_TEST_USER_PATH");
 		expect(swapped).toContain(KEY);
@@ -848,7 +862,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const usual = path.join(home, ".local", "bin"), own = path.join(home, ".local", "share", "rightnow-cli", "bin");
 		mkdirSync(usual, { recursive: true });
 		return {
-			usual, own, home, key,
+			usual, own, home, key, script, url: m.url,
 			install: (first: string[] = [], env: Record<string, string> = {}) => {
 				const out = spawnSync(powershell!, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-BaseUrl", m.url, "-Version", floor], {
 					encoding: "utf8", windowsHide: true, timeout: 120_000, input: "y\r\n",
@@ -886,12 +900,76 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 	itWin("RIGHTNOW_LOGIN=1 signs in with the very program that was just placed, by its path, also behind another program of that name", () => {
 		const s = unnamed(), ours = path.join(s.own, "rightnow.exe"), typed = `& '${ours.replaceAll("'", "''")}'`;
 		writeFileSync(path.join(s.usual, "rightnow.exe"), "another program");
-		// The stand-in says its one line whatever it is asked: it stands behind the sign-in's own line, so ours ran.
+		// The stand-in prints its version for login, so we know ours ran.
 		const signed = s.install([s.usual], { RIGHTNOW_LOGIN: "1" });
 		expect(signed).toEndWith(`\n  Signing in:  ${typed} login\nrightnow ${floor}\n`);
 		expect(signed).not.toContain("Next, type");
 		for (const not of ["", "0", "true"]) expect(s.install([s.usual], { RIGHTNOW_LOGIN: not })).toEndWith(`\n  Next, type:  ${typed}\n`);
 	}, 120_000);
+
+	const connect = (exe: string, mode: "file" | "block" | "redirected", words?: string[], shown = "") => {
+		const s = unnamed(mode !== "redirected"), other = path.join(s.usual, "rightnow.exe");
+		const received = path.join(s.home, "received"), ran = path.join(s.home, "ran");
+		writeFileSync(other, "another program");
+		// Give the installer a real PowerShell array. No value goes in the command text.
+		const out = spawnSync(exe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", `
+$setup = $env:RN_TEST_SCRIPT
+if ($env:RN_TEST_BLOCK -eq '1') { $setup = [scriptblock]::Create([IO.File]::ReadAllText($setup)) }
+if ($env:RN_TEST_WORDS) {
+    $words = ConvertFrom-Json -InputObject $env:RN_TEST_WORDS
+    & $setup -Connect -ConnectArgs $words
+} else { & $setup -Connect }
+exit $LASTEXITCODE`], {
+			encoding: "utf8", windowsHide: true, timeout: 120_000, input: "here\r\n",
+			env: cleaned({
+				RN_TEST_SCRIPT: s.script, RN_TEST_HOME: s.home, RN_TEST_KEY: s.key, LOCALAPPDATA: s.home,
+				RN_TEST_CONNECT: received, RN_TEST_RAN: ran, RN_TEST_WORDS: words ? JSON.stringify(words) : "", RN_TEST_BLOCK: mode === "block" ? "1" : "0",
+				RIGHTNOW_INSTALL_BASE_URL: s.url, RIGHTNOW_VERSION: floor, RIGHTNOW_LOGIN: "1", [pathKey]: [s.usual, BARE[pathKey]].join(";"),
+				BUN_OPTIONS: "--preload ./absent.ts", BUN_BE_BUN: "1", RIGHTNOW_INSTALL_COPY: "stale",
+			}),
+		});
+		const program = path.join(s.own, "rightnow.exe"), command = `& '${program.replaceAll("'", "''")}' connect`;
+		expect(out.stdout + out.stderr).not.toMatch(/Signing in|Next, type|Write it\?/);
+		if (mode === "redirected") {
+			expect(out.status, out.stdout + out.stderr).toBe(0);
+			expect(screenOf(out)).toContain("Nothing was offered.");
+			expect(screenOf(out)).toEndWith("  " + command + "\n");
+			expect(out.stdout + out.stderr).not.toMatch(/private-value|Running  /);
+			expect(existsSync(received)).toBe(false);
+			return;
+		}
+		expect(out.status, out.stdout + out.stderr).toBe(7);
+		expect(screenOf(out)).toContain(`  Running  ${command}${shown}\nCONNECT\n`);
+		expect(readFileSync(received, "utf8").split("\0")).toEqual([program, "connect", ...(words ?? [])]);
+		expect(existsSync(ran)).toBe(false);
+		expect(readFileSync(other, "utf8")).toBe("another program");
+	};
+
+	itWin("-Connect keeps the keyboard and exit code of the checked file, with and without -ConnectArgs", () => {
+		connect(powershell!, "file");
+		connect(powershell!, "block", [
+			"--hours", "4", "--until=noon", "--between", "18:00-08:00", "--weekend=same", "--ask-each",
+			"--model", "private folder's copy $(New-Item $env:RN_TEST_RAN) `literal` $HOME * ;",
+			"--fetch-model=--stop=still-data", "--revision", "one\ttwo\r\x1b\\x1B\x7f\u009b\u202e\u200b\u2066\n", "--disk-gb=8", "--gpus", "0,1",
+		], " '--hours' '4' '--until=noon' '--between' '18:00-08:00' '--weekend=same' '--ask-each'" +
+			" '--model' 'private folder''s copy $(New-Item $env:RN_TEST_RAN) `literal` $HOME * ;'" +
+			" '--fetch-model=--stop=still-data' '--revision' 'one\\x09two\\x0D\\x1B\\\\x1B\\x7F\\x9B\\x202E\\x200B\\x2066\\x0A' '--disk-gb=8' '--gpus' '0,1'");
+	});
+
+	itWin("-Connect without a console gives directions without starting either command or showing arguments", () => {
+		connect(powershell!, "redirected", ["--model=private-value"]);
+	});
+
+	it.skipIf(!powershell || !pwsh)("PowerShell 7 keeps each argument, including quotes in Windows and Standard modes", () => {
+		const passing = run(pwsh!, ["-Command", "$PSNativeCommandArgumentPassing"]);
+		expect(passing.status, passing.stderr).toBe(0);
+		const modern = ["Windows", "Standard"].includes(passing.stdout.trim());
+		const model = modern ? 'private "copy"' : "private copy";
+		connect(pwsh!, "file", ["--model=" + model, "--hours=4", "--until", "noon", "--between=18:00-08:00", "--weekend", "same",
+			"--fetch-model", "org/name", "--revision=one", "--disk-gb", "8", "--gpus=0,1", "--ask-each"],
+			` '--model=${model}' '--hours=4' '--until' 'noon' '--between=18:00-08:00' '--weekend' 'same'` +
+			" '--fetch-model' 'org/name' '--revision=one' '--disk-gb' '8' '--gpus=0,1' '--ask-each'");
+	});
 
 	itWin("ours in the usual folder is updated there, and beside a folder of that name it goes into its own", () => {
 		const s = unnamed(), exe = path.join(s.usual, "rightnow.exe");
@@ -1236,6 +1314,86 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 	});
 });
 
+describe("options the installers can hand on to connect", () => {
+	const allowed = ["hours", "until", "between", "weekend", "model", "fetch-model", "revision", "disk-gb", "gpus", "ask-each"];
+	const refused = ["stop", "go", "not-now", "remove-python", "force", "agreed", "status", "watch", "show"];
+
+	it("classifies every connect option in the catalog and allows only --ask-each without a value", () => {
+		type Param = { name: string; type: string; positional: boolean };
+		const catalog = JSON.parse(readFileSync("docs/commands.json", "utf8")) as { commands: { name: string; params: Param[] }[] };
+		const options = catalog.commands.find((command) => command.name === "connect")!.params.filter((p) => !p.positional);
+		expect(options.map((p) => p.name).sort()).toEqual([...allowed, ...refused].sort());
+		expect(options.filter((p) => allowed.includes(p.name) && p.type === "boolean").map((p) => p.name)).toEqual(["ask-each"]);
+	});
+
+	it("uses the same ten options in both installers", () => {
+		const sh = /connect_options='([^']+)'/u.exec(shippedSh)![1]!.split(" ");
+		const ps = /\$connectOptions = '([^']+)'/u.exec(shipped)![1]!.split(" ");
+		expect(sh).toEqual(allowed.map((name) => "--" + name));
+		expect(ps).toEqual(sh);
+	});
+
+	const reject = (words: string[], why: string, opts: { noConnect?: boolean; legacy?: boolean } = {}) => {
+		const root = scratch(), bin = path.join(root, "bin");
+		const out = run(opts.legacy ? pwsh! : anyPowerShell!, ["-Command", `
+if ($env:RN_TEST_LEGACY -eq '1') { $PSNativeCommandArgumentPassing = 'Legacy' }
+# In Windows PowerShell 5.1 the reader gives the whole list as one object. An assignment takes it apart.
+$words = ConvertFrom-Json -InputObject $env:RN_TEST_WORDS
+$options = @{ ConnectArgs = [string[]]$words }
+if ($env:RN_TEST_CONNECT -eq '1') { $options.Connect = $true }
+& $env:RN_TEST_SCRIPT @options
+exit $LASTEXITCODE`], {
+			RN_TEST_SCRIPT: path.resolve("scripts/install.ps1"), RN_TEST_WORDS: JSON.stringify(words),
+			RN_TEST_CONNECT: opts.noConnect ? "0" : "1", RN_TEST_LEGACY: opts.legacy ? "1" : "0",
+			RIGHTNOW_INSTALL_BASE_URL: `file:///${root.replaceAll("\\", "/")}/none`, RIGHTNOW_INSTALL_DIR: bin,
+		});
+		expect(out.status, out.stdout + out.stderr).toBe(2);
+		expect((out.stdout + out.stderr).trim(), JSON.stringify(words)).toBe("rightnow install: " + why);
+		expect(existsSync(bin)).toBe(false);
+	};
+
+	itPs("refuses other connect actions by name without showing their values", () => {
+		for (const name of refused) {
+			const option = "--" + name;
+			const why = option + " can't be handed on here. Run rightnow connect " + option + " yourself.";
+			reject([option], why);
+			reject(["--model", "private-value", option + "=private-value"], why);
+		}
+	});
+
+	itPs("refuses unknown words, missing values, duplicates and answers before installation", () => {
+		reject(["--model=private-value"], "Use -ConnectArgs only with -Connect.", { noConnect: true });
+		const only = "--connect takes only: --" + allowed.join(", --") + ".";
+		for (const word of ["--json", "--future=private-value", "--HOURS", "--hours --until", "--", "--yes", "-y", "private-value", "Y", " \tYeS\n"]) {
+			reject(["--ask-each", word], only);
+		}
+		for (const words of [["--hours"], ["--hours="], ["--hours", "--stop"], ["--hours", "--model=private-value"]]) {
+			reject(words, "--hours needs a value.");
+		}
+		reject(["--hours=4", "--hours", "8"], "Give --hours only once.");
+		reject(["--ask-each", "--hours=4", "--ask-each"], "Give --ask-each only once.");
+		reject(["--ask-each=private-value"], "--ask-each takes no value.");
+		reject(["--ask-each="], "--ask-each takes no value.");
+		reject(["--model", "private-value", "another-value"], only);
+		for (const word of ["Y", "yes", " \tYeS\n"]) {
+			reject(["--model", word], "--model can't take an answer here.");
+			reject(["--model=" + word], "--model can't take an answer here.");
+		}
+	});
+
+	itWin("Windows PowerShell 5.1 refuses arguments it would change before installing", () => {
+		for (const word of ['private "copy"', "", "a folder\\", "--%"]) {
+			reject(["--model", word], "PowerShell cannot pass one of these arguments unchanged.");
+		}
+	});
+
+	it.skipIf(!pwsh)("PowerShell 7 in Legacy mode also refuses quotes and empty arguments", () => {
+		for (const word of ['private "copy"', ""]) {
+			reject(["--model", word], "PowerShell cannot pass one of these arguments unchanged.", { legacy: true });
+		}
+	});
+});
+
 describe("test-pinned installer, refusals before any download (Windows PowerShell 5.1)", () => {
 	itWin("refuses a folder named rightnow.exe in the install folder and leaves it and its files alone", () => {
 		const root = scratch();
@@ -1254,7 +1412,8 @@ describe("test-pinned installer, refusals before any download (Windows PowerShel
 		const bin = path.join(root, "bin");
 		const out = run(powershell!, ["-File", path.resolve("scripts/install.ps1"), "-Verison", "0.1.1", "-InstallDir", bin]);
 		expect(out.status).toBe(2);
-		expect(out.stdout).toContain("unknown option -Verison 0.1.1. The options are -Version, -InstallDir, -BaseUrl and -AddToPath.");
+		expect(out.stdout).toContain("unknown option -Verison. The options are -Version, -InstallDir, -BaseUrl, -AddToPath, -Login, -Connect and -ConnectArgs.");
+		expect(out.stdout + out.stderr).not.toContain("0.1.1");
 		expect(existsSync(bin)).toBe(false);
 	});
 

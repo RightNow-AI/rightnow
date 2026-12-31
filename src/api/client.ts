@@ -107,6 +107,10 @@ export interface Call {
    * it, so a call the host cancelled during a pause never sends its request again.
    */
   beforeSend?: () => void;
+  /** Simulate a disconnected link for this attempt, including a read's usual retries. */
+  offline?: () => boolean;
+  /** Once per HTTP response, including tries hidden by an automatic retry. No headers or body. */
+  received?: (status: number, retryAfterS: number | null) => void;
   /** Bound automatic retries without ever cancelling a write that already went out. A look (a request without a key of its
    * own) is given no more than this time either. The remaining time is in milliseconds on the caller's monotonic clock. */
   retryWindow?: { left?: () => number; signal?: AbortSignal; response?: (status: 429 | 503) => void };
@@ -1672,6 +1676,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     const left = watch.until - watch.tick();
     if (left > 0) throw askedToWait(watch.status, secondsLeft(left));
   }
+  if (c.offline?.()) return notReached("offline", false);
   try {
     // verbose false on every request rightnow sends: BUN_CONFIG_VERBOSE_FETCH in the person's shell would otherwise print
     // it whole on stderr (with curl, the bearer token and a body's refresh token or device code), where an agent's
@@ -1683,6 +1688,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
   }
   // The wait asked for: a whole number of seconds the CLI parsed and bounded itself, never the server's text.
   const asked = retryAfterS(res.headers.get("Retry-After"), watch ? Number.MAX_SAFE_INTEGER : RETRY_MOST_S);
+  c.received?.(res.status, asked);
   const s = asked ?? 2 ** attempt;
   // Respect the complete server pause. A suspended laptop can wake well after
   // that pause, so check the caller's window again before reusing the key.

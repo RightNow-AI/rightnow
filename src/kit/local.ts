@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { closeSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { processStarted } from "../auth/winsec.ts";
+import { endTreeOnWindows } from "../core/child.ts";
 import { besideRenewal } from "../renew.ts";
 import { upgradeAdvice } from "../api/client.ts";
 import { CliError, forRun, localWriteReason, writeLast } from "../core/errors.ts";
@@ -23,7 +24,7 @@ import { RETRY_MOST_S, sleep } from "../core/clock.ts";
 import { beside, liveLine } from "../core/live.ts";
 import { clock } from "./step-time.ts";
 import { sharedGpuFile, systemHere, WSL_ROAD } from "../own/able.ts";
-import { gpuIdentity, gpuNumbers, gpuUuid, heldOnly, runtimeCards, runtimeOrderRead, selectedGpu, toolLeft, type GpuUse, type Report } from "../machine/doctor.ts";
+import { gpuIdentity, gpuNumbers, gpuUuid, heldOnly, programsUnread, runtimeCards, runtimeOrderRead, selectedGpu, toolLeft, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
 import { runtimeSays } from "../machine/driver-files.ts";
 import { withProfile } from "../profiles/context.ts";
@@ -337,8 +338,17 @@ export async function openStep(dir: string, keys: Readonly<Record<string, string
   return (await openAnyKit(dir, keys, owner)).step ?? null;
 }
 
+/** The additional comparison inside the home lock, after the destination was opened in full. */
+export async function recheckStepKit(kit: StepKit, keys: Readonly<Record<string, string>>): Promise<void> {
+  const list = openList(kit.dir, keys, SELF);
+  if (list.root !== kit.dir || createHash("sha256").update(list.text, "utf8").digest("hex") !== kit.manifest_sha256) {
+    throw changed("the signed list changed during the update", list.at);
+  }
+  await wholeFolder(list, keys, SELF, false, true);
+}
+
 /** Every file of the folder against its signed list, and nothing added. */
-async function wholeFolder(l: SignedList, keys: Readonly<Record<string, string>>, owner: Owner, signed: boolean): Promise<Pick<LocalKit, "dir" | "manifest_sha256" | "files" | "bytes" | "beside">> {
+async function wholeFolder(l: SignedList, keys: Readonly<Record<string, string>>, owner: Owner, signed: boolean, switching = false): Promise<Pick<LocalKit, "dir" | "manifest_sha256" | "files" | "bytes" | "beside">> {
   // A probe with another signature neither reads nor keeps what this command opened.
   const kits = signed ? undefined : opens.getStore();
   const same = signed ? null : seenBefore(l, keys, owner);
@@ -348,6 +358,9 @@ async function wholeFolder(l: SignedList, keys: Readonly<Record<string, string>>
   const bytes = await checkFiles(l, owner, l.manifest.files, same, seen, differ);
   const { added, beside } = wholeWalk(l, owner);
   if (differ.length > 0 || added.length > 0) throw notAsSigned(l, differ, added, differ.length === 0 && onlyOwnCaches(l, owner, added));
+  if (switching) for (const [path, was] of seen) {
+    if (seenOf(join(l.root, path)) !== was) throw changed("a file changed during the update", l.at);
+  }
   kits?.set(l.root, { keys, owner, list: l.text, signature: l.signature, files: seen });
   return { dir: l.root, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), files: l.manifest.files.length, bytes, ...(beside.length > 0 ? { beside } : {}) };
 }
@@ -982,6 +995,7 @@ export function verifyOrigin(kit: Pick<LocalKit, "dir" | "manifest_sha256">): st
 }
 
 export interface VerifyModel {
+  speed_warning?: "gpu_unread";
   /** Absent on older checks. A malformed new record never confirms the selected copy. */
   kit_origin?: string | null;
   /** The model's folder, its real path, as the verify program got it in MODEL. */
@@ -1012,6 +1026,7 @@ type CheckedHardware = Pick<NonNullable<Report["gpu"]>, "vendor" | "memory_gb" |
 
 /** What a kept verify was measured on, as runStep keeps it beside the result: each part null when doctor did not read it. */
 export interface VerifiedOn {
+  speed_warning?: "gpu_unread";
   driver: string | null;
   engine: string | null;
   gpus: string | null;
@@ -1246,6 +1261,7 @@ function modelRecord(folder: string, listed: readonly string[] | null, now: numb
     // A private kit's print covers every file in the folder (kitPrint): its own verify binds them all to its selection.
     folder, revision: snapshotRevision(folder), print: kit?.uk.private_model ? privateFolderPrint(kit, folder) : modelPrint(folder, listed), print_v: PRINT_V, started_ms: now,
     driver: word(on.driver, DRIVER), engine: word(on.engine, ON_WORDS), gpus: word(on.gpus, ON_WORDS),
+    ...(on.speed_warning === "gpu_unread" && { speed_warning: "gpu_unread" }),
     ...(Object.hasOwn(on, "hardware") ? { hardware: checkedHardware(on.hardware) ?? null } : {}),
   };
 }
@@ -1281,6 +1297,7 @@ export function readVerifyModel(kitId: VerifyRef, env: Env = process.env, owner:
   return { folder: r.folder, revision, print, print_v, started_ms: typeof r.started_ms === "number" && Number.isFinite(r.started_ms) ? r.started_ms : 0,
     ...(r.kit_origin === undefined ? {} : { kit_origin: typeof r.kit_origin === "string" && /^[a-f0-9]{64}$/.test(r.kit_origin) ? r.kit_origin : null }),
     driver: word(r.driver, DRIVER), engine: word(r.engine, ON_WORDS), gpus: word(r.gpus, ON_WORDS),
+    ...(r.speed_warning === "gpu_unread" && { speed_warning: "gpu_unread" }),
     ...(Object.hasOwn(r, "hardware") ? { hardware: checkedHardware(r.hardware) ?? null } : {}) };
 }
 
@@ -2010,8 +2027,12 @@ function ownLock(text: string, line: string): boolean {
 }
 
 const lockSpace = (text: string) => / ns=([a-f0-9]{16})$/.exec(text.trim())?.[1];
+// When /proc hides the namespace, give this writer a private tag. Every reader then uses
+// the renewal time, even if the same PID is alive in another container.
+let privateSpace: string | undefined;
 function ownerLine(child?: number): string {
-  const start = processStart(process.pid), space = pidSpace();
+  const start = processStart(process.pid), space = pidSpace() ??
+    (process.platform === "linux" ? privateSpace ??= randomBytes(8).toString("hex") : null);
   const group = child ? ` ${child} ${processStart(child) ?? "-"}` : "";
   return `${process.pid} ${start ?? "-"}${group}${space ? " ns=" + space : ""}`;
 }
@@ -2281,8 +2302,12 @@ export function visibleCards(machine: Pick<Report, "gpu" | "gpus">, env: Env) {
     : devices?.some(d => typeof d === "string") ? "The driver could not match every GPU name. The kit keeps the names you gave."
     : gpus.length > 1 && (devices ?? gpus).some(d => !isCard(d) || !gpuIdentity(d)) ? "A GPU identity could not be read. RightNow uses its driver number."
     : byNumber && !runtimeOrderRead(gpus, !!way) ? "The GPU order could not be read. RightNow uses the driver's numbers." : null;
-  return { name, chosen, unmapped: !way && invalid, scope, order, devices, notice };
+  const useUnread = !gpus.length || !!chosen?.unknown || (chosen?.cards ?? gpus).some(g => programsUnread(g) || heldOnly(g)) ||
+    (!!byNumber || (!devices && gpus.length > 1)) && !runtimeOrderRead(gpus, !!way);
+  return { name, chosen, unmapped: !way && invalid, scope, order, devices, notice, useUnread };
 }
+
+export const SPEED_WARNING = "Speed is uncertain because other work on this GPU could not be ruled out.";
 
 function unknownOrder(need?: number): CliError {
   const [key, value] = BY_BUS.CUDA_VISIBLE_DEVICES!;
@@ -2333,6 +2358,19 @@ export function selectionChanged(a: Inventory, b: Inventory, env: Env): boolean 
   });
 }
 
+/** On Windows a check is ended with everything that it started, and its GPU stays reserved until that has happened. Null on every other system. */
+export function windowsMeasurement() {
+  if (process.platform !== "win32") return null;
+  let stopping: Promise<void> | undefined;
+  return {
+    stop(child: ChildProcess): void {
+      if (stopping || !child.pid || child.exitCode != null || child.signalCode != null) return;
+      stopping = endTreeOnWindows(child.pid).then(ended => { if (!ended) child.kill(); });
+    },
+    async end(): Promise<void> { await stopping; },
+  };
+}
+
 const reservations = new AsyncLocalStorage<string[]>();
 export function gpuProgram(pid: number): void {
   const paths = reservations.getStore();
@@ -2371,25 +2409,46 @@ export function machineFolders(id: string, env: Env): string[] {
 export async function reserveGpus<T>(machine: Inventory, env: Env, run: () => Promise<T>): Promise<T> {
   const { devices, unmapped, order } = visibleCards(machine, env);
   if (unmapped || order === null) throw unknownOrder();
-  const cards = devices ?? machine.gpus ?? (machine.gpu && gpuNumbers(machine.gpu)) ?? [];
+  const selected = devices ?? machine.gpus ?? (machine.gpu && gpuNumbers(machine.gpu)) ?? [];
+  const cards = selected.length ? selected : [0];
   const driver = digestId(machine.gpu?.vendor ?? "");
-  const old = (n: number) => driver + "-" + n;
-  const keys = gpuKeys(cards);
-  const ids = [...new Set(keys?.map((key, i) => {
+  const indexes = new Map<string, string | null>();
+  // Retain the old lock name for each reading. Pair a known identity with its number
+  // so an index-only reader sees it even when several containers each have a GPU 0.
+  const ids = [...new Set(gpuKeys(cards)!.flatMap((key, i) => {
     const g = cards[i]!;
-    return typeof g === "string" || (isCard(g) && gpuIdentity(g)) ? key : old(deviceIndex(g)!);
-  }) ?? [old(0)])].sort();
-  const names = new Set([...ids, ...cards.flatMap(g => typeof g === "string" ? [] : [old(deviceIndex(g)!)])]);
+    if (typeof g === "string") return /^gpu-/i.test(g) ? [key, digestId(g.toLowerCase())] : [key];
+    const index = driver + "-" + deviceIndex(g), id = isCard(g) && gpuIdentity(g) ? key : null;
+    indexes.set(index, id);
+    return id ? [key, index + "." + key] : [index];
+  }))].sort();
   const busy = () => new CliError("gpu_busy", "Another kit program on this computer uses a selected GPU.", "machine", "Wait until it ends, or stop it if it is a server of yours. Then try again.");
-  for (const folder of machineFolders(".gpus", env)) {
-    for (const name of names) if (activeLock(join(folder, name + ".lock"))) throw busy();
-  }
+  const probe = (ours?: string[]) => {
+    const held = ours && new Set(ours.map(heldKey));
+    for (const folder of machineFolders(".gpus", env)) {
+      const names = new Set([...ids, ...indexes.keys()]);
+      if (indexes.size) for (const file of readdirSync(folder)) {
+        const alias = /^([a-f0-9]{64}-\d+)\.((?:bus-)?[a-f0-9]{64})\.lock$/.exec(file);
+        if (!alias) continue;
+        const id = indexes.get(alias[1]!);
+        // A UUID and a bus address cannot show that the cards are different.
+        if (id === null || (id && id.startsWith("bus-") !== alias[2]!.startsWith("bus-"))) names.add(file.slice(0, -5));
+      }
+      for (const name of names) {
+        const path = join(folder, name + ".lock");
+        if (!held?.has(heldKey(path)) && activeLock(path)) throw busy();
+      }
+    }
+  };
+  probe();
   let entered = false;
   const acquire = (fallback: boolean) => {
     const folder = machineWork(".gpus", env, true, fallback);
     const paths = ids.map(id => join(folder, id + ".lock"));
     const take = (i: number): Promise<T> => {
       if (i < paths.length) return lockAt(paths[i]!, () => take(i + 1), busy);
+      // A number and its aliases use different files. Check again with all of ours held.
+      probe(paths);
       entered = true;
       return reservations.run(paths, run);
     };
@@ -2958,9 +3017,11 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       windowsHide: true,
     });
     let child: ReturnType<typeof program>;
+    const windows = work === null ? null : windowsMeasurement();
     try {
       child = program();
     } catch (e) {
+      void windows?.end();
       for (const s of SIGNALS) process.off(s, pressed);
       clearInterval(beat);
       closeSync(fd);
@@ -3048,6 +3109,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       clearTimeout(notice);
       line?.stop();
       privateWatch?.stop();
+      if (windows) return windows.stop(child);
       // The last look while the program lives: once it is gone, nothing says whose child its engine was.
       processes?.look(true);
       // An interrupt lets a check or a warm-up stop its own engine and clean up. A termination ends them at once, and the
@@ -3079,6 +3141,11 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     const testStop = o.stopAfterMs === undefined ? undefined : setTimeout(onSignal, o.stopAfterMs);
     const finish = (code: number | null, error?: CliError) => {
       if (finished || ending) return;
+      if (windows) {
+        ending = true;
+        void windows.end().then(() => conclude(code, error));
+        return;
+      }
       // Nothing that a stopped or failed step started may keep the GPU after this command returns.
       if (processes !== null && (timedOut || stopped || unlogged !== null || (!server && failedExit !== undefined))) {
         ending = true;
@@ -3117,7 +3184,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       }
       // A failed warm or verify can leave helpers holding devices or output pipes. On Linux they were ended one by one
       // above; by now the number of the group can be another program's.
-      if (processes === null && (timedOut || stopped || unlogged !== null || (!server && failedExit !== undefined))) group("SIGKILL");
+      if (!windows && processes === null && (timedOut || stopped || unlogged !== null || (!server && failedExit !== undefined))) group("SIGKILL");
       const finishedClean = error === undefined && unlogged === null && !timedOut && !stopped && failedExit === undefined && code === 0;
       if (work !== null) {
         // A verify that did not finish cleanly counts for nothing, also when its program wrote a result before it ended:

@@ -4,7 +4,7 @@ import { event, lastTold, openWith, type Io } from "./output.ts";
 /** An agent's wait is never silent for longer. Some agents end a command after five minutes without a word. */
 export const AGENT_SAYS_MS = 240_000;
 /** The commands that wait for hours, each with the flags that make it one. */
-const WAITS: Readonly<Record<string, readonly string[]>> = { run: ["wait", "watch"], optimize: ["wait"], connect: ["watch"] };
+const WAITS: Readonly<Record<string, readonly string[]>> = { run: ["wait", "watch"], optimize: ["wait"] };
 
 /**
  * Run a command. Where it is the wait of an agent in a shell, stderr says at once that it waits, before any other event of

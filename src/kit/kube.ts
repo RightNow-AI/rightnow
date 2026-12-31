@@ -10,6 +10,7 @@
  */
 import { createHash } from "node:crypto";
 import { CliError } from "../core/errors.ts";
+import { nextLine, nextStep } from "../core/output.ts";
 import { KIT_LOADERS, type KitOp } from "./uk.ts";
 import { programLimitS, type LocalKit } from "./local.ts";
 
@@ -432,8 +433,9 @@ except OSError:
 export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
   // A private kit's serve.sh listens on 127.0.0.1 alone and takes no --host: no pod could reach it, so none is printed.
   if (kit.uk.private_model) {
+    const serve = nextStep(["kit", "serve"], { name: "dir", value: kit.dir }, { model: "MODEL_DIR" });
     throw new CliError("kit_local_only", "A private kit serves only on its own machine, so kit manifest prints nothing for it.", "refused",
-      "Nothing was printed or applied. Its engine listens on 127.0.0.1 only. Serve it with rightnow kit serve on the Linux machine with the GPUs, once its verify says verified there.",
+      `Nothing was printed or applied. Its engine listens on 127.0.0.1 only. Once the kit passes verification on the Linux machine with the GPUs, serve it there with\n${nextLine(serve)}`,
       { data: { run_id: kit.manifest.run_id } });
   }
   const why = kubeRefusal(o);

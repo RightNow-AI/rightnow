@@ -1,20 +1,21 @@
 import { Writable } from "node:stream";
 import { EXIT } from "./core/errors.ts";
 import { motionOn, type LiveTerminal } from "./core/live.ts";
-import { fitHint, narrowed, type Io, type Result } from "./core/output.ts";
+import { fitHint, narrowed, personHint, type Io, type Result } from "./core/output.ts";
 import { TAKES_UNUSED } from "./core/press.ts";
 import { LENT_ELSE, linesThere } from "./core/packages.ts";
 import { lineFor, pick, type Entry, type Picked, type PickList } from "./core/pick.ts";
 import { VERSION } from "./core/version.ts";
 import { typedLine } from "./core/yes.ts";
+import { seenList } from "./known-words.ts";
 import { allWorking, gpuLines, gpuList, NONE_FREE, readGpus, unreadAdvice } from "./machine/doctor.ts";
 import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { gpuNote } from "./machine/ready.ts";
 import { IN_WINDOWS, RENT_GPU, nameOf, needsHere, ownNeeds, rootCanLend, shutHere, systemHere, WALL_CHECK, WSL_UNREAD } from "./own/able.ts";
-import { getsReady, lentHere, ownCommand, ownLine as lendLine, ownRefusesToday } from "./own/road.ts";
+import { foldersOpen, getsReady, lentHere, ownCommand, ownLine as lendLine, ownRefusesToday } from "./own/road.ts";
 import { keepOnDisk, keptWords } from "./person-order.ts";
 import { activeProfile } from "./profiles/context.ts";
-import { BRANCH_LEFT_OUT, doctorCounts, signInWaits } from "./remote.ts";
+import { BRANCH_LEFT_OUT, doctorCounts, folderAdvice, modelPath, signInWaits } from "./remote.ts";
 import { whoHere, type Who } from "./today.ts";
 
 /** Every sentence of this screen. What a person's GPU is called and how much of it is in use comes from rightnow doctor. */
@@ -172,17 +173,28 @@ async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: s
   };
   say("", SAYS.which_model);
   let model: ReturnType<typeof modelOfLink> = null;
+  let page = false;
   while (model === null) {
     const said = await typedLine(how.input, term && drawnOn(term));
     if (said === null) return EXIT.stopped;
     if (said === "") return null;
-    model = modelOfLink(said) ?? (isModelId(said) ? { model: said } : null);
+    const link = modelOfLink(said);
+    page = !!link && said !== `${link.model}/`;
+    const folder = !page && modelPath(said, false);
+    if (folder) {
+      const advice = folderAdvice(said, foldersOpen() && !!seenList()?.list.takesOwnFiles, undefined, folder === "unread");
+      say(advice.message, personHint(advice), SAYS.which_model);
+      continue;
+    }
+    model = link ?? (isModelId(said) ? { model: said } : null);
     if (model === null) say(SAYS.no_model);
   }
   // The line that comes of it names the model alone, so what the link said besides is said here.
   if (model.left_out) say(BRANCH_LEFT_OUT);
 
-  const words = ["optimize", model.model, "--gpu", "here", ...(model.revision ? ["--revision", model.revision] : [])];
+  // Keep an explicit page link unambiguous when optimize checks the name again.
+  const name = page && modelPath(model.model, !!model.revision) ? `https://huggingface.co/${model.model}` : model.model;
+  const words = ["optimize", name, "--gpu", "here", ...(model.revision ? ["--revision", model.revision] : [])];
   const choices = [
     ...(free(f) ? [{ label: SAYS.this_one(gpu?.name ?? null), part: "--gpu here", there: false }] : []),
     { label: SAYS.other_computer, there: true },

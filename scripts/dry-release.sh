@@ -64,7 +64,7 @@ RUN apt-get -qq update && apt-get -qq install -y curl openssl >/dev/null"
 SITE="curl -fsSL https://www.rightnowai.co/cli/install.sh"
 MIRROR="RIGHTNOW_INSTALL_BASE_URL=file:///w/dist RIGHTNOW_VERSION=$NEW RIGHTNOW_INSTALL_DIR=/usr/local/bin"
 
-for image in $UV alpine:3.20 ubuntu:20.04 python:3.9-slim-buster; do docker pull -q "$image" >/dev/null; done
+for image in $UV alpine:3.20 ubuntu:20.04 python:3.9-slim-buster rockylinux/rockylinux:8 amazonlinux:2; do docker pull -q "$image" >/dev/null; done
 
 echo "== a first install of $NEW"
 door "npm" dry-release-node "npm install -g --registry $at rightnow-cli"
@@ -74,6 +74,10 @@ door "uv" $UV "uv tool install --index-url $at/simple/ rightnow-cli"
 door "the installer" dry-release-sh "$MIRROR sh /w/scripts/install.sh"
 door "the installer on Alpine" alpine:3.20 "apk add --no-cache curl openssl libstdc++ && $MIRROR sh /w/scripts/install.sh"
 door "the installer on Ubuntu 20.04 (OpenSSL 1.1.1, checked with ssh-keygen)" ubuntu:20.04 "apt-get -qq update && apt-get -qq install -y curl openssl openssh-client && $MIRROR sh /w/scripts/install.sh"
+# Systems whose OpenSSL and ssh-keygen are both too old: the Python that is there already checks the signature.
+door "the installer on Rocky Linux 8 (checked with the system's own Python)" rockylinux/rockylinux:8 "$MIRROR sh /w/scripts/install.sh"
+door "the installer on Amazon Linux 2 (Python 2.7)" amazonlinux:2 "$MIRROR sh /w/scripts/install.sh"
+door "the installer on Debian 10 (Python 3.9)" python:3.9-slim-buster "ln -s /bin/true /usr/bin/ssh-keygen; $MIRROR sh /w/scripts/install.sh"
 
 echo "== from $OLD, public today, to $NEW"
 door "npm" dry-release-node "npm install -g rightnow-cli@$OLD" "npm install -g --registry $at rightnow-cli@latest"
@@ -86,8 +90,7 @@ mkdir "$work/changed" && cp dist/* "$work/changed/" 2>/dev/null || true
 printf 'x' >>"$work/changed/rightnow-linux-x64" && chmod -R a+rX "$work/changed"
 refused "a program changed after its signature" dry-release-sh "RIGHTNOW_INSTALL_BASE_URL=file:///w/changed RIGHTNOW_VERSION=$NEW RIGHTNOW_INSTALL_DIR=/usr/local/bin sh /w/scripts/install.sh" "checksum"
 refused "Alpine without its C++ library, and the line that helps" alpine:3.20 "apk add -q --no-cache curl openssl && $MIRROR sh /w/scripts/install.sh" "On Alpine, install libstdc++"
-refused "Ubuntu 20.04 with OpenSSL 1.1.1 alone, and the line that helps" ubuntu:20.04 "(apt-get -qq update && apt-get -qq install -y openssl) >/dev/null 2>&1; $MIRROR sh /w/scripts/install.sh" "apt-get install openssh-client"
-refused "Debian 10, too old for the installer, and the ways that work" python:3.9-slim-buster "ln -s /bin/true /usr/bin/ssh-keygen; $MIRROR sh /w/scripts/install.sh" "npm install -g rightnow-cli"
+refused "Ubuntu 20.04 with OpenSSL 1.1.1 alone and no Python, and the line that helps" ubuntu:20.04 "(apt-get -qq update && apt-get -qq install -y openssl) >/dev/null 2>&1; $MIRROR sh /w/scripts/install.sh" "apt-get install python3"
 refused "this run's key, at the public installer" dry-release-sh "$SITE | $MIRROR sh" "signature"
 
 echo

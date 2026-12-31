@@ -14,7 +14,7 @@ import { prepareWindowsPullFolder } from "../src/kit/windows-folder.ts";
 import * as windowsFolder from "../src/kit/windows-folder.ts";
 import { parse } from "../src/core/args.ts";
 import { kitPullCommand } from "../src/remote.ts";
-import { emitError, type Io } from "../src/core/output.ts";
+import { emit, emitError, type Io } from "../src/core/output.ts";
 import { callTool } from "../src/mcp.ts";
 import { marks } from "../src/core/style.ts";
 import { checkManifest, type Manifest } from "../src/kit/manifest.ts";
@@ -165,6 +165,31 @@ describe("kit pull", () => {
     return pull.run(parse(["kit", "pull", ...flags], new Set(pull.booleans)), { out: () => {}, err: () => {}, json: true });
   };
 
+  test("a fresh private pull names the same pull with --shared for another account", async () => {
+    const id = "run_read01", folder = out("private home");
+    api.kits.set(id, makeKit(id, stdFiles()));
+    const cmd = kitPullCommand({ keys, session: async () => session });
+    const lines: string[] = [];
+    const io: Io = { json: false, out: s => lines.push(s), err: s => lines.push(s) };
+    const read = async (dir: string, ...flags: string[]) => {
+      lines.length = 0;
+      const args = ["kit", "pull", id, "--dir", dir, "--no-send", ...flags];
+      const result = await cmd.run(parse(args, new Set(cmd.booleans)), io);
+      expect(emit(io, result)).toBe(0);
+      return result.data as { kit_dir: string; access_note?: string };
+    };
+    const data = await read(folder);
+    expect(data.access_note).toContain("Only this user can open this copy.");
+    // Its own folder: a pull never changes the permissions of a kit that it finds.
+    expect(data.access_note).toContain(`kit pull ${id} --dir SHARED_DIR`);
+    expect(data.access_note).not.toContain(folder);
+    expect(data.access_note).toContain("--no-send --shared");
+    expect(lines.join("\n")).toContain(data.access_note!);
+    expect(privateHere(data.kit_dir)).toBe(true);
+    expect(await read(out("shared home"), "--shared")).not.toHaveProperty("access_note");
+    expect(lines.join("\n")).not.toContain("Only this user");
+  });
+
   test("a kit pulled into a folder other users read is this user's alone, its download too; --shared leaves it to the folder", async () => {
     const open = openFolder(out("open-to-all"));
     expect(privateHere(open)).toBe(false);
@@ -180,7 +205,8 @@ describe("kit pull", () => {
     const held = join(heldIn("open-to-all", "run_own001"), partialOf("run_own001"));
     expect(statSync(held).size).toBeGreaterThan(0);
     expect(privateHere(held)).toBe(true);
-    const own = (await pullCli(["run_own001", "--dir", open])).data as { kit_dir: string };
+    const own = (await pullCli(["run_own001", "--dir", open])).data as { kit_dir: string; access_note?: string };
+    expect(own.access_note).toContain("Only this user can open this copy.");
     for (const path of [own.kit_dir, join(own.kit_dir, "ops"), join(own.kit_dir, "ops", "op_0001.cubin"), join(own.kit_dir, MANIFEST_FILE)]) expect(privateHere(path), path).toBe(true);
     api.kits.set("run_own002", makeKit("run_own002", stdFiles()));
     const shared = (await pullCli(["run_own002", "--dir", open, "--shared"])).data as { kit_dir: string };

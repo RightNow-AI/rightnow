@@ -2,18 +2,23 @@ import { describe, expect, test } from "bun:test";
 import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemplate } from "../scripts/agent-prompt.ts";
 import { buildCatalog } from "../scripts/catalog.ts";
 import { scanFigures } from "../scripts/words.mjs";
-import { CLI_PATH, GUIDE, MCP_GUIDE, MCP_PAGE, NEVER, PAGE, pathStep, SHORT_PROMPT, START_PROMPT, WEB_GUIDE } from "../src/agent/text.ts";
+import { CLI_PATH, GUIDE, GUIDE_STEPS, LOCAL_GUIDE, MCP_GUIDE, MCP_PAGE, NEVER, PAGE, pathStep, SHORT_PROMPT, START_PROMPT, WEB_GUIDE } from "../src/agent/text.ts";
 import { part as ownGuide } from "../src/own/guide.ts";
 import { guideRequest } from "../src/agent/mcp-guide.ts";
-import { COMMANDS, type Command } from "../src/commands.ts";
+import { COMMANDS, find, type Command } from "../src/commands.ts";
+import { bool, num, only, parse, req } from "../src/core/args.ts";
+import { positional } from "../src/core/files.ts";
+import type { Verified } from "../src/kit/run.ts";
+import type { Updated } from "../src/kit/update.ts";
 import { toError } from "../src/api/client.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { EXIT } from "../src/core/errors.ts";
+import type { Human } from "../src/core/output.ts";
 import { VERSION } from "../src/core/version.ts";
 import { VERIFY_POLL_S } from "../src/kit/deploy.ts";
-import { gradeOf } from "../src/machine/doctor.ts";
+import { gradeOf, type Report } from "../src/machine/doctor.ts";
 import { INSTRUCTIONS, MCP_RUN_WAIT_MAX_S, toolList } from "../src/mcp.ts";
-import { OUTCOME_EXIT, outcomeOf, type Waited } from "../src/remote.ts";
+import { OUTCOME_EXIT, outcomeOf, type CheckData, type RunData, type Waited } from "../src/remote.ts";
 import { skillBody } from "../src/setup/agent.ts";
 import { FAKE_CATALOG } from "./fake-api.ts";
 import { START_WAY } from "./start-way.ts";
@@ -33,6 +38,158 @@ const TEXTS: Record<string, string> = {
   agent_continue_prompt: agentContinuePromptTemplate(catalog),
   instructions: INSTRUCTIONS,
 };
+
+// Read the rendered parts, including the catalogue's expanded prompts. Deployment
+// has its own command builder and tests. No example is ever dispatched.
+const parts: Record<string, string> = {
+  GUIDE, MCP_GUIDE, PAGE, MCP_PAGE, LOCAL_GUIDE, NEVER, own: ownGuide(),
+  web: catalog.agent_guide, start: catalog.agent_start_prompt, short: catalog.agent_short_prompt,
+  review: catalog.agent_review_prompt, resume: catalog.agent_continue_prompt,
+};
+for (let n = 1; n <= GUIDE_STEPS; n++) {
+  parts["path " + n] = pathStep(n)!;
+  parts["MCP path " + n] = pathStep(n, true)!;
+}
+
+// Backticks delimit whole commands. Some shared prose uses plain lines ending
+// in --json, including prepare after the selected executable's full path.
+const examples = /`(rightnow [^`\n]+)`|\b((?:rightnow [a-zA-Z-]+|prepare ORG\/NAME)(?: [\w/=-]+)*? --json)\b/g;
+
+function readExample(line: string) {
+  const argv = line.replace(/^rightnow /, "").replace(/^COMMAND /, "kit verify ").split(/\s+/);
+  const hit = find(argv);
+  // main.ts handles the MCP launcher outside the ordinary command table.
+  const name = hit?.cmd.words.join(" ") ?? (argv[0] === "mcp" ? "mcp" : undefined);
+  const command = catalog.commands.find(c => c.name === name);
+  if (!command) throw new Error("Unknown command");
+  const p = parse(argv, new Set(["help", "json", ...(hit?.cmd.booleans ?? [])]), hit?.cmd.short);
+  const flags = command.params.filter(f => !f.positional);
+  only(p, flags.map(f => f.name));
+  bool(p, "json");
+  const help = bool(p, "help");
+  expect(p.rest).toEqual([]);
+  const used = command.words.length;
+  const arg = command.params.find(f => f.positional);
+  if (!help && arg && (arg.required || p.words.length > used)) {
+    const value = positional(p, used, arg.name);
+    expect(argv[used]).toBe(value);
+    if (arg.enum) expect(arg.enum).toContain(value);
+  } else expect(p.words).toEqual(command.words);
+  for (const f of flags) {
+    if (!p.flags.has(f.name) && (help || !f.required)) continue;
+    if (f.type === "boolean") {
+      expect(bool(p, f.name)).toBe(true);
+      continue;
+    }
+    const value = req(p, f.name, f.description);
+    if (f.enum) expect(f.enum).toContain(value);
+    if (f.type === "number" && value !== "N") {
+      const range = hit?.cmd.params.find(x => x.name === f.name)?.numeric;
+      const n = num(p, f.name, range?.minimum ?? 0, range?.maximum ?? Number.MAX_SAFE_INTEGER);
+      if (range?.integer) expect(Number.isInteger(n)).toBe(true);
+    }
+  }
+}
+
+test("all guide and prompt examples parse with the CLI and supply the catalogue's arguments", () => {
+  for (const [part, text] of Object.entries(parts)) {
+    const lines = new Set([...text.matchAll(examples)].map(m => m[1] ?? m[2]!));
+    expect(lines.size, part).toBeGreaterThan(0);
+    for (const line of lines) expect(() => readExample(line), part + ": " + line).not.toThrow();
+  }
+});
+
+type Shape = { properties?: Record<string, Shape>; items?: Shape; oneOf?: Shape[] };
+
+function collectPaths(paths: Set<string>, schema: Shape, prefix = "") {
+  for (const [name, member] of Object.entries(schema.properties ?? {})) {
+    const path = prefix ? prefix + "." + name : name;
+    paths.add(path);
+    collectPaths(paths, member, path);
+  }
+  if (schema.items) collectPaths(paths, schema.items, prefix + "[]");
+  for (const variant of schema.oneOf ?? []) collectPaths(paths, variant, prefix);
+}
+
+// result-schema.ts describes main fields, not every emitted variant. Keep the
+// missing paths local to their command, type checked where it exports a result.
+type Field<T> = { [K in keyof T & string]: K | `${K}.${keyof NonNullable<T[K]> & string}` }[keyof T & string];
+const extra: Record<string, string[]> = {
+  guide: ["never"], // commands.ts, first page and step 1
+  doctor: ["gpu", "own_run", "own_run.says", "own_python", "own_python.says"] satisfies Field<Report>[],
+  whoami: ["kit_key.run"],
+  catalog: ["focus_offered", "next_step"],
+  check: [
+    ...(["goal_says", "declined_reason", "answers.stands", "earlier.kit", "not_yet", "sizes.kit_says"] satisfies Field<CheckData>[]),
+    "unconfirmed_fits", "yours_today_loads", "record.says",
+  ],
+  bench: ["ask", "agreed"],
+  "trace import": ["fields"],
+  run: [
+    ...(["agent_end", "end_name", "focus_reached", "held_at", "hf_revision", "kit.kit_id", "kit_not_taken", "live.money",
+      "money_note", "one_job.cost", "result.end", "result.headline", "result.identical_on_tested", "run_url",
+      "step", "step.code", "step.who", "under_review", "waiting_on"] satisfies Field<RunData>[]),
+    "measurement_review", "agent_gain.says", "why_note", // reportedRun
+  ],
+  "kit pull": ["after_check"],
+  "kit check": ["after_check", "machine_gpus", "order.engine_version", "engine_install", "this_machine.engine", "model_folder", "model_matches", "second", "needs_rows", "made_python"],
+  "kit verify": [
+    ...(["body", "body.loads", "sha256", "program.verdict", "priced.missing", "reason", "verification_issue", "post_recovery"] satisfies Field<Verified>[]),
+    "serve_withheld", "ask", "agreed", "kit_kind", "here.says", "requests.handed_on", "share", // kit/run.ts
+  ],
+  "kit serve": ["verify_needed", "verify_line", "model_status", "url"],
+  deploy: [
+    "kit_kind", "phase", "post", "posted", "post_unconfirmed", "poll_after_s", "verification_started_now", "why",
+    "next_step", "input", "input.says", "input.form", "input.also", "input.line", "missing_loads", "server_verdict",
+    "verdict", "lines", "port", "started", "address_note", "switch", "not_measured", "words", "way_back",
+    "before_use", "use", "use_python", "use_needs", "use_step", "project_step", "uses_gpus", "uses_gpus.in_front",
+  ],
+  update: [...(["take", "new_kit.dir", "finish", "prior_check", "retry_check"] satisfies Field<Updated>[]), "next_step"],
+};
+
+// A field in a trace or in a check does not prove that kit verify returns it.
+// The first entry covers the common rules. Each following entry is a guide step.
+const sources = [
+  ["guide", "version", "login", "whoami", "prepare"],
+  ["help", "mcp"], ["check", "kit pull"], ["doctor", "detect", "gpu-test"],
+  ["bench", "catalog", "check", "models", "run"], ["check", "optimize", "runs", "run", "trace import"],
+  ["run", "logs", "check"], ["doctor", "run", "kit pull", "kit pack"],
+  ["run", "kit pull", "kit check", "kit verify", "deploy", "update"],
+  ["kit check", "kit verify"], ["run", "kit check", "kit verify", "kit status", "deploy"],
+  ["run", "kit check", "kit verify", "kit serve", "kit rollback", "kit status", "deploy"],
+];
+
+const readings: Record<string, string[]> = {
+  start: ["models", "check"], short: [], LOCAL_GUIDE: [],
+  review: ["help", "mcp", "run", "logs"],
+  resume: ["help", "mcp", "run", "logs", "deploy", "kit verify"],
+  NEVER: ["deploy", "kit verify"],
+  own: ["doctor", "check", "models", "connect", "run", "deploy"],
+};
+const pageSources = ["catalog", "models", "check", "brief", "optimize", "run", "deploy"];
+
+test("named answer members follow the result schema down to the last field", () => {
+  const common = new Set<string>();
+  collectPaths(common, catalog.result_schema as unknown as Shape);
+  for (const name of ["link", "code"] satisfies (keyof Human)[]) common.add("human." + name);
+  for (const name of ["without_sign_in", "sent", "workspace", "order_id", "owner_only", "opens_utc", "needs", "free_gpus",
+    "engine_install", "missing", "differs", "download_line", "download_help", "reason", "kit_folders"]) common.add("error.data." + name);
+  for (const [part, text] of Object.entries(parts)) {
+    const numbered = part === "GUIDE" || part === "MCP_GUIDE" || part.includes("path ");
+    for (const section of text.split(/^(?=## \d+\. )/m)) {
+      const step = Number(/^## (\d+)\./.exec(section)?.[1] ?? 0);
+      const commands = numbered ? sources[step]! : readings[part] ?? pageSources;
+      const known = new Set(common);
+      for (const name of [...sources[0]!, ...commands]) {
+        collectPaths(known, catalog.data_schemas[name]! as Shape, "data");
+        for (const field of extra[name] ?? []) known.add("data." + field);
+      }
+      const names = section.match(/\b(?:data|error|human|next)(?:\[\d*\])?(?:\.[a-zA-Z_]\w*(?:\[\d*\])?)+/g) ?? [];
+      const unknown = names.filter(path => !known.has(path.replace(/\[\d+\]/g, "[]")));
+      expect([...new Set(unknown)], part + " step " + step).toEqual([]);
+    }
+  }
+});
 
 /** First words of the commands a person or an agent types, and mcp (the server, main.ts). */
 const FIRST = new Set([...COMMANDS.map((c) => c.words[0]!), "mcp"]);
@@ -252,7 +409,7 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
     expect(GUIDE).toContain("--today-engine ENGINE --today-engine-version VERSION` when you measured");
     expect(GUIDE).toContain("Leave `--engine` and `--preference` out. RightNow picks the engine. Never ask about it.");
     // The goal is one plain question, and only where RightNow's own list has goals to choose from. No text of an agent names one for every model.
-    for (const line of ["What a run makes faster is data.goal_says of the check. Only where `rightnow catalog --json` has data.focus_offered, ask one question, unless they said it already: \"What has to be fast?\"", "Where it has none, never ask about a goal."]) expect(GUIDE).toContain(line);
+    for (const line of ["When given, data.goal_says of the check names what the run makes faster. Only where `rightnow catalog --json` has data.focus_offered, ask one question, unless they said it already: \"What has to be fast?\"", "Where it has none, never ask about a goal."]) expect(GUIDE).toContain(line);
     for (const [name, text] of Object.entries(TEXTS)) expect(text, name).not.toMatch(/the goal is speed (?:for each|per) user/i);
     expect(INSTRUCTIONS).toContain("today-engine and today-engine-version (as rightnow_detect read them) when you measured and have explicit permission to share the measurements. Omit engine. RightNow picks it.");
     for (const [name, text] of Object.entries(TEXTS)) {
@@ -294,7 +451,10 @@ test("each guide starts a requested sign-in without a preliminary question or a 
   const led = { PAGE, MCP_PAGE, WEB_GUIDE, SHORT_PROMPT, START_PROMPT };
   for (const [name, text] of Object.entries({ ...guides, ...led })) {
     expect(text, name).toContain("Press Authorize only if you asked me for this just now.");
-    if (name in led) expect(text, name).toMatch(/with next[,:]? (?:the page has opened[,:] )?(?:run (?:it|next)|run it unchanged) .*?in the same turn.*?without next.*?end your turn.*?data\.resume/is);
+    if (name in led) {
+      expect(text, name).not.toContain("the page has opened");
+      expect(text, name).toMatch(/with next[,:]? run (?:it|next) .*?in the same turn.*?without next.*?end your turn.*?data\.resume/is);
+    }
     else {
       expect(text, name).toMatch(/say (?:only )?(?:its )?human\.say\b/);
       expect(text, name).not.toContain("A page opens now");
@@ -330,7 +490,8 @@ describe("the serve line is offered only where the CLI's own verify says it coun
   test("guide step 11 and the MCP instructions offer it only when the latest verify lists rightnow_kit_serve in next", () => {
     const step11 = GUIDE.slice(GUIDE.indexOf("## 11."), GUIDE.indexOf("## The report"));
     expect(step11).toContain("Offer the serve line only when the latest `rightnow kit verify KIT --model MODEL_DIR --last --json` result, read after any approved send, lists rightnow_kit_serve in next.");
-    expect(step11).toContain("Otherwise stop. Show any available data.priced.missing, data.verdict with data.reason, data.program.verdict and data.serve_withheld.");
+    expect(step11).toContain("Otherwise stop. Show data.verdict and data.reason when present.");
+    expect(step11).toContain("For older kits also show any data.priced.missing, data.program.verdict and data.serve_withheld.");
     expect(step11).toContain("Skip managed deploy.");
     // The program's verdict alone is never the gate: a load not measured, or RightNow's no on the numbers sent, holds it back.
     expect(step11).not.toMatch(/Only if the verify ended with ok true and data\.program\.verdict reads verified/);

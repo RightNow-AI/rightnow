@@ -7,7 +7,8 @@
  * a list tomorrow must not empty the result of an older CLI. A member with no name here is never kept, so what a try costs
  * RightNow goes nowhere, should it ever arrive.
  */
-import { atLoad } from "./core/load.ts";
+import { measuredLoad } from "./core/load.ts";
+import type { AgentGain } from "./run-agent.ts";
 import { rows } from "./core/style.ts";
 import { cutTimes, timesFast } from "./core/times.ts";
 import { usd } from "./one-job.ts";
@@ -178,9 +179,9 @@ export const beyondNow = (w: AgentWhy | undefined, stop: boolean): string[] => (
  * `parts`: where the judge says the two parts itself, they stand in place of the two rows of the run's own report. `least`:
  * what the judge is sure of beside those settings. It is the gain in the head of the answer, so our own part never names more.
  */
-export function whyPairs(w: AgentWhy = {}, parts?: GainParts, least?: number): [string, string][] {
+export function whyPairs(w: AgentWhy = {}, parts?: GainParts, least?: number, beside?: AgentGain["beside"]): [string, string][] {
   const { original: o, best: b, settings_times: s } = w;
-  const at = (x: number | undefined): string => (x === undefined ? "" : ` ${atLoad(x)}`);
+  const at = (x: number | undefined): string => (x === undefined ? "" : ` ${measuredLoad(x, beside)}`);
   // The load that counts has its row above, but for the judge's two parts, which name no load.
   const each = (w.loads ?? []).filter(x => parts || x.load !== b?.load || x.times !== b.times).flatMap(x => (x.times === undefined ? [] : [{ load: x.load, times: x.times }])).sort((x, y) => x.times - y.times);
   // A 1 is RightNow's word that it measured settings and none was faster. That sentence is all it says: no gain of 1, and nothing of how much is our own.
@@ -196,19 +197,19 @@ export function whyPairs(w: AgentWhy = {}, parts?: GainParts, least?: number): [
   ];
   const pairs: [string, string | null][] = [
     ...two,
-    ...(b?.by === "judge" && (w.loads?.length ?? 0) > 1 ? each.map((x): [string, string] => [`Our version ${atLoad(x.load)}`, timesWords(x.times)]) : []),
+    ...(b?.by === "judge" && (w.loads?.length ?? 0) > 1 ? each.map((x): [string, string] => [`Our version ${measuredLoad(x.load, beside)}`, timesWords(x.times)]) : []),
     [o?.by === "bench" ? "The original, not checked" : "The original as it comes", o ? timeWords(o.ms) + at(o.load) : null],
     ["Your target", w.target === "reached" ? "reached" : w.target === "not_reached" ? "not reached" : null],
     ["One more checked version would cost", w.another_cents === undefined ? null : `about ${usd(w.another_cents)}`],
   ];
   return pairs.filter((x): x is [string, string] => x[1] !== null);
 }
-export const whyRows = (w: AgentWhy | undefined, gain?: { parts?: GainParts; times_at_least: number }): string[] => rows(whyPairs(w, gain?.parts, gain?.times_at_least), "    ");
+export const whyRows = (w: AgentWhy | undefined, gain?: Pick<AgentGain, "parts" | "times_at_least" | "beside">): string[] => rows(whyPairs(w, gain?.parts, gain?.times_at_least, gain?.beside), "    ");
 
 /** The judge's own rule, as the run's page says it. Without it a middle figure above 1 beside "no gain" reads as a contradiction. */
 export const COUNTS = "A version counts when surely faster, with nothing else clearly slower.";
 /** The sentences under an ended run. `gain`: a gain is told, and an engine that is ahead has already made it smaller. `counts`: every version was simply not enough (EndWords). `beside`: the speeds that the longer list of tries shows. */
-export function whySay(d: { why?: AgentWhy; left_out?: LeftOut; ahead?: EngineAhead[]; submissions?: number | null; submissions_most?: number | null }, gain: boolean, counts = false, beside: readonly (number | undefined)[] = [], endExplained = false): string[] {
+export function whySay(d: { why?: AgentWhy; left_out?: LeftOut; ahead?: EngineAhead[]; submissions?: number | null; submissions_most?: number | null }, gain: boolean | Pick<AgentGain, "beside">, counts = false, beside: readonly (number | undefined)[] = [], endExplained = false): string[] {
   const w = d.why ?? {}, apart = w.original?.apart, left = (whose: "ours" | "buyer"): string =>
     LEFT_OUT.flatMap(x => (x !== "other" && d.left_out?.[x] === whose ? [LEFT_OUT_WORDS[x]] : [])).join(", ");
   return [
@@ -219,7 +220,7 @@ export function whySay(d: { why?: AgentWhy; left_out?: LeftOut; ahead?: EngineAh
     apart === undefined ? null : `The original's own repeats lay ${n(Math.ceil(apart * 1_000 - 1e-6) / 10)}% apart.${apart > 0 ? " A gain smaller than this could not be seen." : ""}`,
     w.least_ms === undefined ? null : `The work of this model alone takes about ${timeWords(w.least_ms)} on this GPU. It is a measure and no wall.`,
     w.target === "beyond" ? BEYOND : null,
-    ...(gain ? (d.ahead ?? []).filter(x => cutTimes(x.times) > 1).map(x => `${x.engine} is ${timesWords(x.times)} as ${w.original?.engine ?? "the engine we measured"} ${atLoad(x.load)}, not checked. The gain is already reduced by that.`) : []),
+    ...(gain ? (d.ahead ?? []).filter(x => cutTimes(x.times) > 1).map(x => `${x.engine} is ${timesWords(x.times)} as ${w.original?.engine ?? "the engine we measured"} ${measuredLoad(x.load, typeof gain === "object" ? gain.beside : undefined)}, not checked. The gain is already reduced by that.`) : []),
     left("ours") ? `Not tested: ${left("ours")}.` : null,
     d.left_out?.other ? "Something else was not tested, which this CLI has no word for." : null,
     left("buyer") ? `Left out because you do not use it: ${left("buyer")}.` : null,

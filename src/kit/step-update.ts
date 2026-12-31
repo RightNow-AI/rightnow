@@ -6,11 +6,12 @@ import { marks } from "../core/style.ts";
 import { includedReady, includedShut, NO_OLD_COPY, NOT_ASKED, TAKEN_BACK } from "./delivery.ts";
 import { homeKit, locate, writeHome } from "./home.ts";
 import { KIT_KEYS } from "./keys.ts";
-import { kitOpensOnce, openAnyKit, withHomeLock, type StepKit } from "./local.ts";
+import { kitOpensOnce, openAnyKit, recheckStepKit, withHomeLock, type StepKit } from "./local.ts";
 import { downloadEvents, pullKit } from "./pull.ts";
-import { checkKit, lastVerifyNext, systemRuns, verifyKit, type KitDeps } from "./run.ts";
+import { checkKit, lastVerifyNext, PULL_AFTER_MISMATCH, systemRuns, verifyKit, type KitDeps } from "./run.ts";
 import { besideNext } from "./beside.ts";
 import { answerWords, lastAnswer, passedHere } from "./step-check.ts";
+import { confirmFiles, recheckFiles } from "./step-lay.ts";
 import { timeData, timeWords, type CheckTime } from "./step-time.ts";
 import { ROWS_ASK, ROWS_SAYS } from "./step-rows.ts";
 import { SOUNDS_ASK, SOUNDS_SAYS } from "./step-sounds.ts";
@@ -72,17 +73,30 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
   // The kit in use is the one the home names, also when another kit's folder was given.
   const cur = loc.otherHome ? await open(homeKit(loc.home, loc.otherHome.current), run) : named, root = dirname(cur.dir);
   const ref = (k: StepKit) => ({ kit_id: k.manifest.kit_id, dir: k.dir });
-  const facts = async (k: StepKit): Promise<Facts> => (await checkKit(k.dir, { model: o.model, tell: true, io }, d)).data as unknown as Facts;
+  type Checked = Facts & { modelFiles?: { held: StepKit; folder: string; files: Map<string, string> } };
+  const facts = async (k: StepKit): Promise<Checked> => {
+    let modelFiles: Checked["modelFiles"];
+    const result = await checkKit(k.dir, { model: o.model, tell: true, io,
+      compared: (held, folder, files) => { modelFiles = { held, folder, files }; },
+    }, d);
+    return { ...(result.data as unknown as Facts), modelFiles };
+  };
   const look = nextStep(["update"], { name: "dir", value: cur.dir }, { check: true, model: o.model, "no-send": o.noSend || undefined });
   const again = (k: StepKit, f: Facts) => passedHere(f.checked_here) ? {} : { next: [nextStep(["kit", "check"], { name: "dir", value: k.dir }, { model: f.model_folder ?? undefined })] };
   const kept = `Nothing was switched: kit ${cur.manifest.kit_id} stays in use.`;
   /** Written only while the home still names what this call read, and `sure` still holds. */
-  const select = (next: StepKit, sure?: () => void) => withHomeLock(root, async () => {
+  const select = (next: StepKit, { modelFiles }: Checked, sure: () => void) => withHomeLock(root, async () => {
+    // The same final comparison applies to an update and to --back. The earlier check
+    // resolved private model file names. The kit itself uses kitOpensOnce's signed list.
+    const model = modelFiles && await recheckFiles(modelFiles.held.step.model.files, modelFiles.folder, modelFiles.files, io.signal);
+    await recheckStepKit(next, keys);
     const now = locate(dir);
-    if (now.current !== loc.current || JSON.stringify(now.file ?? now.otherHome ?? null) !== JSON.stringify(seen)) {
+    if ((modelFiles && modelFiles.held.manifest_sha256 !== next.manifest_sha256) ||
+        now.current !== loc.current || JSON.stringify(now.file ?? now.otherHome ?? null) !== JSON.stringify(seen)) {
       throw new CliError("kit_home_invalid", "The kit in use changed during this update.", "refused", `This update switched nothing. Look again: ${nextLine(look)}`);
     }
-    sure?.();
+    if (model) confirmFiles(model);
+    sure();
     if (io.signal?.aborted) throw new CliError("call_cancelled", "Stopped the update before switching kits.", "stopped", kept, { retry: false });
     writeHome(root, { run_id: run, current: basename(next.dir), previous: basename(cur.dir) });
   });
@@ -95,10 +109,14 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
     const prev = await open(homeKit(root, seen!.previous!), run), f = await facts(prev), use = useOf(prev, f, root);
     // As for a kit sold before: a step back is a switch too, so the kit's own check has to stand here (kit/run.ts unverifiedSwitch).
     const verify = nextStep(["kit", "verify"], { name: "dir", value: prev.dir }, { model: f.model_folder ?? MODEL_ASK, whole: f.whole_needed || undefined, sounds: f.needs_sounds ? SOUNDS_ASK : undefined, requests: f.needs_rows ? ROWS_ASK : undefined });
-    const unverified = () => new CliError("start_refused", "The kit before is returned to only once its own check passed on this machine as it is now.", "refused",
-      `${kept} With the person's yes, check it on a free GPU: ${f.uses_gpus ? f.uses_gpus.in_front + " " : ""}${nextLine(verify)}`, { next: [verify], data: { state: "withheld", ran: false, reason: f.checked_here === "gpu_changed" || f.checked_here === "driver_changed" ? f.checked_here : "not_verified" } });
+    const unverified = () => {
+      const pull = f.verify_whole_s === null && lastAnswer(prev, env)?.word === "different_answers";
+      return new CliError("start_refused", "The kit before is returned to only once its own check passed on this machine as it is now.", "refused",
+        pull ? `${kept} ${PULL_AFTER_MISMATCH}` : `${kept} With the person's yes, check it on a free GPU: ${f.uses_gpus ? f.uses_gpus.in_front + " " : ""}${nextLine(verify)}`,
+        { ...(!pull && { next: [verify] }), data: { state: "withheld", ran: false, reason: f.checked_here === "gpu_changed" || f.checked_here === "driver_changed" ? f.checked_here : "not_verified" } });
+    };
     if (!passedHere(f.checked_here)) throw unverified();
-    await select(prev, () => { if (!passedHere(lastAnswer(prev, env)?.verdict)) throw unverified(); });
+    await select(prev, f, () => { if (!passedHere(lastAnswer(prev, env)?.verdict)) throw unverified(); });
     return { command: "update", data: { ...base, state: "switched_back", current: ref(prev), previous: ref(cur), newest: null, verify: null, checked_here: f.checked_here, not_asked: NOT_ASKED, ...use.data },
       text: [`${marks().done} Back to kit ${prev.manifest.kit_id}. Nothing was started or stopped, and kit ${cur.manifest.kit_id} stays in its folder.`, NOT_ASKED, ...use.lines].join("\n") };
   }
@@ -154,7 +172,8 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
   const last = lastVerifyNext(next.dir, f.model_folder ?? undefined);
   const notVerified = (): CliError => {
     const a = lastAnswer(next, env), words = a && !passedHere(a.verdict) ? answerWords(a).replace(/\.$/, "") : "its GPUs or their driver changed since";
-    const step = (fresh?.data as { next_step?: unknown } | undefined)?.next_step;
+    const step = f.verify_whole_s === null && a?.word === "different_answers" ? PULL_AFTER_MISMATCH
+      : (fresh?.data as { next_step?: unknown } | undefined)?.next_step;
     return new CliError("update_not_verified", `The new kit's own check did not pass on this machine: ${words}.`, "failed", [kept, ...(typeof step === "string" ? [step] : []), `Its result: ${nextLine(last)}`].join("\n"),
       { data: { new_kit: ref(next), checked_here: f.checked_here, reason: a?.word ?? null }, next: [last], retry: false });
   };
@@ -177,7 +196,7 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
     }
   }
   if (!passedHere(f.checked_here)) throw notVerified();
-  await select(next, () => { if (!passedHere(lastAnswer(next, env)?.verdict)) throw notVerified(); });
+  await select(next, f, () => { if (!passedHere(lastAnswer(next, env)?.verdict)) throw notVerified(); });
   const use = useOf(next, f, root), stepBack = nextStep(["update"], { name: "dir", value: next.dir }, { back: true, "expect-previous": cur.manifest.kit_id });
   return { command: "update", data: { ...base, state: "switched", current: ref(next), previous: ref(cur), newest, verify: { verdict: f.checked_here, posted: false, server: null }, checked_here: f.checked_here, ...use.data },
     text: [...(fresh ? [fresh.text] : []), `${marks().done} Updated run ${run}: kit ${cur.manifest.kit_id} -> ${what}. Nothing was started or stopped.`,

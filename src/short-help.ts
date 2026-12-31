@@ -45,7 +45,7 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
   doctor: {
     page: { for: "", "kit-dir": "", network: "", report: "Prepare a local report.", out: "Write the report here." },
     agent: "Check local hardware and software for a kit. Nothing leaves this machine unless --network probes service addresses, without machine details. In data.checks, result is pass, warn or fail. A failure blocks the kit here. With --for, start with data.for.fix_first. Install nothing before asking.",
-    options: { for: "Check readiness for a model, as ORG/NAME.", network: "List blocked service addresses. Use it alone.", "kit-dir": "With --for, check free space there. Ask first." },
+    options: { for: "Check readiness for a model, as ORG/NAME.", network: "List blocked addresses. With --for, ask Hugging Face for a file.", "kit-dir": "With --for, check free space there. Ask first." },
   },
   bench: {
     says: "Measure the speed of your engine. Ask before sending requests. Results stay here and never set a price.",
@@ -229,12 +229,13 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
     },
   },
   "setup agent": {
-    says: "Set up coding agents on this computer, and sign in.\nReview files in your terminal. Enter writes nothing. Your changes stay. No key and no sign-in goes into them.\nClaude Code setup checks your sign-in with RightNow. Previews skip this check. A new sign-in uses ordinary access.\nCodex previews can show your CLI path. No sign-in.\nMultiple installs? Use this CLI's full path in place of rightnow.",
-    agent: "Set up coding agents on this computer. Only approval in the person's own terminal installs the Claude Code skill and MCP entries. From an agent, a pipe or with --json it shows the plan and exits 3 without writing. No key or sign-in is stored in these files. Edits stay. --target codex previews, can show the CLI path and never signs in. Previews stay local and skip sign-in. New sign-ins need owner approval.",
+    says: "Preview or set up coding agents on this computer.\nReview files in your terminal. Enter writes nothing. Your changes stay. No key and no sign-in goes into them.\nClaude Code setup checks your RightNow sign-in. Previews skip this check. A new sign-in uses ordinary access.\nCodex previews can show your CLI path. Use --target codex --plan-only for local planning. Codex may retain typed settings.\nMultiple installs? Use this CLI's full path in place of rightnow.",
+    agent: "Only approval in the person's own terminal installs the Claude Code skill and MCP entries. When an agent, pipe or --json requests installation, setup shows the plan and exits 3 without writing. Successful --dry-run and Codex previews exit 0. No key or sign-in is stored in these files. Edits stay. Codex can show the CLI path. Previews stay local and skip sign-in. New sign-ins need owner approval.",
     options: {
       show: "Show guide and tool versions and planned changes. Reads only.",
-      target: "claude for its skill, codex to preview MCP settings.", "dry-run": "Preview changes without writing.",
+      target: "claude for its skill, codex for a version check by default.", "dry-run": "Preview changes without writing.",
       remove: "Undo setup. Your changes stay.", force: "Replace or remove edited RightNow skills.",
+      "plan-only": "With --target codex, add rightnow_check_preview. Codex may retain typed settings.",
     },
   },
   completion: {

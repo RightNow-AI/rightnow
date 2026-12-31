@@ -694,8 +694,8 @@ export function whyNote(live: RunLive | null | undefined, kept: boolean, end?: L
   if (!live || (!work && !end && !live.tried) || (gain && !kept)) return null;
   // The last of them is there to be copied: on a line of its own, no sentence runs into its value.
   const settings = (live.phase === "ended" && live.result !== null ? settingsOf(live, end ?? {}) : []).map((s, i, all) => (all.length > 1 && i === all.length - 1 ? `\n${s}\n` : s)), first = end?.settings === "result";
-  const said = live.phase === "ended" ? (live.result === null ? [] : [...(end && live.result === "no_gain" ? [end.nextFirst, whyNone(live, end), ...(end.agentGain ? agentGainRows({ ...end.agentGain, holds_on: undefined }, undefined, !!end.answersHeld).slice(1) : []).flatMap(([k, v]) => (v === null ? [] : [k === "" ? v : `The ${k}: ${v}.`]))] : []), ...(first ? settings : []),
-    ...(work || end?.agentGain?.parts ? whyPairs(work?.why, end?.agentGain?.parts, end?.agentGain?.times_at_least).map(([k, v]) => `${k}: ${v}.`) : []), ...whereMeasured(work?.why, end ?? {}), ...whyAtEnd(live, end?.agentEnd, triedSaid(live)), ...originalSettings(work ?? undefined, end?.settings), ...(first ? [] : settings), end?.last])
+  const said = live.phase === "ended" ? (live.result === null ? [] : [...(end && live.result === "no_gain" ? [end.nextFirst, whyNone(live, end), ...(end.agentGain ? agentGainRows({ ...end.agentGain, holds_on: undefined }, undefined, !!end.answersHeld, end.agentEnd?.line).slice(1) : []).flatMap(([k, v]) => (v === null ? [] : [k === "" ? v : `The ${k}: ${v}.`]))] : []), ...(first ? settings : []),
+    ...(work || end?.agentGain?.parts ? whyPairs(work?.why, end?.agentGain?.parts, end?.agentGain?.times_at_least, end?.agentGain?.beside).map(([k, v]) => `${k}: ${v}.`) : []), ...whereMeasured(work?.why, end ?? {}), ...whyAtEnd(live, end, triedSaid(live)), ...originalSettings(work ?? undefined, end?.settings), ...(first ? [] : settings), end?.last])
     : live.phase === "running" && live.stop.requested_at === null ? beyondNow(work?.why, live.stop.can) : [];
   // No blank is laid beside a new line, and the lines of a block keep the blanks that they begin with.
   const text = said.filter(s => typeof s === "string" && s !== "").reduce<string>((all, s) => (all === "" || all.endsWith("\n") || s!.startsWith("\n") ? all + s : `${all} ${s}`), "").trim();
@@ -709,9 +709,10 @@ export const triedSaid = (live: RunLive): RunTried | undefined => {
 };
 
 /** The list of tries can stand on its own, without the summary of the work. */
-function whyAtEnd(live: RunLive, end: EndWords | null | undefined, tried: RunTried | undefined): string[] {
+function whyAtEnd(live: RunLive, said: LiveSay | undefined, tried: RunTried | undefined): string[] {
+  const end = said?.agentEnd;
   const counts = end ? !!end.counts : live.result === "no_gain" && live.no_gain_why === null;
-  return whySay(live.agent_work ? workSaid(live, live.agent_work, end) : {}, live.result === "gain_confirmed", counts, tried?.rows.map(x => x.times), end?.face);
+  return whySay(live.agent_work ? workSaid(live, live.agent_work, end) : {}, live.result === "gain_confirmed" && (said?.agentGain ?? true), counts, tried?.rows.map(x => x.times), end?.face);
 }
 
 /**
@@ -760,10 +761,10 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     // does not read it again) never passes for what the run does later.
     ["as of", !ended && !review && live.updated_at !== null ? utcWords(live.updated_at) : null],
     ["ends by", !ended && !review && !live.agent_work?.kit && live.ends_by !== null ? utcWords(live.ends_by) : null],
-    ...(!ended && !review && live.agent_work ? agentRows(live.agent_work, live.target?.at_load ?? said.load ?? null) : []),
+    ...(!ended && !review && live.agent_work ? agentRows(live.agent_work, live.target?.at_load ?? said.load ?? null, said.agentGain?.beside) : []),
     // The list stays after the end: it says what each version came to. The longer one of all that was tried takes its place, unless this one has their speeds.
     ...(!review && work && ((!tried && !why?.why?.tried?.length) || work.versions?.some(v => v.speed)) ? versionRows(work, ended) : []),
-    ...(ended && !review && said.agentGain ? agentGainRows(said.agentGain, said.kitInputs, !!said.answersHeld) : ended && !review && said.kitInputs?.length ? [["inputs", kitInputsSaid(said.kitInputs)] as [string, string]] : []),
+    ...(ended && !review && said.agentGain ? agentGainRows(said.agentGain, said.kitInputs, !!said.answersHeld, said.agentEnd?.line) : ended && !review && said.kitInputs?.length ? [["inputs", kitInputsSaid(said.kitInputs)] as [string, string]] : []),
     ...(ended && !review && said.answersHeld ? answersHeldRows(said.answersHeld) : []),
     ...(!review && said.reached ? reachedRows(said.reached, ended) : []),
     ...(review ? [] : bestRows(rated ?? live.best, rated !== null, ended, live.agent_work !== undefined)),
@@ -814,7 +815,7 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ...(said.specificFailure ? [] : refused ? ["Our engine could not run this model, so nothing was charged. Everything you paid for this run is back on your balance."]
       : said.agentEnd?.face ? []
       : review || none ? [] : said.agentEnd && live.result === "ended_ours" ? [said.agentEnd.line] : live.result !== null && live.result !== "gain_confirmed" && live.result !== "no_gain" ? (said.endName === "before_end" && live.result === "ended_ours" ? [] : [RESULT_SAY[live.result]]) : []),
-    ...(ended && !review && live.result !== null ? whyAtEnd(live, said.agentEnd, tried) : []),
+    ...(ended && !review && live.result !== null ? whyAtEnd(live, said, tried) : []),
     ...(ended && !review && live.result !== null ? originalSettings(live.agent_work ?? undefined, said.settings) : []),
     ...(whole !== null && !none && (!refused || said.specificFailure) ? [whole] : []),
     ...(fullReturn && !none && day ? [day] : []),

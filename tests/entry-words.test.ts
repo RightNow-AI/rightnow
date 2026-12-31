@@ -49,7 +49,7 @@ describe("a command under another name", () => {
     expect(r.code).toBe(0);
     expect(r.out).toContain("This upgrades the RightNow CLI. rightnow update is for a kit.");
     const doc = JSON.parse((await cli("upgrade", "--json")).out);
-    expect(doc).toMatchObject({ ok: true, exit: 0, data: { ran: false, next_step: "Show the person the install line. Only they run it." } });
+    expect(doc).toMatchObject({ ok: true, exit: 0, data: { ran: false, next_step: "If an order runs on this computer, let it end first. First confirm how this copy was installed. The line is for a standalone copy only. Show the install line. Only the person runs it." } });
     expect(r.out).toContain(doc.data.install);
   });
 

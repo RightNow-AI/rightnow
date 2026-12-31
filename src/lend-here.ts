@@ -26,6 +26,7 @@ declare const OWN_ROAD_LEFT_OUT: true | undefined;
 
 /** The page that was made stands for a day. The same line comes back to it where RightNow still names it, and else it makes a new one, which ends the first. */
 export const PAGE_STANDS = "The Start page still works. The same line can make a new one, and then this one ends: use the new one.";
+export const WINDOW_WORK = "Closing this window stops work here. A lost SSH connection can close it.";
 
 /** Every sentence that this road says besides connect's own. `line`: the command that lends a computer, as this copy is started. */
 export const SAYS = {
@@ -54,7 +55,7 @@ export const SAYS = {
   came: (id: string): string => `Run ${id} was started on this computer. It can be somebody else's in your workspace.`,
   two: (here: string, own: string): string => `Run ${here} works on this computer. Your own run ${own} is at work on another computer, and it is paid too.`,
   other: (its: string, yours: string): string => `This run is for ${its}, not for ${yours}. Someone in your workspace chose this computer for it. Your yes was for one run of the workspace, whichever it is.`,
-  started: `Keep this computer on and this window open. If it closes, take this step here. ${AGAIN_SOON} RightNow emails you when it ends.`,
+  started: `Keep this computer on. ${WINDOW_WORK} If it closes, take this step here. ${AGAIN_SOON} RightNow emails you when it ends.`,
   ctrlC: "Press Ctrl-C twice to end the run for good and give this computer back. " + STOP_COSTS,
   /** The run is at RightNow and has not come to this computer. One that was started for this computer ends with its offer. */
   notHere: "Press Ctrl-C twice to take this computer back. If the run was started for this computer, that ends it for good. On another computer it goes on: stop it on its page.",

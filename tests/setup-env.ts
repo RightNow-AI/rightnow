@@ -30,5 +30,10 @@ if (process.env.RIGHTNOW_API_URL === undefined || process.env.RIGHTNOW_API_URL =
 // exactly. A test of the spread sets its own draw. A CLI that a test starts as a program of its own still draws by chance.
 const { spread } = await import("../src/core/clock.ts");
 spread.draw = (asked) => (asked ? 0 : 0.5);
+// The computer that runs the suite may keep ordinary users from closing off a program, and connect, check and doctor say so of
+// it. A test plays a computer of its own: without a setting that it names there is none. What stands in a file is still read as it is.
+const { mock } = await import("bun:test"), allowed = { ...await import("../src/own/allowed.ts") };
+mock.module("../src/own/allowed.ts", () => ({ ...allowed,
+  wallHint: (platform?: string, read?: (path: string) => string) => (read ? allowed.wallHint(platform, read) : null) }));
 // A file with an await of its own at the top is a module, and this says so.
 export {};

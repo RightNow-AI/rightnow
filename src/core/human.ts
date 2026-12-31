@@ -153,6 +153,7 @@ const SAVE_FIRST = "Before you press Start, save your work on that computer: a t
 const COME_BACK = "Once you have pressed Start, come back here and write: pressed. This agent cannot look by itself.";
 /** What the bill of a run can hold, each part by its name, as the Start page lists them. No amount: the page has it. `fixed`: whether this run has a fixed part, by RightNow's own word. */
 const BILL = (fixed: boolean | null): string => `You pay for our agent's work${fixed === false ? " and rented GPUs, if any." : fixed ? ", a fixed part and rented GPUs, if any." : ", rented GPUs and a fixed part, if any."}`;
+export const ownBill = (fixed: boolean | null): string => `You never pay more than At most. It covers our agent's work${fixed === false ? "" : ", a fixed part"} and rented GPUs, if any. What is not used goes back to your balance, not your card. If the run ends without a gain before our first version is ready for your machine to download, all of it goes back. After that you pay for what was used, even if no version wins, unless the fault was ours.`;
 /**
  * What a person hears before Start, in four short points: what to look at, the page, one press, the money with the kit.
  * `notice` names what the link leaves out. `connect`: the run is on their own GPUs, so the command that lends that computer
@@ -166,19 +167,20 @@ export const startPageSay = (link: string, registered = false, revision?: string
   // What happens on that computer is one point. A line to type ends its own.
   ...(get === null ? [] : [connect?.includes(" --fetch-model ") ? `${FETCHES_MODEL} ${TEST_DATA} ${SAVE_FIRST}` : get.includes("\n") ? `${MODELS_THERE} ${TEST_DATA} ${GETS_MODELS}\n${get}` : `${MODEL_THERE} ${TEST_DATA} ${GETS_MODEL} ${get}`]),
   ...(!connect && !get || connect?.includes(" --fetch-model ") ? [] : [SAVE_FIRST]),
-  "Review the settings, At most and the terms on the Start page" +
-    (revision ? `, and select the exact commit ${revision}. Stop if it differs or is missing.` : ".") + (notice ? " " + notice : ""),
+  "Review the settings, At most and the terms" +
+    (revision ? `, then select the exact commit ${revision} or stop.` : " on the Start page.") + (notice ? " " + notice : ""),
   ...(last ? [lastStartWords(last).says] : []),
   `If you already pressed Start, skip this page. Otherwise open ${registered ? "this private link: " : ""}${link}`,
   "If everything matches, press Start once. If a card payment follows, check the amount and pay there. Once it is paid, the run starts by itself: do not press Start again.",
   // A page that is shown again names no computer to lend, and still the line that gets the model there: each is of their own GPUs alone.
   (connect === null && get === null ? `${BILL(fixed)} What is not charged goes back to your balance, not your card, and all of it if RightNow cannot run this model. A run that finds no gain can still be charged.`
-    : `${BILL(fixed)} What is not charged goes back to your balance, not your card, and all of it if the run ends without a gain before our first compiled version is made available to your machine. ${OWN_CHARGED} A run that finds no gain can still be charged.`)
+    : ownBill(fixed))
     + (kit === "none" ? ` ${NO_KIT_BUILD}` : kit === "included" ? ` ${KIT_IN_PRICE}` : kit ? " A kit, if the run makes one, is a second payment after the result." : ""),
   ...(back ? [COME_BACK] : []),
 ].map((point, i) => `${i + 1}. ${point}`).join("\n");
 
 export const NO_RETURN = "No automatic return. Confirm the original workspace and exact run ID after Start.";
+export const FIND_AFTER_START = "After Start, if they allow it, find the run and tell them its ID.";
 /** The same for a run on the person's own GPUs, with the two commands that find it and follow it. */
 export const FIND_PRESS = "RightNow cannot tell this terminal of that press. After Start, rightnow runs shows the run, and rightnow run ID --wait follows it.";
 /** The agent gets the same time as its person. A page without a registration names no run by itself. */
@@ -186,7 +188,7 @@ export const aboutStart = (registered: boolean, get: string | null = null, fetch
   ...(get === null ? []
     : already ? ["Have them choose the lent computer on the Start page. Ask before fetching any missing model files there."]
     : fetches ? [`Tell them before they press Start: ${FETCHES_MODEL}`, "If you work on that computer, you run the line that lends it there yourself, only after their yes to its whole question. Say that beside the page."]
-    : get.includes("\n") ? ["Tell them the models have to be on the computer with these GPUs before they press Start. The message has a line for each one.", "If you work on that computer, run the line that lends it and the lines that get the models. Get their yes before each one. Say that beside the page."]
+    : get.includes("\n") ? ["Tell them every model must be on the GPU computer before Start. The message has one line per model.", "If you work there, run the lending and download lines only after a separate yes to each. Say so beside the page."]
     : [`Tell them the model has to be on the computer with these GPUs before they press Start. ${GETS_MODEL} ${get}`, "If you work on that computer, you run both lines there, the one that lends it and this one, each only after their yes. Say that beside the page."]),
   ...(local ? [`If rightnow prepare asked for this lend, show its card and whole question word for word. Only after their yes run data.if_yes, then data.resume to get the code. Otherwise get the question here with ${local.line} --json and follow its answer. If they mean another computer, give them that line to run there. If rightnow is not on it, ${installToLend(local.line)} ${local.fewer}`.trim()] : []),
   // A model in a folder has no line that gets it there. The one that lends the computer names the folder.
@@ -197,10 +199,10 @@ export const aboutStart = (registered: boolean, get: string | null = null, fetch
   ...(limit && !theirs ? [limit] : []),
   theirs ? beforeStart(true).replace(`${OWN_CHARGED} `, "") : beforeStart(false),
   "Money that goes back to the balance can have a last day. The run's page names it.",
-  // The message says when a card payment follows and that the run then starts by itself. For their own GPUs it is long, and says it once.
+  // The full payment warning is already in the invitation. Keep the longer own GPU answer short.
   theirs ? FUNDS_ELSEWHERE : DASHBOARD_FUNDS,
   ...(registered ? ["Keep the link private."] : [NO_RETURN]),
-  "After Start, if they allow it, find the run and tell them its ID.",
+  FIND_AFTER_START,
 ];
 
 /** The sentence a person reads for a run that waits on funds in the workspace's balance before its price is set. */
@@ -299,6 +301,10 @@ function unconfirmedStart(e: CliError, scope: Parameters<typeof lostStart>[0]): 
     not_yet: "The check could not confirm a run.",
   };
   const message = reason[e.code] ?? (e.exit === "refused" || e.exit === "payment" ? "The status check was refused." : e.message);
+  if ("openedStart" in e && typeof e.openedStart === "string") {
+    const hint = "Keep waiting on the original Start page for the result. Do not submit again.";
+    return new CliError(e.code, message, e.exit, hint, { retry: false, data: { ...e.data, start_unconfirmed: true, opened_at: e.openedStart } });
+  }
   const open = typeof e.data?.order_id === "string" ? "Open run " + e.data.order_id + ". " : "";
   const lost = lostStart(scope);
   return Object.assign(new CliError(e.code, message, e.exit, open + lost.hint, { data: { ...e.data, start_unconfirmed: true } }),

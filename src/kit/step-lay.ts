@@ -48,13 +48,36 @@ export function layOut(pieces: readonly Piece[], folder: string, place: string, 
 /** What is looked at in a person's folder before it is said that a file is not there. */
 const FILES_MAX = 20_000, DEEP_MAX = 8;
 const identity = (s: BigIntStats) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+function sameFile(path: string, was: string | undefined): boolean {
+  try {
+    const now = statSync(path, { bigint: true });
+    return now.isFile() && identity(now) === was;
+  } catch { return false; }
+}
 /** Compare the open file with its path again after the last file has been read. */
 export function confirmFiles(files: ReadonlyMap<string, string>): void {
   for (const [path, was] of files) {
-    let now: BigIntStats | undefined;
-    try { now = statSync(path, { bigint: true }); } catch { /* A missing or unreadable file no longer matches. */ }
-    if (!now?.isFile() || identity(now) !== was) throw new CliError("model_revision_differs", "A file of the model changed while it was being checked.", "usage", "Keep the folder unchanged and run the check again.");
+    if (!sameFile(path, was)) throw new CliError("model_revision_differs", "A file of the model changed while it was being checked.", "usage", "Keep the folder unchanged and run the check again.");
   }
+}
+/** Under the home lock, reuse the earlier comparison only while the file still has that identity. */
+export async function recheckFiles(pieces: readonly Piece[], folder: string, files: ReadonlyMap<string, string>, signal?: AbortSignal): Promise<Map<string, string>> {
+  // The search by digest may also have read unrelated files of a matching size.
+  const checked = new Map<string, string>();
+  for (const piece of pieces) {
+    const path = join(folder, piece.path), was = files.get(path);
+    if (was && sameFile(path, was)) {
+      checked.set(path, was);
+      continue;
+    }
+    try {
+      const now = statSync(path);
+      if (now.isFile() && now.size === piece.bytes && await digest(path, checked, signal) === piece.sha256) continue;
+    } catch { /* A missing or unreadable file no longer matches. */ }
+    if (signal?.aborted) throw new CliError("call_cancelled", "Stopped the update before switching kits.", "stopped", "Nothing was switched.", { retry: false });
+    throw new CliError("model_revision_differs", "A file of the model changed during the update.", "usage", "Nothing was switched. Check the model folder and try again.");
+  }
+  return checked;
 }
 export const digest = async (path: string, files: Map<string, string>, signal?: AbortSignal): Promise<string> => {
   const h = createHash("sha256");

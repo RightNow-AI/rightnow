@@ -87,7 +87,7 @@ export const FULL_BESIDE = "Every place for a run is taken right now, and the ch
 
 interface ShutSetup {
   personal: boolean; tooLarge: boolean; bench: boolean; count?: number | null; on?: string;
-  counts?: readonly number[]; here?: number; withOne?: WithOne; places?: readonly Place[];
+  counts?: readonly number[]; here?: number; takes?: number; withOne?: WithOne; places?: readonly Place[];
 }
 
 const CATALOG_STEP = "Run rightnow catalog to see which GPUs can start a run.";
@@ -110,6 +110,8 @@ export function nothingOnTheirs(why: CheckReason, of: ShutSetup & { disk?: boole
   if (why === "shop") return "No run can be ordered there now. Run the same check again: it costs nothing.";
   if (of.disk) return `${of.personal ? "No personal run" : "No run"} of this model can start there until more of that disk is free. Free some of it, then check again.`;
   const fact = ownCountWords(of.counts, { here: of.here }), countStops = why === "own_gpus" && (of.count ?? 1) > 1;
+  if (countStops && of.takes === 1 && of.withOne === "too_small")
+    return "A run on your own GPUs takes one GPU today. One such GPU does not hold this model. Check a smaller model.";
   const what = of.tooLarge ? "This model is too large for these GPUs. Check a smaller one."
     : countStops ? fact
       ? fact + (of.withOne === "too_small" ? " One such GPU does not hold this model. Check a smaller one." : " Check with --count and one of these numbers." + oneForAll(of.personal))

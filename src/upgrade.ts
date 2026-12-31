@@ -74,19 +74,27 @@ export async function upgradeHere(io: Io, person?: boolean, ask = answeredYes, r
   const example = upgradeExample(platform, env, path), { line, shell, by, beforeUpgrade } = example;
   const data = { install: line, ...(shell && { shell }), ran: false, ...(news && { newer_version: news }) };
   const note = "This upgrades the RightNow CLI. rightnow update is for a kit.";
+  const wait = "If an order runs on this computer, let it end first.";
   // The installer takes this address in place of ours, so whoever says yes reads it. A name or a password in it is not shown.
-  const base = example.npm ? undefined : env.RIGHTNOW_INSTALL_BASE_URL, other = base && (URL.canParse(base) ? new URL(base).host || "an address that is not on the web" : "an address that does not read");
-  const show = [note, ...(news ? [`New in ${news.version}: ${news.says}`] : []), "If an order runs on this computer, let it end first.", ...(other ? [`RIGHTNOW_INSTALL_BASE_URL is set, so it is fetched from ${other}.`] : []),
+  const base = by === "installer" || by === null ? env.RIGHTNOW_INSTALL_BASE_URL : undefined, other = base && (URL.canParse(base) ? new URL(base).host || "an address that is not on the web" : "an address that does not read");
+  const show = [note, ...(news ? [`New in ${news.version}: ${news.says}`] : []), wait, ...(other ? [`RIGHTNOW_INSTALL_BASE_URL is set, so it is fetched from ${other}.`] : []),
     ...(by === null || by === "npm" ? [upgradeGuide(platform, env, path)] : [...(by === "installer" ? [] : [`This copy came with ${by}.`]), ...(beforeUpgrade ? [beforeUpgrade] : []), ...(shell ? [shell] : []), line])].join("\n");
   const fromNpm = env.npm_command !== undefined;
   const start = !fromNpm && (by === "installer" || by === "npm") ? launcher(example, { ...look, platform }) : null;
+  // Tell the agent about a different installer source without sharing the address.
+  const handoff = (why?: string) => [
+    wait,
+    by === null ? "First confirm how this copy was installed. The line is for a standalone copy only."
+      : by === "npm" ? "Use this line only for a global npm install. For a project or npx, use the original package in that context." : "",
+    other && "RIGHTNOW_INSTALL_BASE_URL is set. Have the person check the download source on this computer.",
+    beforeUpgrade, why, "Show the install line. Only the person runs it.",
+  ].filter(Boolean).join(" ");
   if (start && !Array.isArray(start)) {
     const why = `${start.says} ${start.next}`;
-    return { command: "upgrade", data: { ...data, next_step: `${why} Only the person runs it.` }, text: `${show}\n\n${why}` };
+    return { command: "upgrade", data: { ...data, next_step: handoff(why) }, text: `${show}\n\n${why}` };
   }
   if (fromNpm || io.json || io.entry !== "shell" || io.noQuestion || !(person ?? personHere(io, env))) {
-    const next = "Show the person the install line. Only they run it.";
-    return { command: "upgrade", data: { ...data, next_step: beforeUpgrade ? `${next} ${beforeUpgrade}` : next }, text: show };
+    return { command: "upgrade", data: { ...data, next_step: handoff() }, text: show };
   }
   // A line that would put another copy beside this one, or that nothing here can start, is only shown.
   if (!start || !await renewsThis(example, path, root, io.signal)) return { command: "upgrade", data, text: `${show}\n\nNothing was installed. ${by === null || by === "npm" ? "Take the way that fits this copy." : "Run the line yourself."}` };

@@ -1,16 +1,31 @@
+import { write as writeFd } from "node:fs";
 import { EXIT } from "./errors.ts";
 
 type Delivery = "written" | "closed" | "failed";
 
-/** One complete answer or line sent to redirected stdout. Bun's stream write callback can
- * report success on a full pipe before the record arrives. Check the byte count. */
-export async function writeDocument(line: string, write = (bytes: Uint8Array) => Bun.write(Bun.stdout, bytes)): Promise<Delivery> {
+// On a POSIX pipe, keep each write's byte count visible and the event loop free for interrupts.
+function writeStdout(bytes: Uint8Array): Promise<number> {
+  if (process.platform === "win32") return Bun.write(Bun.stdout, bytes);
+  return new Promise((resolve, reject) => {
+    writeFd(1, bytes, (error, written) => error ? reject(error) : resolve(written));
+  });
+}
+
+/** One complete answer or line sent to redirected stdout. */
+export async function writeDocument(line: string, write = writeStdout): Promise<Delivery> {
   const data = Buffer.from(line.endsWith("\n") ? line : line + "\n");
-  try {
-    return await write(data) === data.length ? "written" : "failed";
-  } catch (e) {
-    return (e as NodeJS.ErrnoException | null)?.code === "EPIPE" ? "closed" : "failed";
+  for (let offset = 0; offset < data.length;) {
+    try {
+      const written = await write(data.subarray(offset));
+      if (!Number.isSafeInteger(written) || written <= 0 || written > data.length - offset) return "failed";
+      offset += written;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException | null)?.code;
+      if (code === "EAGAIN" || code === "EWOULDBLOCK") await Bun.sleep(5);
+      else if (code !== "EINTR") return code === "EPIPE" ? "closed" : "failed";
+    }
   }
+  return "written";
 }
 
 /** A log read or watch can print lines before its final answer. Keep the first delivery failure. */

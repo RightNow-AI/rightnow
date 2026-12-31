@@ -34,14 +34,10 @@ export function readPaysAtStart(value: unknown, total: number | null): PaysAtSta
 export function paysAtStart({ pays_at_start, at_most_cents: total }: { pays_at_start?: PaysAtStart; at_most_cents?: number | null }): string | undefined {
   if (!pays_at_start || total == null) return;
   const { balance_cents, card_cents } = pays_at_start;
-  if (card_cents === 0 && balance_cents >= total) return "Your balance covers it.";
-  // No way to pay the rest is named here: it can be a transfer that is under way, and only the page knows which are open.
-  if (card_cents === 0) return balance_cents === 0 ? "Your balance pays none of it now. The Start page says how it can be paid."
+  if (balance_cents >= total) return "Your balance covers it.";
+  // The page decides how to cover a gap below the card minimum or one with no card amount.
+  if (card_cents === 0 || card_cents > total - balance_cents) return balance_cents === 0 ? "Your balance pays none of it now. The Start page says how it can be paid."
     : `Your balance pays ${usd(balance_cents)} of it now. The Start page says how the rest can be paid.`;
-  // A card pays a least amount, so both together can be more than the total.
-  if (balance_cents + card_cents > total) return balance_cents === 0
-    ? `You pay ${usd(card_cents)} by card at Start. What is over this total stays on your balance.`
-    : `Your balance pays ${usd(balance_cents)}, and you pay ${usd(card_cents)} by card at Start. What is over this total stays on your balance.`;
   if (balance_cents === 0) return "You pay this by card at Start.";
   return `Your balance pays ${usd(balance_cents)}. The rest, ${usd(card_cents)}, you pay by card at Start.`;
 }

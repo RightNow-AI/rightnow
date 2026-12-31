@@ -1,5 +1,6 @@
 import type words from "./one-face-words.json";
 import { utcTime } from "./api/client.ts";
+import { reasonOf } from "./can-start.ts";
 import { hourAndDay } from "./core/clock.ts";
 import { runPage } from "./core/errors.ts";
 import { nextStep } from "./core/output.ts";
@@ -56,9 +57,6 @@ export function readFace(input: unknown, group: "because" | "record" | "end"): F
   // The hour and the day are one moment. The reopening time of this very refusal goes first.
   const moment = utcTime(v.reopens_utc) ?? utcTime(values.until_utc) ?? utcTime(values.day_utc);
   const face = faceOf(v.face, { ...values, until_utc: moment, day_utc: moment });
-  if (face && "step" in face && v.face === "because.way_update_first") {
-    return { ...face, next: "Update the RightNow CLI, then run the same check again." };
-  }
   return face && "step" in face ? face : null;
 }
 
@@ -71,16 +69,63 @@ export const isUpdating = (because: unknown): boolean => PAUSES.slice(2).include
 export const explained = (data: unknown): boolean => typeof row(row(data).says).fact === "string";
 
 export type No = Face & { also?: Face[]; also_left_out?: number; reopens_utc?: string };
+/** Only these two local sentences ask for the first recording, possibly after an update. */
+export const asksForCall = (says?: Says, also: readonly Says[] = []) => [says, ...also].some(one => typeof one?.next === "string" &&
+  (one.next === table.words["because.way_record_it"]?.next || one.next === table.words["because.way_update_first"]?.next));
 export const updateFirst = (no: No) => no.step === "update" ? no : no.also?.find(f => f.step === "update");
 export const needsRecord = (no: No) => !updateFirst(no) && (no.step === "record" || !!no.also?.some(f => f.step === "record"));
-export function readNo(raw: Record<string, unknown>): No | null {
+// These reasons describe a guess about a call. A recorded use can answer them. A hardware or access fact still stands.
+const CALL_UNKNOWN = new Set(["written_text", "rows", "parts", "large_answers", "text_read", "sounds", "films",
+  "picture_size", "maps_out", "no_request", "model_waits", "own_code", "own_code_plain", "no_config"]);
+const causeKey = (item: Record<string, unknown>) => typeof item.face === "string" ? item.face : typeof item.line === "string" ? "because." + item.line : "";
+const callReason = (face: Face, key: string) => face.step === "record" || CALL_UNKNOWN.has(key.slice(8));
+export function recordReasons(raw: Record<string, unknown>, requested: boolean): string[] | null {
+  const candidates = Array.isArray(raw.candidates) ? raw.candidates.map(row) : [];
+  const answers = [raw, ...candidates];
+  const places = answers.flatMap(c => Array.isArray(c.places) ? c.places.map(row).filter(p => p.where === "theirs" && p.open === false) : []);
+  // RightNow's own word goes before our lists: beside a no that a recording lifts today stands record_lifts.
+  const lifts = (c: Record<string, unknown>) => c.record_lifts === true;
+  if ([...answers, ...places].some(lifts)) requested = true;
+  const reasons = [...answers, ...places].filter(c => !lifts(c)).flatMap(c => [c.why, c.why_exact, c.not_yet, c.declined_reason]).filter((key): key is string => typeof key === "string");
+  const guesses = reasons.some(key => reasonOf(key) === "kind" || ["architecture", "remote_code", "custom_code", "second_model", "no_root_config"].includes(key));
+  if (guesses || reasons.includes("needs_recording") || raw.step === "record") requested = true;
+  const facts = new Set<string>();
+  if (raw.region_closed === true || raw.open_order_id != null || raw.start_pending != null || raw.start_stop != null ||
+      raw.signature != null || raw.model_public === false || raw.record_may_go === false ||
+      places.some(place => place.disk || place.fact) ||
+      reasons.some(key => ["size", "count", "shop", "access", "load", "engine"].includes(reasonOf(key) ?? "") ||
+        ["weights_do_not_fit", "too_large", "params_over_limit", "size_over_limit", "over_size", "trillion", "no_gpu", "region_closed",
+          "gpu_kind_not_offered", "engine_card", "weights_pickle_only", "pickle_weights", "weights_gguf_only", "revision_not_found", "model_not_found"].includes(key))) return null;
+  const causes = [...answers, ...places].flatMap(answer => {
+    const why = row(answer.because), more = why.also ?? answer.also;
+    return [why, ...(Array.isArray(more) ? more.map(row) : [])].map(item => lifts(answer) ? { ...item, record_lifts: true } : item);
+  });
+  for (const item of causes) {
+    if (item.record === "needed" || item.step === "record" || lifts(item)) requested = true;
+    const key = causeKey(item);
+    if (!key.startsWith("because.")) continue;
+    const face = readFace({ ...item, face: key }, "because");
+    if (!face) {
+      // Missing figures cannot turn a known hardware or access reason into permission to record.
+      if (Object.hasOwn(table.words, key) && !lifts(item)) return null;
+      continue;
+    }
+    if (!callReason(face, key) && !lifts(item)) return null;
+    requested = true;
+    if (key !== "because.way_record_it") facts.add(face.fact);
+  }
+  if (guesses && !facts.size) facts.add("The check could not tell how your program uses this model.");
+  return requested ? [...facts].slice(0, 4) : null;
+}
+export function readNo(raw: Record<string, unknown>, factsFirst = false): No | null {
   const because = row(raw.because), more = because.also ?? raw.also;
   const reason = (value: unknown) => {
     const item = row(value);
     return readFace(item, "because") ?? (typeof item.line === "string" ? readFace({ ...item, face: `because.${item.line}` }, "because") : null);
   };
-  // A lone legacy reason keeps its own wording, also beside an unreadable shared key.
-  const primary = Array.isArray(more) && more.length ? reason(because) : readFace(because, "because");
+  // The two recording keys also came as a lone line on older replies.
+  const primary = (Array.isArray(more) && more.length) || because.line === "way_record_it" || because.line === "way_update_first"
+    ? reason(because) : readFace(because, "because");
   const needs = (places: unknown) => Array.isArray(places) && places.some(p => {
     const place = row(p);
     return place.where === "theirs" && place.open === false && place.why === "needs_recording";
@@ -89,6 +134,14 @@ export function readNo(raw: Record<string, unknown>): No | null {
   const record = !primary && raw.start_open !== true && places.some(needs) &&
     !places.some(list => Array.isArray(list) && list.some(p => row(p).open === true));
   const main = primary ?? (record ? readFace({ face: "because.way_record_it" }, "because") : null);
+  // A recording cannot fix a hardware or access limit. Let that fact lead even if the server put it second.
+  if (factsFirst && main && callReason(main, causeKey(because)) && !recordReasons(raw, false)) {
+    const hard = (Array.isArray(more) ? more : []).flatMap(item => {
+      const face = reason(item);
+      return face && !callReason(face, causeKey(row(item))) ? [face] : [];
+    });
+    return hard.find(face => face.step === "update") ?? hard[0] ?? null;
+  }
   // The new reader must check again before it can ask about recording. Even a reason
   // beyond the display budget can require that update.
   if (main?.step === "update") return main;
@@ -120,11 +173,7 @@ export const noData = (no: No) => ({ says: sentences(no),
   ...(no.also_left_out && { also_left_out: no.also_left_out }),
   ...(no.reopens_utc && { reopens_utc: no.reopens_utc }) });
 
-/**
- * RightNow keeps a recording beside such a GPU now (`record_any_card`, true beside the check and in its list), and this version has no
- * road for one: it says so with the step that opens it, and never that RightNow can't.
- */
-export const RECORDS_NEWER: No = { step: "update", next: "Update rightnow, then run the same line again.", fact: "This version can't record a call for this GPU, and a newer one can." };
+export const RECORD_PAIR = "RightNow can't check this GPU and a recorded call together yet.";
 /** For a key that this version does not know. */
 export const PAGE_SAYS: Face = { fact: "Your run's page says why.", next: "Open your run's page.", step: "run_page" };
 export function endFace(input: unknown): Face | null {

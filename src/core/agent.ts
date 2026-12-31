@@ -106,10 +106,8 @@ export function agentAbove(read: (path: string) => string = path => readFileSync
 const GPU_DEVICES = ["/dev/nvidiactl", "/dev/kfd", "/dev/dxg"] as const;
 
 /**
- * Whether this machine can serve a kit: Linux, with an NVIDIA or AMD GPU driver loaded (its device file is there; WSL2
- * with an NVIDIA GPU has /dev/dxg). Read from the file system only, at once, with no program run and nothing kept or
- * sent. A run whose kit is ready names its pull on such a machine, and anywhere else the deploy for the Linux machine
- * with the GPUs (remote.ts pullNext).
+ * A quick hint for a run's next lines, without starting any program. A missing file says nothing about
+ * other drivers. Deploy also asks the machine's accelerator reader before refusing a download.
  */
 export function servesKits(platform: string = process.platform, exists: (path: string) => boolean = existsSync): boolean {
   return platform === "linux" && GPU_DEVICES.some((p) => exists(p));

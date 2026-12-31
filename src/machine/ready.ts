@@ -288,6 +288,7 @@ export function readyText(f: ReadyFor): string {
 
 /** The same in one row: where the maker's tool is here and named no GPU. The sentence with its next step stands under the rows. */
 const DRIVER_NOTE: Record<NonNullable<Report["gpu_driver"]>["state"], string> = {
+  needs_reset: "needs a reset", did_not_answer: "did not answer",
   no_access: "cannot open the device", compute_unknown: "compute access not known", no_tool: "use not read",
   versions_differ: "driver versions differ", not_running: "its driver does not run", no_right: "this user may not use it", gpu_lost: "the driver lost a GPU", no_answer: "the driver's tool names none",
 };
@@ -441,7 +442,7 @@ export function doctorText(r: Report): string {
   ] : [];
   const gpuCheck = r.checks.find(c => c.id === "gpu");
   const driver = (r.gpu_without_driver || r.gpu_driver || gpuCheck?.why.includes(WSL_UNREAD)) && gpuCheck;
-  const caution = gpuCheck?.why.includes(WSL_USE) ? [WSL_USE] : [];
+  const caution = [...(r.gpu_notice ? [r.gpu_notice] : []), ...(gpuCheck?.why.includes(WSL_USE) ? [WSL_USE] : [])];
   return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(driver ? inLines(driver.why) : caution), ...(r.gpu_setting ? [hidesSays(r.gpu_setting, r.gpu?.count, !!r.own_run || r.gpu?.count === 1)] : []), ...(r.own_run ? inLines(r.own_run.says) : mac && macToday() ? [macToday()] : []), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
     `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
 }

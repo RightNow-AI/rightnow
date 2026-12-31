@@ -92,6 +92,8 @@ export const KEYWORDS = ["rightnow", "optimization", "model-optimization", "hugg
 
 /** The CLI's docs page on RightNow's site: the listings' home page and the README's first link. */
 export const DOCS_URL = "https://www.rightnowai.co/docs/optimizations/cli";
+/** The guide to one recorded call, for a person and for their coding agent. */
+export const RECORD_GUIDE = "https://www.rightnowai.co/docs/optimizations/record-a-call";
 
 /**
  * The variables Bun reads from the environment before rightnow's own code starts. The release binary carries the Bun

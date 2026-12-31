@@ -239,8 +239,11 @@ export function lookModel(asked: string, answer: unknown, own: boolean): string 
   return answer;
 }
 
+export const checkedElsewhere = (rows: ReturnType<typeof readChecks>) => rows?.map(row => row.id === "setup_open" && row.said === "yes"
+  ? { ...row, says: "A run can start with this model and GPU type on another computer." } : row);
+
 /** Every member is read as an ordinary check's. A total is never shown from an answer about another model or GPU. */
-export function lookResult(raw: Record<string, unknown>, asked: Candidate & { model: string; revision?: string | undefined; copyOf?: string; workspace?: string; personal?: true; own?: true; ours?: true; /** The hours of a personal run, for the next check. */ between?: string | undefined; /** The run aims for a goal of the person's own, so the usual one is not named. */ aims?: true }, counts?: readonly number[], lendOne?: boolean, /** The model starts by a record of one real call alone: the sentence for it. */ record?: string, publicOrder?: string): Result {
+export function lookResult(raw: Record<string, unknown>, asked: Candidate & { model: string; revision?: string | undefined; copyOf?: string; workspace?: string; personal?: true; own?: true; ours?: true; elsewhere?: boolean; /** The hours of a personal run, for the next check. */ between?: string | undefined; /** The run aims for a goal of the person's own, so the usual one is not named. */ aims?: true }, counts?: readonly number[], lendOne?: boolean, /** The model starts by a record of one real call alone: the sentence for it. */ record?: string, publicOrder?: string, firstRecord = false): Result {
   noteNewest(raw);
   const read = readCheck({ reach: raw.reach, why: raw.why, cannot_start: raw.cannot_start, why_exact: raw.why_exact, not_yet: raw.not_yet, takes_converted_copy: raw.takes_converted_copy, converted_copy: raw.converted_copy, instead: raw.instead, answers_with: raw.answers_with, own_cards_open: raw.own_cards_open }), starts = readStartsNow(raw);
   const onOwn = !asked.ours;
@@ -248,7 +251,8 @@ export function lookResult(raw: Record<string, unknown>, asked: Candidate & { mo
   asked = { ...asked, model: lookModel(asked.model, raw.model, onOwn) };
   if (raw.gpu !== asked.gpu_kind || raw.count !== asked.gpu_count ||
       !saysSpot(raw, { kind: asked.personal ? "personal" : "production", runs_on: onOwn ? "theirs" : "ours" })) throw mismatch();
-  const checked = readChecks(raw.checks), no = hasNo(checked), facts = checked ? { checked } : {};
+  const checksHere = readChecks(raw.checks), checked = asked.elsewhere ? checkedElsewhere(checksHere) : checksHere;
+  const no = hasNo(checked), facts = checked ? { checked } : {};
   const heading = `${marks().going} Checked ${asked.model} on ${candidateWords([asked])}, without a sign-in. Nothing was ordered.`;
   const update = ownUpdate(raw, onOwn);
   if (update) {
@@ -338,17 +342,22 @@ export function lookResult(raw: Record<string, unknown>, asked: Candidate & { mo
   const fewer = number && shut && !named && ownRoadHere() && withOne !== "too_small" && (several.computer_with_one || lendsOne()) && places.every(p => !p.fact && !p.disk) ? several.takes : null, whose = { revision: asked.revision, "converted-copy-of": asked.copyOf, workspace: asked.workspace, ...(asked.personal ? { personal: true as const, between: asked.between } : { own: true as const, between: asked.between }) };
   // The very ask would start on these GPUs of the person's own: a check of each of the first two, for the same kind of run.
   // The way in is the reason itself, so the line beside it, which speaks of a run without a record, is left out.
+  if (firstRecord && record && !crowded && !fewer && !idle && !number && ownRoadHere()) {
+    return { command: "check", data: { signed_in: false, model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count,
+      startable: false, record_first: true, say: record, next_step: record + SIGN_IN },
+      text: [record, "To start a run, sign in: rightnow login"].join("\n") };
+  }
   const lacks = shut && !crowded && !named && !fewer && !idle && ownRoadHere() ? record : undefined;
   const cards = shut && !crowded && !named && !fewer && !lacks && ownRoadHere() && ["gpu", "count", "own_gpus"].includes(why) ? (read.own_cards_open ?? []).filter(kind => kind !== asked.gpu_kind) : [];
   const checks = (fewer ? [{ gpu: asked.gpu_kind, count: fewer }] : cards.slice(0, OWN_CARDS_CHECKED).map(gpu => ({ gpu, count: asked.gpu_count }))).map(set => nextStep(["check"], { name: "model", value: asked.model }, { ...whose, ...set, "dry-run": true }));
-  const face = readNo(raw);
+  const face = readNo(raw, firstRecord);
   // A pause does not open a one-GPU retry. Keep the fact and leave the command out.
   const countOnly = (number || idle) && heard?.line === "several_gpus";
   const because = lacks ? null : !face && heard && (named || checks.length || countOnly) ? withCheck(heard, withOne === "too_small") : heard;
   const startCounts = number ? counts ?? [several.takes] : undefined;
   const nothing = cards.length || !shut || named || lacks || why === "shop" ? "" : fewer
     ? ownCountWords(startCounts, { count: fewer, lendOne: lendOne && lendsOne() }) + oneForAll(!!asked.personal) + (crowded ? ` ${FULL_BESIDE}` : "")
-    : nothingToday(why, { personal: !!asked.personal, tooLarge: places.some(p => p.fact && !p.fact.alone && !p.fact.counted_with), bench: benchFits({ no_token_target: raw.no_token_target, answers_with: read.answers_with }, why === "kind"), count: asked.gpu_count, on: gpuName(asked.gpu_kind), counts: startCounts, withOne, places });
+    : nothingToday(why, { personal: !!asked.personal, tooLarge: places.some(p => p.fact && !p.fact.alone && !p.fact.counted_with), bench: benchFits({ no_token_target: raw.no_token_target, answers_with: read.answers_with }, why === "kind"), count: asked.gpu_count, on: gpuName(asked.gpu_kind), counts: startCounts, takes: several?.takes, withOne, places });
   // Keep the exit decision independent of which explanation the person sees.
   const fallback = because && !number && !places?.some(p => p.fact || p.disk) ? "" : nothing;
   const note = stopped || asked.personal ? null : readLicenceNote(raw.licence_note, asked.model);

@@ -57,7 +57,7 @@ const count = { type: "integer", minimum: 0 };
 const maker = { ...string, minLength: 1, description: "The maker as read on this computer, a PCI vendor ID or unknown." };
 const driverStates = {
   versions_differ: true, not_running: true, no_right: true, gpu_lost: true, no_answer: true,
-  no_access: true, compute_unknown: true, no_tool: true,
+  no_access: true, compute_unknown: true, no_tool: true, needs_reset: true, did_not_answer: true,
 } satisfies Record<DriverSays["state"], true>;
 const gpuDriver = {
   type: "object", additionalProperties: false, required: ["maker", "state"],

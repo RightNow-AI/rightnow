@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { authed, current, toCredentials } from "../src/auth/session.ts";
 import { ownerOnlyFolder, setOwnerRead, store } from "../src/auth/store.ts";
 import { CliError, describeUnexpected, EXIT } from "../src/core/errors.ts";
+import * as output from "../src/core/output.ts";
 import { errorBody } from "../src/core/output.ts";
+import { main } from "../src/main.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
 /**
@@ -583,6 +585,42 @@ describe("a write that dies half way", () => {
 
 describe("an unexpected write refused anywhere", () => {
   const errno = (code: string) => Object.assign(new Error(`${code}: cannot write '/srv/kits/kit-run_abc123/model.bin'`), { code });
+
+  test("a refused write under HOME names only RightNow's folder on screen and in error.data.folder", async () => {
+    const home = join(dir, "private-home"), log = join(dir, "requests.jsonl");
+    const key = process.platform === "win32" ? "USERPROFILE" : "HOME", saved = process.env[key];
+    writeFileSync(log, '{"time":101,"input_tokens":3,"output_tokens":2}\n');
+    for (const name of ["rightnow", "rightnow-other"]) mkdirSync(join(home, name, "private-job"), { recursive: true });
+    const lines: string[] = [];
+    const io = spyOn(output, "processIo").mockImplementation(json => ({ json, out: s => lines.push(s), err: s => lines.push(s) }));
+    const write = spyOn(fs, "writeFileSync").mockImplementation(path => {
+      throw Object.assign(errno("EROFS"), { syscall: "open", path });
+    });
+    const answer = async (name: string, format: string) => {
+      lines.length = 0;
+      expect(await main(["trace", "import", log, "--out", join(home, name, "private-job", "sample.json"), format])).toBe(EXIT.machine);
+      return lines.join("\n");
+    };
+    try {
+      process.env[key] = home;
+      const plain = await answer("rightnow", "--human");
+      expect(plain).toContain("~/rightnow");
+      const json = await answer("rightnow", "--json"), { error } = JSON.parse(json);
+      expect(error).toMatchObject({ code: "local_write", data: { reason: "not_writable", folder: "~/rightnow" } });
+      for (const words of [plain, error.hint]) {
+        expect(words).toContain("Make that folder writable");
+        if (process.platform !== "win32") expect(words).toContain("set HOME");
+      }
+      expect(error.message + error.hint).not.toContain("~/rightnow");
+      const other = await answer("rightnow-other", "--json");
+      expect(JSON.parse(other).error.data).toEqual({ reason: "not_writable" });
+      expect(plain + json + other).not.toMatch(/private-home|private-job|sample\.json|rightnow-other/);
+    } finally {
+      if (saved === undefined) delete process.env[key]; else process.env[key] = saved;
+      write.mockRestore();
+      io.mockRestore();
+    }
+  });
 
   test("a full disk is local_write disk_full, a folder this user cannot write is not_writable, no path in either", () => {
     const full = describeUnexpected(errno("ENOSPC"));
