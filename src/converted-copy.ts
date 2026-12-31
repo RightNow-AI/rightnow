@@ -33,6 +33,9 @@ export function copyFlags(copy: CopyCommits) {
   return { revision: copy.copy_commit, "converted-copy-of": copy.model_commit };
 }
 
+/** What a person's yes to the copy is for: these two and no others. */
+export const copyPair = (copy: CopyCommits) => `The model's own commit: ${copy.model_commit}\nIts converted copy:     ${copy.copy_commit}`;
+
 // Read only the closed form for this answer. No sentence from the service crosses this boundary.
 function fields(value: unknown, count: number) {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== count) return;

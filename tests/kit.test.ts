@@ -1497,7 +1497,14 @@ describe("a refused kit is told to RightNow only with --post", () => {
 });
 
 describe("--gpu read against the signed list's GPU name", () => {
-  test("a kind matches when each of its parts is a whole word of the name, whatever the name adds", () => {
+  test("a complete kind can be joined or split, with board and memory details", () => {
+    expect(gpuNamed("NVIDIA GeForce RTX 4090", "rtx4090")).toBe(true);
+    expect(gpuNamed("Newmaker FX90", "fx_90")).toBe(true);
+    expect(gpuNamed("GeForcy FX 90 GPU", "fx_90")).toBe(true);
+    expect(gpuNamed("Z7-SXM9-40GB-HBM9", "z7_40gb")).toBe(true);
+    expect(gpuNamed("RTX 6000 Ada Generation", "rtx_6000_ada")).toBe(true);
+    expect(gpuNamed("Newmaker FX Pro 70", "fxpro70")).toBe(true);
+    expect(gpuNamed("Newmaker Sample 9 SXM-80GB", "sample-9")).toBe(true);
     expect(gpuNamed("NVIDIA B200", "b200")).toBe(true);
     expect(gpuNamed("NVIDIA H100 80GB HBM3", "h100")).toBe(true);
     expect(gpuNamed("NVIDIA A100-SXM4-80GB", "a100-80gb")).toBe(true);
@@ -1505,6 +1512,10 @@ describe("--gpu read against the signed list's GPU name", () => {
     expect(gpuNamed("AMD Instinct MI355X", "mi355x")).toBe(true);
   });
   test("a kind that is only part of a word, or a part the name lacks, never matches", () => {
+    // Every board name that the older rule took is taken as before: a form, an edition or a place says nothing against the kind.
+    for (const [name, kind] of [["GeForcy FX 90 Laptop GPU", "fx-90-laptop"], ["Newmaker FX 2060 with Max-Q Design", "fx-2060-max-q"], ["Newmaker Tesla V9-SXM2-16GB-LS", "v9"], ["Newmaker A9-PCIE-40GB", "a9-40gb-pcie"]] as const)
+      expect(gpuNamed(name, kind), kind).toBe(true);
+    for (const kind of ["fx9", "xfx90", "fx900"]) expect(gpuNamed("Newmaker FX 90", kind), kind).toBe(false);
     expect(gpuNamed("NVIDIA B200", "b20")).toBe(false);
     expect(gpuNamed("NVIDIA GB200", "b200")).toBe(false);
     expect(gpuNamed("NVIDIA H200", "h20")).toBe(false);

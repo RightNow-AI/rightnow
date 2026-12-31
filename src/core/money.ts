@@ -31,7 +31,7 @@ export const STOP_COSTS = "Until RightNow has made a compiled version available 
 const noFixedPart = (say: string): string => say.replace(" A fixed part is charged once GPU work starts.", "").replace("a fixed part and ", "").replace(" and the fixed part, if this run has one,", "");
 /** Whether a higher At most raises the fixed part, where RightNow says so of this very setup. Another word says nothing. */
 const SHARE = new Map<unknown, string>([
-  ["typed", "The fixed part holds up to about a tenth of this amount, so a higher At most raises it."],
+  ["typed", "The fixed part holds up to 13 percent of this amount, so a higher At most raises it."],
   ["suggested", "A higher At most does not raise the fixed part."],
   ["suggested_or_used", "A higher At most raises the fixed part only by what the run really uses."],
 ]);

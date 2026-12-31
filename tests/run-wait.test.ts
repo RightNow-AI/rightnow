@@ -527,6 +527,34 @@ describe("rightnow run --wait through the binary", () => {
     }
   }, 30_000);
 
+  test("a wait that ends because RightNow is away says that the run goes on, and where it stood", async () => {
+    const id = "run_cli0010", typed = (seconds: string) => ["run", id, "--wait", "--until", "done", "--timeout", seconds];
+    const away = () => new Response(null, { status: 503, headers: { "Retry-After": "40" } });
+    for (const [seconds, answers, says, state] of [
+      // Long enough for the second read of the run.
+      ["7", (n: number) => n === 0 ? runBody(id) : away(), "The run itself goes on. State when last read: measuring.", "measuring"],
+      ["2", away, "Only this wait ended, not the run.", undefined],
+    ] as const) {
+      const edge = standIn(answers);
+      try {
+        const env = { RIGHTNOW_API_URL: edge.url };
+        const r = await cli([...typed(seconds), "--json"], env), { error, next } = r.doc;
+        expect([r.code, error?.message.endsWith(` ${says}`), error?.data.state], JSON.stringify(r.doc.data)).toEqual([7, true, state]);
+        expect(error.data.next_step).toMatch(/^Tell the person that only this wait ended, not the run\. (Then|Wait \d+ seconds, then) run next: the same line comes back to the run\.$/);
+        expect(next?.map((n: { argv: string[] }) => n.argv.slice(0, 8))).toEqual([["rightnow", ...typed(seconds)]]);
+      } finally {
+        edge.stop();
+      }
+      const again = standIn(answers);
+      try {
+        const read = await cli(typed(seconds), { RIGHTNOW_API_URL: again.url });
+        expect([read.code, read.err.replace(/\s+/g, " ").includes(says)], read.err).toEqual([7, true]);
+      } finally {
+        again.stop();
+      }
+    }
+  }, 30_000);
+
   test("--open is for a person's own shell: refused with --json, and the page is printed whatever opens", async () => {
     const j = await cli(["run", "run_cli0008", "--open", "--json"]);
     expect(j.code).toBe(2);

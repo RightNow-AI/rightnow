@@ -48,12 +48,15 @@ const inItsPlace = (status: number, headers: Headers, host: string, env?: Looks[
   return /^\s*text\/html\b/i.test(type) ? "another_page" : null;
 };
 const HUB = "huggingface.co";
+/** The Hub hands a file on to hosts that it names itself, so while it is shut nobody here knows them. */
+const MORE_HOSTS = [`A model's files can come from more addresses, which ${HUB} names.`, "Once it answers, look again: rightnow doctor --network --for ORG/NAME"];
 const FIRST_ONLY = "Only the first model host was checked. Add --for ORG/NAME to check a file.";
 export const NO_FILE = "Hugging Face answered, but the download of a model file could not be checked.";
 export const FILE_SIGN_IN = "huggingface.co answered, but the model file could not be checked without a sign-in.";
 const modelHost = (u: URL) => u.protocol === "https:" && !u.port && !u.username && !u.password && u.hostname.length <= 253 &&
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*(?:huggingface|hf)\.co$/.test(u.hostname);
 
+const WEIGHTS = /\.(?:safetensors|bin|pt|pth|ckpt|gguf|onnx|h5|msgpack)$/i;
 /** A bounded file list. Even when main was requested, resolve the file at the commit in this answer. */
 async function weight(body: Response["body"] | null, target: Target): Promise<URL | null> {
   if (!body) return null;
@@ -69,11 +72,15 @@ async function weight(body: Response["body"] | null, target: Target): Promise<UR
   } finally { await reader.cancel().catch(() => undefined); }
   const list = JSON.parse(text + decoder.decode());
   if (typeof list?.sha !== "string" || !/^[a-f0-9]{40}$/.test(list.sha) || (target.revision && list.sha !== target.revision) || !Array.isArray(list.siblings)) return null;
-  let path: string | undefined, smallest = Infinity;
+  let path: string | undefined, smallest = Infinity, known = false;
   for (const file of list.siblings) {
     const name = file?.rfilename, bytes = file?.size ?? file?.lfs?.size;
-    if (typeof name !== "string" || name.length > 1024 || !/\.(?:safetensors|bin|pt|gguf)$/i.test(name) || /[\\:\x00-\x1f]/.test(name) ||
-        name.split("/").some(s => !s || s === "." || s === "..") || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes >= smallest) continue;
+    if (typeof name !== "string" || name.length > 1024 || /[\\:\x00-\x1f]/.test(name) ||
+        name.split("/").some(s => !s || s === "." || s === "..") || !Number.isSafeInteger(bytes) || bytes <= 0) continue;
+    // Any other file that the Hub keeps as a large one comes from the same hosts. It stands in where no name says that it is a model file.
+    const named = WEIGHTS.test(name);
+    if (named ? known && bytes >= smallest : known || !file.lfs || bytes >= smallest) continue;
+    known = named;
     path = name;
     smallest = bytes;
   }
@@ -187,11 +194,11 @@ export const TEAM = "Let these addresses through, HTTPS on port 443, outbound on
 export const CERTIFICATE_STEP = "Where this network inspects HTTPS, set NODE_EXTRA_CA_CERTS to the CA file that your IT team gives.";
 export const PROXY_STEP = "The person puts the proxy's user and password into HTTPS_PROXY by hand, and never tells an agent.";
 /** What may be left to do beside letting the addresses through. */
-const besides = (shut: readonly Looked[]): string[] => [...(shut.some(a => a.blocked === "certificate") ? [CERTIFICATE_STEP] : []), ...(shut.some(a => a.blocked === "proxy_sign_in") ? [PROXY_STEP] : [])];
+const besides = (shut: readonly Looked[]): string[] => [...(shut.some(a => a.host === HUB) ? MORE_HOSTS : []), ...(shut.some(a => a.blocked === "certificate") ? [CERTIFICATE_STEP] : []), ...(shut.some(a => a.blocked === "proxy_sign_in") ? [PROXY_STEP] : [])];
 const modelAdvice = (a: Looked) => a.blocked && !a.why.endsWith(FIRST_ONLY) && modelHost(new URL(`https://${a.host}/`))
   ? `${a.host} can't be reached from this computer. The model's files come from there. Ask whoever runs your network to allow it.` : "";
 
-const listed = (looked: readonly Looked[]) => looked.map(a => ({ host: a.host, port: 443, why: modelAdvice(a) || a.why, blocked: a.blocked }));
+const listed = (looked: readonly Looked[]) => looked.map(a => ({ host: a.host, port: 443, why: a.blocked && a.host === HUB ? `${(modelAdvice(a) || a.why).replace(` ${FIRST_ONLY}`, "")} ${MORE_HOSTS.join(" ")}` : modelAdvice(a) || a.why, blocked: a.blocked }));
 /** Before the question of a lend: which addresses this network blocks, as one list for whoever can open them. */
 export function addressesBlocked(shut: readonly Looked[]): CliError {
   const check = "To check the model's download addresses, run rightnow doctor --network --for ORG/NAME.";
@@ -201,7 +208,7 @@ export function addressesBlocked(shut: readonly Looked[]): CliError {
   }
   const one = shut.length === 1;
   return new CliError("addresses_blocked", `This network blocks ${one ? "an address" : `${shut.length} addresses`} that a run on this computer needs. Nothing was offered and nothing is paid.`, "network",
-    [...shut.map(modelAdvice).filter(Boolean), TEAM, ...shut.map(a => `${a.host}  ${a.why.replace(`. ${FIRST_ONLY}`, "")} (${blockedWords(a)})`), ...besides(shut), "Then run the same line again.", check].join("\n"), { retry: false, data: { blocked: listed(shut) } });
+    [...shut.map(modelAdvice).filter(Boolean), TEAM, ...shut.map(a => `${a.host}  ${a.why.replace(`. ${FIRST_ONLY}`, "")} (${blockedWords(a)})`), ...besides(shut), "Then run the same line again.", ...(shut.some(a => a.host === HUB) ? [] : [check])].join("\n"), { retry: false, data: { blocked: listed(shut) } });
 }
 
 /** `rightnow doctor --network`: every address, whether it answers here, and the list to hand on. */

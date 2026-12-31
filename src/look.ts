@@ -5,7 +5,7 @@ import { hasMemory, hasNo, readChecks, specificFit } from "./checked.ts";
 import { marks, rows } from "./core/style.ts";
 import { call, ownUpdate, updateRefusal, toError, FULL as FULL_SHOP, fullIs, ONLY_FULL, startStop, startStopHint, startStopMeaning } from "./api/client.ts";
 import { nameNeeded, sameModel, singleName } from "./model-check.ts";
-import { candidateWords, fitWords, gpuName, kitLine, ownFirst, placeRows, readCandidates, readPlaces, type Candidate, type Place } from "./one-job.ts";
+import { candidateWords, fitWords, gpuName, typedGpu, kitLine, ownFirst, placeRows, readCandidates, readPlaces, type Candidate, type Place } from "./one-job.ts";
 import { loadWords } from "./core/load.ts";
 import { ANSWER_RULES, answersName, rulesOf, type AnswerRule } from "./answers.ts";
 import { goalWords, holdFocus, NO_OWN_ENGINE, NOT_A_PROMISE, type Goal } from "./focus.ts";
@@ -301,11 +301,11 @@ export function lookResult(raw: Record<string, unknown>, asked: Candidate & { mo
   const stopped = !byGpu && (read.why !== null || read.reach === "cannot_run" || unread !== null);
   // A stop about a name that nobody compared says that, and never that the run needs another card.
   if (nameOpen(raw)) {
-    const fact = `RightNow starts nothing for a GPU named ${gpuName(asked.gpu_kind)}. Without a sign-in this name was not compared with its list, so the same card may stand there under another spelling.`;
+    const fact = `RightNow starts nothing for a GPU named ${typedGpu(asked.gpu_kind)}. Without a sign-in this name was not compared with its list, so the same card may stand there under another spelling.`;
     return { command: "check", data: { signed_in: false, model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count, ...refused("gpu"), ...facts, ...starts, gpu_name_checked: false, ...(instead && { instead }),
       next_step: `${fact} Tell the person, and never say that they need another GPU. With a sign-in the same check compares the name. ${YES_COVERS_SIGN_IN} Nothing was ordered.${named ? ` ${named} ${INSTEAD_STEP}` : ""}` },
       ...(next && { next: [next] }), text: [heading, ...checkedRefusal(checked, [
-        `  RightNow starts nothing for a GPU named ${gpuName(asked.gpu_kind)}.`, "  Its list of names needs a sign-in, so another spelling was not looked for."]), ...(named ? [named, `Next: ${nextLine(next!)}`] : []), "To compare the name and to start a run, sign in: rightnow login"].join("\n") };
+        `  RightNow starts nothing for a GPU named ${typedGpu(asked.gpu_kind)}.`, "  Its list of names needs a sign-in, so another spelling was not looked for."]), ...(named ? [named, `Next: ${nextLine(next!)}`] : []), "To compare the name and to start a run, sign in: rightnow login"].join("\n") };
   }
   const exact = stopped ? unread ?? read.why_exact : undefined, way = exact ? [asNamed(exactStep(exact), asked.revision), reasonOf(exact) === "model" && MORE[exact]].filter(Boolean).join(" ") : "";
   // How long their own GPUs are taken, where RightNow says it and a run could start there: a company plans its night by that.

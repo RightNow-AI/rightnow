@@ -91,6 +91,7 @@ function system(over: Partial<StartSystem> & { free?: boolean } = {}) {
     spawnDetached: (argv, o) => { calls.spawn.push({ argv, cwd: o.cwd, log: o.log }); return 4242; },
     proc: () => ({ start: "123456", session: 4242, cmdline: "sh serve.sh --host 127.0.0.1 --port 8001" }),
     bootId: () => "boot-1",
+    listener: () => "socket:[1]",
     stopGroup: (pid) => { calls.stopped.push(pid); },
     writePrivate: (path, text) => { calls.written[path] = text; files[path] = text; },
     remove: (path) => { calls.removed.push(path); delete files[path]; },
@@ -883,6 +884,23 @@ describe("from verified to serving: root inside a container, the health address,
       ...steps(), open: async () => ({ uk: { serve: { ready_s: 5 }, ops: [{ loader: "kitops", names: ["attn"] }] } } as never),
     }, sys);
 
+  test("a health answer of another process on that port cannot direct traffic, and one that this system can't tell counts as before", async () => {
+    for (const owner of [null, "socket:[2]"] as const) {
+      const s = system({ answers: async () => true, sleep: async () => {}, listener: () => owner });
+      expect((await start(s.sys)).data).toMatchObject({ healthy: true });
+    }
+    for (const owner of [false] as const) {
+      let asked = false;
+      const s = system({ answers: async () => { asked = true; return true; }, sleep: async () => {},
+        listener: () => asked ? owner : "socket:[1]" });
+      const result = await start(s.sys);
+      expect(result.data).toMatchObject({ healthy: false, health_answered: true, kit_on: null });
+      expect(result.text).toContain("A server answered");
+      expect(result.text).not.toMatch(/✓|Move your traffic|and it answers/);
+      expect(s.calls.stopped).toEqual([]);
+    }
+  });
+
   test("once the engine answers, deploy says whether the kit is on, from its loader's own lines, never only that it answers", async () => {
     // `log`: what this start's engine writes to its log (null: it writes none).
     const said = async (log: string | null, known = true) => {
@@ -1048,14 +1066,49 @@ describe("from verified to serving: root inside a container, the health address,
     const e = await refused(start(dies.sys));
     expect([e.code, e.message]).toEqual(["start_failed", "The kit's engine started, then ended before it answered."]);
     expect(dies.calls.removed.some((p) => p.endsWith(deployRecord(RUN)))).toBe(true);
-    // What the engine started may outlive it: its process group is stopped too.
-    expect(dies.calls.stopped).toEqual([4242]);
+    // No verified leader is left to authorize a signal.
+    expect(dies.calls.stopped).toEqual([]);
     // The pid taken by a new process (another start time): that process is not ours, and nothing is stopped.
     let ours = true;
     const reused = system({ answers: async () => { ours = false; return false; }, sleep: async () => {}, proc: () => (ours ? { start: "123456", session: 4242, cmdline: "sh serve.sh" } : { start: "999999", session: 4242, cmdline: "other" }) });
     const r2 = await refused(start(reused.sys));
     expect(r2.code).toBe("start_failed");
     expect(reused.calls.stopped).toEqual([]);
+  });
+
+  test("a first process that ends early takes its workers along; workers that stay are named with the line that ends them", async () => {
+    const dir = kit("early-workers"), path = join(dir, deployRecord(RUN));
+    let alive = true, workers = [4243, 4250], obey = true;
+    const s = system({
+      answers: async () => { alive = false; return false; }, sleep: async () => {},
+      proc: () => alive ? { start: "123456", session: 4242 } : null,
+      members: () => alive ? [4242, ...workers] : workers,
+      stopGroup: pid => { s.calls.stopped.push(pid); if (obey) workers = []; },
+    });
+    const go = () => start(s.sys, dir);
+    expect((await refused(go())).code).toBe("start_failed");
+    expect(s.calls.stopped).toEqual([4242]);
+    expect(s.files[path]).toBeUndefined();
+    // These two stay whatever they are told.
+    alive = true; obey = false; workers = [4243, 4250];
+    expect((await refused(go())).code).toBe("start_failed");
+    expect(s.calls.stopped).toEqual([4242, 4242]);
+    const again = await refused(go());
+    expect([again.code, again.message]).toEqual(["already_started", "Processes of the kit still run here: 4243, 4250."]);
+    expect(again.hint).toBe("Nothing was started. If they do not end by themselves, end them in your own shell: kill 4243 4250. If they still run after that: kill -9 4243 4250. Then run the same line again.");
+    expect(again.data).toMatchObject({ run: RUN, processes: [4243, 4250] });
+    // Stop sends nothing by a number whose first process is gone.
+    const stop = await deploy({ id: RUN, dir, io: shell, stop: true }, steps(), s.sys);
+    expect(stop).toMatchObject({ exit: "network", data: { state: "stopping", pid: 4242, processes: [4243, 4250] } });
+    expect(stop.text).toBe("The kit's first process (pid 4242) has ended. Processes of the kit still run: 4243, 4250. Wait before starting stock. If they do not end by themselves, end them in your own shell: kill 4243 4250. If they still run after that: kill -9 4243 4250. Then run the same Stop line again.");
+    expect(s.calls.stopped).toEqual([4242, 4242]);
+    expect(s.files[path]).toBeDefined();
+    // One is left, then none: the same line goes on.
+    workers = [4250];
+    expect((await deploy({ id: RUN, dir, io: shell, stop: true }, steps(), s.sys)).text).toContain("A process of the kit still runs: 4250. Wait before starting stock. If it does not end by itself, end it in your own shell: kill 4250. If it still runs after that: kill -9 4250. Then");
+    workers = [];
+    expect((await deploy({ id: RUN, dir, io: shell, stop: true }, steps(), s.sys)).data).toMatchObject({ state: "already_ended" });
+    expect(s.files[path]).toBeUndefined();
   });
 
   test("a start's cleanup removes only its own record: one another start wrote there since stays", async () => {
@@ -1199,6 +1252,110 @@ describe("from verified to serving: root inside a container, the health address,
     expect(emit(shell, ended)).toBe(0);
     expect(emit({ ...shell, json: false }, ended)).toBe(0);
     expect(ends.calls.removed).toEqual([join(dir, deployRecord(RUN))]);
+  });
+
+  test("Stop keeps the record and withholds recovery until the last worker exits", async () => {
+    const dir = kit("stop-workers"), path = join(dir, deployRecord(RUN));
+    let leader = true, worker = true, waited = 0;
+    const s = system({
+      proc: () => leader ? { start: "123456", session: 4242, cmdline: "serve" } : null,
+      members: (pid, start) => {
+        expect([pid, start]).toEqual([4242, "123456"]);
+        return worker ? [4243] : [];
+      },
+      sleep: async ms => { waited += ms; leader = false; },
+    });
+    await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys);
+    const stop = () => deploy({ id: RUN, dir, io: shell, stop: true }, steps(), s.sys);
+    const pending = await stop();
+    expect(pending).toMatchObject({ exit: "network", data: { state: "stopping" } });
+    expect(pending.data).not.toHaveProperty("way_back");
+    expect(waited).toBe(30_000);
+    expect(s.files[path]).toBeDefined();
+    expect((await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys))).code).toBe("already_started");
+    s.sys.sleep = async () => { worker = false; };
+    expect((await stop()).data).toMatchObject({ state: "stopped" });
+    expect(s.calls.stopped).toEqual([4242]);
+    expect(s.files[path]).toBeUndefined();
+  });
+
+  test("an unreadable group is neither an exit nor proof that the kit still runs", async () => {
+    const dir = kit("stop-unreadable"), path = join(dir, deployRecord(RUN));
+    const s = system({ members: () => null, sleep: async () => {} });
+    await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys);
+    s.sys.proc = () => null;
+    const result = await deploy({ id: RUN, dir, io: shell, stop: true }, steps(), s.sys);
+    expect(result.data).toMatchObject({ state: "stopping" });
+    expect(result.data).not.toHaveProperty("way_back");
+    expect(result.text).toContain("could not confirm");
+    expect(s.files[path]).toBeDefined();
+    expect(s.calls.stopped).toEqual([]);
+  });
+
+  test("a shared folder cannot authorize Stop from another or unreadable process space", async () => {
+    const dir = kit("stop-space"), path = join(dir, deployRecord(RUN));
+    const s = system({ pidSpace: () => "pid:[12]" });
+    await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys);
+    const held = s.files[path];
+    for (const space of ["pid:[34]", null]) {
+      const other = { ...s.sys, pidSpace: () => space };
+      for (const proc of [() => null, s.sys.proc]) {
+        const e = await refused(deploy({ id: RUN, dir, io: shell, stop: true }, steps(), { ...other, proc }));
+        expect(e.code).toBe("stop_refused");
+        expect(e.hint).toContain("same container");
+        expect(observeDeploy(RUN, [dir], new Map(), { ...other, proc }).state).toBe("unconfirmed");
+      }
+      await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), { ...other, proc: () => null }));
+      expect(s.files[path]).toBe(held);
+      expect(s.calls.stopped).toEqual([]);
+    }
+  });
+
+  test("after a restart of the computer the old record holds up neither Stop nor a new start", async () => {
+    const program = { start: "777", session: 4242, cmdline: "another program" };
+    // The number is free after the restart, or another program has it. Neither is the kit, and neither gets a signal.
+    for (const [name, proc, members] of [["reboot-free", () => null, []], ["reboot-reused", () => program, [4242]]] as const) {
+      const dir = kit(name), path = join(dir, deployRecord(RUN));
+      const s = system({ pidSpace: () => "pid:[12]", members: () => [4242] });
+      const start = () => deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys);
+      await start();
+      const first = s.files[path]!;
+      Object.assign(s.sys, { bootId: () => "boot-2", pidSpace: () => "pid:[34]", proc, members: () => [...members] });
+      const stop = deploy({ id: RUN, dir, io: shell, stop: true }, steps(), s.sys);
+      if (proc()) expect((await refused(stop)).message).toBe("The process with that pid is not the one deploy started.");
+      else {
+        expect((await stop).data).toMatchObject({ state: "already_ended" });
+        expect(s.files[path]).toBeUndefined();
+        s.files[path] = first;
+      }
+      // A start clears the old record by itself.
+      s.sys.proc = pid => s.calls.spawn.length > 1 && pid === 4242 ? { start: "123456", session: 4242 } : proc();
+      expect((await start()).data, name).toMatchObject({ state: "started" });
+      expect(JSON.parse(s.files[path]!)).toMatchObject({ boot_id: "boot-2", pid_space: "pid:[34]" });
+      expect(s.calls.stopped).toEqual([]);
+    }
+  });
+
+  test("a restart that cannot be read is no restart: the record stays, and the answer names its file", async () => {
+    const dir = kit("reboot-unread"), path = join(dir, deployRecord(RUN));
+    const s = system({ pidSpace: () => "pid:[12]" });
+    const start = (sys: StartSystem) => deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), sys);
+    await start(s.sys);
+    const held = s.files[path];
+    // Another container on the same computer, and a computer that does not say whether it was restarted.
+    for (const other of [{ ...s.sys, pidSpace: () => "pid:[34]", proc: () => null }, { ...s.sys, bootId: () => null, proc: () => null }]) {
+      for (const [code, act] of [["stop_refused", () => deploy({ id: RUN, dir, io: shell, stop: true }, steps(), other)], ["start_refused", () => start(other)]] as const) {
+        const e = await refused(act());
+        expect(e.code).toBe(code);
+        expect(e.hint).toContain("same container");
+        expect(e.hint).toContain(`remove the file ${path} and ${code === "start_refused" ? "run the same line again" : "start the kit again when you want it"}.`);
+      }
+      expect(s.files[path]).toBe(held);
+    }
+    // The way out that the answer names really works.
+    delete s.files[path];
+    expect((await start({ ...s.sys, pidSpace: () => "pid:[34]" })).data).toMatchObject({ state: "started" });
+    expect(s.calls.stopped).toEqual([]);
   });
 
   test("ready names the next free port when the kit's own is taken here, and every line names that one port", async () => {
@@ -1444,6 +1601,42 @@ describe("deploy --start starts the engine on the model folder it checked", () =
 describe("the stop record: reserved before the spawn, one live start per record, and no child left without one", () => {
   const recordOf = (dir: string) => join(dir, deployRecord(RUN));
 
+  test("the kit can run only after its Stop record is readable", async () => {
+    for (const lost of [false, true]) {
+      const dir = kit("gate-" + lost), path = recordOf(dir);
+      const released: boolean[] = [];
+      const s = system();
+      s.sys.spawnDetached = () => ({ pid: 4242, release(start) {
+        if (start) expect(JSON.parse(s.files[path]!)).toMatchObject({ run: RUN, pid: 4242, session: 4242, start: "123456" });
+        released.push(start);
+      } });
+      if (lost) s.sys.writePrivate = () => {};
+      const attempt = deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys);
+      if (lost) {
+        await refused(attempt);
+        expect(observeDeploy(RUN, [dir], new Map(), s.sys).state).toBe("unconfirmed");
+        expect((await refused(deploy({ id: RUN, dir, io: shell, stop: true }, steps(), s.sys))).code).toBe("stop_refused");
+        expect(s.calls.stopped).toEqual([]);
+      } else await attempt;
+      expect(released).toEqual([!lost]);
+    }
+  });
+
+  test.skipIf(process.platform !== "linux")("the detached shell exits on a closed pipe and keeps argv and PID on release", async () => {
+    for (const start of [false, true]) {
+      const dir = kit("pipe-" + start), file = join(dir, "ran");
+      writeFileSync(join(dir, "fixture.sh"), 'printf "%s\\n" "$$" "$1" >ran\n');
+      const child = REAL_SYSTEM.spawnDetached(["sh", "fixture.sh", "a b $c"], { cwd: dir, env: { PATH: "/usr/bin:/bin" }, log: join(dir, SERVE_LOG) });
+      if (typeof child === "number") throw new Error("The kit ran before its record was written");
+      expect(existsSync(file)).toBe(false);
+      child.release(start);
+      for (let tries = 0; tries < 200 && REAL_SYSTEM.proc(child.pid); tries++) await Bun.sleep(10);
+      expect(REAL_SYSTEM.proc(child.pid)).toBeNull();
+      if (start) expect(readFileSync(file, "utf8")).toBe(`${child.pid}\na b $c\n`);
+      else expect(existsSync(file)).toBe(false);
+    }
+  });
+
   test("a record that cannot be written stops the child deploy just started, and nothing keeps running", async () => {
     const dir = kit("t6-full");
     const s = system({ writePrivate: () => { throw Object.assign(new Error("no space left"), { code: "ENOSPC", syscall: "write" }); } });
@@ -1505,7 +1698,9 @@ describe("the stop record: reserved before the spawn, one live start per record,
     for (const [name, rec] of [
       ["t6-ended", { pid: 777, start: "old", boot_id: "boot-1", session: 777, cmdline: "sh serve.sh", port: 8001, started_utc: "x", run: RUN }],
       ["t6-boot2", { pid: 4242, start: "123456", boot_id: "boot-0", session: 4242, cmdline: "sh serve.sh", port: 8001, started_utc: "x", run: RUN }],
+      ["t6-boot2-space", { pid: 4242, start: "123456", boot_id: "boot-0", pid_space: "pid:[12]", session: 4242, cmdline: "sh serve.sh", port: 8001, started_utc: "x", run: RUN }],
       ["t6-crashed", { state: "starting", run: RUN, cli_pid: 999, cli_start: "gone", boot_id: "boot-1" }],
+      ["t6-crashed-boot2", { state: "starting", run: RUN, pid_space: "pid:[12]", cli_pid: 999, cli_start: "123456", boot_id: "boot-0" }],
     ] as const) {
       const s = system();
       const dir = kit(name);

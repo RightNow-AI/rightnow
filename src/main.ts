@@ -9,6 +9,7 @@ import { afterSetup } from "./completion.ts";
 import { homeHere } from "./home.ts";
 import { INTERACTIVE, screensAsked, withScreens } from "./interactive.ts";
 import { namesRecord } from "./models/road.ts";
+import { THEIR_PROGRAM } from "./opening.ts";
 import { forPerson } from "./person-order.ts";
 import { applyProfile, editorTerminal, personalTerminal, personHere, screensHere } from "./profiles/profiles.ts";
 import { loadProfile } from "./profiles/store.ts";
@@ -295,12 +296,13 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
     (words[0] === "logs" && (flags.has("follow") || flags.has("poll-after"))));
   const kitStatusWait = words.length === 2 && words[0] === "kit" && words[1] === "status" && flags.has("poll-after");
   const bench = words.length === 1 && words[0] === "bench";
+  const program = THEIR_PROGRAM && words[0] === "program";
   const kitOperation = (words.length === 1 && words[0] === "update") ||
     (words.length === 2 && words[0] === "kit" && words[1] === "verify" && process.env[DETACHED_ENV] !== "1");
   const traceRead = words[0] === "trace" && (words[1] === "metrics" || words[1] === "import");
   // The first press stops the download, says how to go on and lets the folder's locks go. The second leaves at once.
   const pull = words.length === 2 && words[0] === "kit" && words[1] === "pull";
-  if (!order && !follows && !kitStatusWait && !bench && !traceRead && !kitOperation && !pull) return null;
+  if (!order && !follows && !kitStatusWait && !bench && !traceRead && !kitOperation && !pull && !program) return null;
   const stop = new AbortController();
   io.signal = stop.signal;
   if (order) io.order = flags.get("start-only") === true ? "registering" : flags.has("start-sha256") ? "checking" : "preparing";
@@ -309,7 +311,7 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
   const leave = (): void => {
     if (writing) return writing.abort();
     // What works on this computer is ended first, and a run that somebody paid for stands: nobody pressed anything.
-    if (io.holds !== undefined) return stop.abort(LEFT);
+    if (program || io.holds !== undefined) return stop.abort(LEFT);
     if (forced) return;
     forced = true;
     stop.abort();
@@ -332,7 +334,7 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
       else io.err(message);
     }
   };
-  if (order) sig.on("SIGTERM", leave);
+  if (order || program) sig.on("SIGTERM", leave);
   sig.on("SIGINT", press);
   return {
     keepDelivered: kitOperation,
@@ -341,7 +343,7 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
     drain: () => (writing ??= new AbortController()).signal,
     off() {
       sig.off("SIGINT", press);
-      if (order) sig.off("SIGTERM", leave);
+      if (order || program) sig.off("SIGTERM", leave);
     },
   };
 }
@@ -427,7 +429,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
   const json = asked(head, "json") || (jsonByItself() && !asked(head, "human") && !bareVersion);
   const io = processIo(json);
   if (asked(head, "human")) io.human = true;
-  if (import.meta.main && renewal.enabled && !server) {
+  if (import.meta.main && renewal.enabled && !server && !localOnly) {
     if (bareVersion) installedCopy(process.execPath, process.env.RIGHTNOW_INSTALL_COPY ?? "");
     else renewal.announce(io, asked(head, "watch"), () => personHere(io, process.env));
   }
@@ -624,7 +626,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       });
     }
     if (name === "run") checkResumeTerminal(parsed, io);
-    profile = applyProfile(parsed, found.cmd, process.env, false, line =>
+    if (!found.cmd.localOnly) profile = applyProfile(parsed, found.cmd, process.env, false, line =>
       !namesRecord(line.flags) && forPerson(line, io, { person: personHere(io, process.env) }));
     stop = ctrlC(io, found.cmd.words, parsed.flags, interrupts);
     let pipeExit: number | undefined;
@@ -701,6 +703,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       if (missingModel) return emitError(io, name, withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed), parsed));
       return emitError(io, name, usage(e.message, "Keep --dry-run for a local preview. Nothing was sent."));
     }
+    if (found.cmd.localOnly) return emitError(io, name, e instanceof CliError ? withUsage(e, found.cmd) : describeUnexpected(e));
     // A command that orders signs in again with a sign-in that may order, in the call's workspace (core/human.ts forOrder).
     const workspace = parsed?.flags.get("workspace");
     const terminal = !io.json && io.tty?.out === true && io.tty.err === true;
@@ -723,13 +726,14 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
 
 
 const updating = import.meta.main && renewal.enabled && Bun.argv.length === 4 && Bun.argv[2] === "--renew-rightnow";
+const localOnly = import.meta.main && THEIR_PROGRAM && commandOf(beforeEnd(Bun.argv.slice(2)))?.cmd.localOnly;
 if (updating) await withOneUser(() => renewal.change(Bun.argv[3])).catch(() => false);
 // On Windows this same program starts a kit's server once a job holds it (kit/step-job.ts), and then does nothing else.
 const startsServer = isMainThread && import.meta.main && !updating && startsHeld(Bun.argv);
 if (startsServer) void startWords();
 if (isMainThread && import.meta.main && !startsServer && !updating) {
   closeOwnConsole();
-  const retry = !Bun.argv.includes("--version") && !Bun.argv.includes("report") && !Bun.argv.includes("mcp") ? faultLog.retry() : undefined;
+  const retry = !localOnly && !Bun.argv.includes("--version") && !Bun.argv.includes("report") && !Bun.argv.includes("mcp") ? faultLog.retry() : undefined;
   // The CLI a detached verify runs as (kit verify --detach) has no terminal to lose: a hangup does not stop it.
   if (process.env[DETACHED_ENV] === "1") process.on("SIGHUP", () => {});
   // The sign-in keeper (login --json, RIGHTNOW_LOGIN_KEEPER) waits on the browser the same way: the terminal that
@@ -745,7 +749,7 @@ if (isMainThread && import.meta.main && !startsServer && !updating) {
     try {
       const head = beforeEnd(Bun.argv.slice(2));
       const command = commandOf(head)?.cmd.words.join(" ") ?? (mcpServer(head) ? "mcp" : "help");
-      await faultLog.record(command, error, describeUnexpected(error), processIo(asked(head, "json")));
+      if (!localOnly) await faultLog.record(command, error, describeUnexpected(error), processIo(asked(head, "json")));
     } catch { /* The original exit stands. */ }
     return end(EXIT.failed);
   };

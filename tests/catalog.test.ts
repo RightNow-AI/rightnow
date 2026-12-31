@@ -433,17 +433,19 @@ describe("the guide and the prompt that starts an optimization", () => {
     expect(catalog.agent_short_prompt.length).toBeLessThan(1_600);
   });
 
-  test("the copied starter names its four yeses with their bounds, and installs with nothing but RightNow's own lines", () => {
-    const p = catalog.agent_start_prompt, four = p.slice(p.indexOf("I say yes to these four now."), p.indexOf("\n1. Look."));
-    expect(four.match(/^- /gm)).toHaveLength(4);
-    for (const bound of ["if it is missing or older than", "nothing else of mine and no file with keys or passwords", "time ten calls there", "into its own folder. Mine stays as it is."]) expect(four).toContain(bound);
+  test("the copied starter names its three yeses with their bounds, and installs with nothing but RightNow's own lines", () => {
+    const p = catalog.agent_start_prompt, three = p.slice(p.indexOf("I say yes to these three now."), p.indexOf("\n1. "));
+    expect(three.match(/^- /gm)).toHaveLength(3);
+    for (const bound of ["if it is missing or older than", "nothing else of mine and no file with keys or passwords", "time ten calls there"]) expect(three).toContain(bound);
+    // Nobody is asked in advance for a Python that most never need: the lend asks for it where it is.
+    expect(p).not.toContain("own Python");
     for (const command of [catalog.install.binary, catalog.install.powershell]) {
-      expect(four).toContain(command);
+      expect(three).toContain(command);
       expect(p.split(command)).toHaveLength(2);
     }
     // No other address and no other installer stands in it.
     expect(p.match(/https?:\/\/[^\s`]+/g)!.every(u => u.startsWith("https://www.rightnowai.co/cli/install."))).toBe(true);
-    // A yes for a lend is none of the four, and no yes of the four covers a private name.
+    // A yes for a lend is none of the three, and no yes of the three covers a private name.
     expect(p).toContain("Lending a computer always takes a yes of its own.");
     expect(p).toContain("Ask me first: before the name of a private model leaves");
   });
@@ -458,7 +460,7 @@ describe("the guide and the prompt that starts an optimization", () => {
       "Never ask for a password, key, token or card.",
       "Never send my prompts, weights, file paths or host names.",
       "Follow data.guide and data.never.",
-      "My yes covers only the four things above.",
+      "My yes covers only the three things above.",
       "Unless stopped, run the line in next, unchanged, when offered.",
       "Never repeat an order.",
       "Never run next automatically after a stop.",

@@ -120,10 +120,14 @@ interface Options {
   model?: string; revision?: string; kitDir?: string; systemOnly?: boolean;
   /** A fixture tree replaces the entire host, including its tools, home, caches and mount points. */
   root?: string; places?: Partial<Places>; run?: Run; space?: Room; budgetMs?: number; report?: Report;
+  /** For how long a GPU that stands here may let its driver's tool wait. 0: no second reading. */ patientMs?: number;
+  /** Hears that a second reading begins. */ waits?: () => void;
   download?: () => Promise<HfStart>; windows?: number | null;
 }
 
 const BUDGET = 1600, WORKER_GRACE = 280;
+/** A driver that nothing keeps loaded starts anew for each question of its tool, and that takes longer than all other readings together. rightnow connect waits as long. */
+const PATIENT = 20_000;
 function unknown(os: string): Machine {
   return { os, gpu: null, gpus: null, free_gpus: null, engine: null,
     checks: ["os", "gpu", "engine", "python3", "systemd", "disk", "user"].map(id => ({
@@ -176,10 +180,21 @@ function fallbackCards(machine: Report) {
   return machine.gpu_by_driver ? fromReport(machine.gpu_by_driver, null, null) : [];
 }
 
-/** Display only. The kit, run and check paths keep using their original Report and GPU selection. */
+/**
+ * Display only. The kit, run and check paths keep using their original Report and GPU selection. Where a GPU stands in this
+ * computer and its tool was only too slow for the short reading, everything is read once more with the time that it needs:
+ * a late answer is never told as no GPU.
+ */
 export async function readSetup(o: Options = {}) {
+  const { slow, ...first } = await readOnce(o), patient = o.patientMs ?? (o.root || o.budgetMs ? 0 : PATIENT);
+  if (!patient || first.machine.gpu || !slow) return first;
+  o.waits?.();
+  const { slow: _, ...second } = await readOnce(o, patient);
+  return second;
+}
+async function readOnce(o: Options, patient = 0) {
   const fixture = !!o.root, os = o.report?.os ?? (fixture ? "linux" : process.platform);
-  const budget = Math.min(o.budgetMs ?? BUDGET, BUDGET), f = new Reads(o.root ?? "", budget);
+  const budget = patient || Math.min(o.budgetMs ?? BUDGET, BUDGET), f = new Reads(o.root ?? "", budget);
   const until = Date.now() + Math.max(1, budget - WORKER_GRACE);
   const view: DisplayRead = { files: f, until, tools: new Map(), systemOnly: o.systemOnly };
   try {
@@ -275,7 +290,9 @@ export async function readSetup(o: Options = {}) {
     }
     // A timed-out model worker may never return a snapshot. Keep the approved arguments for the local retry.
     const retry = !setup.readings_complete ? { model: o.model, revision: o.revision, kitDir: o.kitDir } : undefined;
-    return { machine, setup, ready, working, retry };
+    // Where even the list of devices broke off or can't be read, nobody knows yet that none stands here.
+    const slow = inventoryTimedOut && (system.observations.length > 0 || cards.length > 0 || !system.known);
+    return { machine, setup, ready, working, retry, slow };
   } finally { f.stop(); view.versions?.files.stop(); }
 }
 

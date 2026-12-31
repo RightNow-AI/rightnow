@@ -18,13 +18,13 @@ import { checkedLines, fitHint, narrowed, nextLine, nextStep, ownLine, scopedLin
 import { cutWords, type RunLive } from "./run-live.ts";
 import { colourOn, dimLine, marks, paintLines } from "./core/style.ts";
 import { linesAgain } from "./models/road.ts";
-import { COPY_ENDED, COPY_QUESTION, copyFlags, copyIsGone, copyOffered, recordCopy, recordCopyStep, type MeasuredCopy } from "./converted-copy.ts";
+import { COPY_ENDED, COPY_QUESTION, copyFlags, copyIsGone, copyOffered, copyPair, recordCopy, recordCopyStep, type MeasuredCopy } from "./converted-copy.ts";
 import { answeredYes, quietEnter, quietKeys } from "./core/yes.ts";
 import { goalWords, reachedRows, type Goal, type Reached } from "./focus.ts";
 import { INTERACTIVE } from "./interactive.ts";
 import { modelOfLink } from "./machine/hf.ts";
 import { hubNameLine, sameModel } from "./model-check.ts";
-import { closedToday, ownNeeds, rootCanLend, sharedGpuFile, systemHere } from "./own/able.ts";
+import { closedToday, ownNeeds, rootCanLend, sharedGpuFile, systemHere, type Place } from "./own/able.ts";
 import { atLoad, callLoad, measuredLoad } from "./core/load.ts";
 import { cutTimes, HOLDS_ON_SAYS, timesFast } from "./core/times.ts";
 import { resolvedRevision } from "./core/read-workspace.ts";
@@ -39,6 +39,7 @@ import { writesNoText } from "./no-target.ts";
 import { examSays } from "./original-settings.ts";
 import { chooseGpus, gpuForm, ownRoadHere, placeSwitches, typedSpot, type Spot } from "./place.ts";
 import { cardFacts, type CardFacts } from "./prepared.ts";
+import { asksThere, FILES_FIRST, systemShut, PATH_THERE, runThere, typedThere, type There } from "./ssh-there.ts";
 import { namesMore } from "./own-sizes.ts";
 import { cardSays, halfSays, type CardWord, type HalfWord } from "./shared-card.ts";
 import { measuredCallSays, type AgentGain, type AgentWork } from "./run-agent.ts";
@@ -72,6 +73,10 @@ export interface PersonDeps {
   lend?: Lend;
   /** Tests alone: how long the Start page is asked once more. */
   page_ms?: number;
+  /** Where no run starts on this system: the question for the computer that has the GPU (ssh-there.ts). Left out: nobody is asked. */
+  there?: There;
+  /** Tests alone: what this computer is. */
+  system?: Place;
   /** What a run on this very computer still lacks here, in rightnow connect's own words. */
   lacks?: typeof lacksHere;
   /** The GPUs that a run on so many of them takes here, as --gpus names them. */
@@ -152,6 +157,27 @@ export function asPerson(p: Parsed): Parsed {
   const flags = placeSwitches(p);
   if (meansOne(p)) flags.set("count", "1");
   return copyParsed(p, { flags });
+}
+
+/** The options of an order that name a file of this computer. */
+const FILES = ["call", "models", "yours-today", "from-brief"];
+/** Their line for the computer that has the GPU, with the workspace of the sign-in that they chose here: its name is known here alone. */
+function lineThere(p: Parsed, files: readonly string[]): Next {
+  const profile = activeProfile(), typed = [...p.flags].filter(([k]) => !["json", "human", "profile"].includes(k));
+  return nextStep(["optimize"], { name: "model", value: p.flags.has("made-from") ? PATH_THERE : p.words[1]!.trim() },
+    { ...(profile && !p.flags.has("workspace") && { workspace: profile.workspace }), ...Object.fromEntries(typed), ...Object.fromEntries(files.map(k => [k, PATH_THERE])) });
+}
+/**
+ * No run starts on this system, whatever GPU is in it: before a sign-in and before anything is read, a person is asked for the
+ * name of the computer that has the GPU, and their line goes on there. Null: a run can start on this one, as far as its system goes.
+ */
+async function orderThere(p: Parsed, io: Io, env: Record<string, string | undefined>, d: There, system = systemHere()): Promise<Result | null> {
+  const shut = closedToday(system);
+  if (!shut || !systemShut(shut.reason) || !asksThere(io, env)) return null;
+  const files = FILES.filter(k => p.flags.has(k)), local = files.length > 0 || p.flags.has("made-from"), line = lineThere(p, files);
+  const went = local ? null : await runThere("optimize", line, io, env, d);
+  return went ?? { command: "optimize", data: { started: false, this_computer: { open: false, reason: shut.reason, says: shut.says.join(" ") } }, exit: "refused",
+    text: [marked(marks(env).going, shut.says[0]!), ...(local ? [told("Nothing was ordered."), told(FILES_FIRST)] : [told(SAYS.another)]), "", ...typedThere(line)].join("\n") };
 }
 
 /** What rightnow connect says of this computer after the yes, seen before it: what it refuses it for, or what the Python here lacks. A look that fails says nothing: connect looks again. */
@@ -403,7 +429,9 @@ async function withCopy(p: Parsed, io: Io, d: Pick<PersonDeps, "sure" | "ask">, 
       continue;
     }
     const pair = copy.model_commit + copy.copy_commit;
-    if (seen.has(pair) || io.signal?.aborted || !await ask(`${COPY_QUESTION} [y/N] `, io.signal))
+    const asks = !seen.has(pair) && !io.signal?.aborted;
+    if (asks) io.err(copyPair(copy));
+    if (!asks || !await ask(`${COPY_QUESTION} [y/N] `, io.signal))
       return { command: p.words[0]!, exit: "stopped", data: { started: false }, text: "Nothing was ordered. To go on, check a model that has .safetensors files." };
     seen.add(pair);
     if (p.flags.has("call") && p.flags.get("revision") !== copy.copy_commit)
@@ -470,11 +498,14 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
   const here = p.flags.get("gpu") === "here", noLend = p.flags.has("no-lend");
   if (noLend && !here) throw usage("--no-lend goes with --gpu here.", "Leave it out. Nothing was sent.");
   p = copyParsed(p, { flags: new Map([...p.flags].filter(([k]) => k !== "no-lend")) });
+  const typedLine = p;
   // A slip in the typed line is said at once, before a sign-in and before anything is asked of RightNow.
   // Reading it can add to it: the commit in a model's link. So the order goes on with what was read, never with a copy from before.
   p = asPerson(p);
   const given = p.words[1]?.trim() ?? "";
   d.typed?.(p);
+  const overThere = here && !noLend && d.there && (d.here ?? d.person ?? personHere(io, env)) ? await orderThere(typedLine, io, env, d.there, d.system) : null;
+  if (overThere) return overThere;
   let who: Result;
   try { who = await during("Signing in", () => d.run(["whoami"], inner)); } catch (e) {
     if (!(e instanceof CliError) || !SIGNED_OUT.includes(e.code) || unreadSignIn(e)) throw e;

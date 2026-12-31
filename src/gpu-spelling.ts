@@ -23,6 +23,22 @@ export function typedKind(part: string): string {
   return (words.length === 1 && !name.includes(".")) || words[0] === "here" || words.every(w => /^[a-z]+[0-9]+[a-z]?$/.test(w)) ? part : [deviceLabel(name), ...count].join(":");
 }
 
+/**
+ * How RightNow writes a GPU that no list of its names: the maker's or its own word, what kernels for it are compiled for or a digest
+ * of it, and the memory that this computer said. Its last part is that memory in whole GB, or "no" where none was read.
+ */
+export const BY_FACTS = /^(?:[a-z][a-z0-9.]{0,15}-(?<type>[a-z]+[0-9][0-9a-f]{1,3})|[a-z][a-z0-9]{0,15}---?(?<wide>[a-z][a-z0-9]*(?:(?:--[dh]|-)[a-z0-9]+)*)-|chip-[0-9a-f]{16})-(?<gb>no|[1-9][0-9]{0,3})gb$/;
+/** Such a GPU as a person reads it, in small or in capital letters. null: the word is a name. */
+export const factsWords = (word: string): string | null => {
+  const gb = BY_FACTS.exec(word.toLowerCase())?.groups?.gb;
+  return gb === undefined ? null : gb === "no" ? "GPU, memory not known" : `GPU, ${gb} GB`;
+};
+/** Whether a run's own name for its GPU ("GPU, 22 GB") says the memory of the kind that was ordered. */
+export const factsNamed = (kind: string, name: string): boolean => {
+  const words = factsWords(kind);
+  return words !== null && (name === words || name.endsWith(` ${words}`));
+};
+
 /** A name without what people write differently and no card differs in: capitals, blanks, dashes, underscores and dots. */
 const bare = (name: string): string => name.toLowerCase().replace(/[-_.\s]+/g, "");
 /** Drop whole words that describe no card, only when comparing with a list. */

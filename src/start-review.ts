@@ -1,4 +1,5 @@
 import type { Candidate, Target } from "./one-job.ts";
+import { factsNamed } from "./gpu-spelling.ts";
 import { gpuNamed } from "./kit/pull.ts";
 import { resolvedRevision } from "./core/read-workspace.ts";
 import { OURS, saysSpot, type Spot } from "./place.ts";
@@ -37,7 +38,7 @@ function settings(o: Request, model: string | null, kind: string | null, count: 
   // The Hub may restore the publisher's capitalization. A renamed repository is still different.
   if (!files) compare(r, "model", o.model.toLowerCase(), model?.toLowerCase());
   // A catalog kind must match exactly. A display name can also include a vendor, series or memory size.
-  const sameGpu = (want: string) => !kind || (kind.includes(" ") ? gpuNamed(kind, want) : kind.toLowerCase() === want);
+  const sameGpu = (want: string) => !kind || (kind.includes(" ") ? gpuNamed(kind, want) || factsNamed(want, kind) : kind.toLowerCase() === want);
   const matches = o.ask.candidates.some((c) => sameGpu(c.gpu_kind) && (count === null || c.gpu_count === count));
   if (!matches) r.different.push("hardware");
   else if (!kind || count === null) r.unconfirmed.push("hardware");
@@ -101,7 +102,9 @@ export function changedOnPage(o: Request, d: Readback | null, gpuName: (name: st
   const all: Changed[] = [], want = o.ask.candidates[0], have = choices?.[0];
   if (o.ask.candidates.length === 1 && choices?.length === 1 && want && have && KIND.test(have.gpu_kind) && Number.isSafeInteger(have.gpu_count) &&
       (have.gpu_kind !== want.gpu_kind || have.gpu_count !== want.gpu_count)) {
-    all.push({ setting: "hardware", prepared: `${want.gpu_count}x ${gpuName(want.gpu_kind)}`, started: `${have.gpu_count}x ${gpuName(have.gpu_kind)}` });
+    // Two GPUs of no list can read alike. Then each goes by its own word.
+    const say = want.gpu_kind !== have.gpu_kind && gpuName(want.gpu_kind) === gpuName(have.gpu_kind) ? (kind: string) => kind : gpuName;
+    all.push({ setting: "hardware", prepared: `${want.gpu_count}x ${say(want.gpu_kind)}`, started: `${have.gpu_count}x ${say(have.gpu_kind)}` });
   }
   const commit = resolvedRevision(o.body.hf_revision), ran = resolvedRevision(d.hf_revision);
   if (commit && ran && COMMIT.test(ran) && commit !== ran) all.push({ setting: "hf_revision", prepared: commit, started: ran });

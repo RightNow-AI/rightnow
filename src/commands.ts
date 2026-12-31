@@ -49,7 +49,7 @@ import { noteBench, noteReplays } from "./brief/asked.ts";
 import { briefCommand, SENDING_OPEN } from "./brief/command.ts";
 import { modelsCommand, modelsDigestFlag, modelsFlag, namesRecord, recordFlag } from "./models/road.ts";
 import { dataFits, SHORT_HELP, textFits, type ShortHelp } from "./short-help.ts";
-import { foldersOpen, lentHere, offerShown, ownCommand, ownPart } from "./own/road.ts";
+import { foldersOpen, lentHere, offerShown, ownCommand, ownPart, programCommand } from "./own/road.ts";
 import { ownLend } from "./lend-here.ts";
 import { todayHere, whoHere } from "./today.ts";
 import { checkHere, copyAtTerminal, endedHere, forPerson, inProcess, keepOnDisk, orderHere } from "./person-order.ts";
@@ -120,6 +120,8 @@ export interface Command {
   ends?: boolean;
   /** Runs only from the person's own shell, and is never an MCP tool. */
   shellOnly?: boolean;
+  /** No account, background requests or fault reporting, including on failure. */
+  localOnly?: true;
   /** Hands the words after `--` on to the engine as they are (kit serve, kit rollback). Every other command refuses them (main.ts). */
   engineArgs?: true;
   run(p: Parsed, io: Io): Promise<Result>;
@@ -260,6 +262,7 @@ const MODEL_CHECK_STEPS = "Model check in steps 2 and 4. Measuring is optional a
 /** The command for a computer that a person lends, where this release has it. */
 const OWN = ownCommand();
 const MODELS = modelsCommand();
+const PROGRAM = programCommand();
 /** The guide's part for a run on a person's own computer. Its flag is there exactly when the part is. */
 const OWN_PART = ownPart();
 /** What holds for all of it, then its numbered parts, each word as in the whole: an agent's host cuts a longer answer in the middle. */
@@ -353,7 +356,7 @@ export const COMMANDS: Command[] = [
       }
       const dir = str(p, "kit-dir"), model = target?.model;
       if (dir !== undefined && !model) throw usage("Use --kit-dir with --for ORG/NAME.");
-      const look = await readSetup({ ...target, kitDir: dir }), { machine, ready, working } = look;
+      const look = await readSetup({ ...target, kitDir: dir, waits: () => { if (!io.json) io.err("Waiting for the GPU's driver."); } }), { machine, ready, working } = look;
       const lending = ownCommand()?.DOCTOR_LENDING;
       const free = lending && machine.gpu && !machine.own_run && (!machine.own_wall || machine.own_wall.startsWith(lending.wall)) && !working ? machine.gpu.count : null;
       const today = todayHere(whoHere(process.env).who, free);
@@ -377,6 +380,7 @@ export const COMMANDS: Command[] = [
   briefCommand({ read: readServer, speed: measureServer }),
   SHAPE_COMMAND,
   ...(MODELS ? [MODELS.MODELS_COMMAND] : []),
+  ...(PROGRAM ? [PROGRAM.PROGRAM_COMMAND] : []),
   {
     words: ["guide"],
     summary: "Read the offline guide. Text shows a prompt, JSON the overview. Use --step N for details, --all for the full step or --part 1 if cut off. Only --check reads the website.",
@@ -607,7 +611,7 @@ export const COMMANDS: Command[] = [
       if (!named(p) || !forPerson(p, io, {})) return followsPress(p) ? watchPress(p, io, { start: c.run, run: inProcess(find) }) : copyAtTerminal(p, io, c.run(p, io), inProcess(find));
       // A terminal order signs in before its check. Ask the public list first for a folder.
       if (p.flags.has("made-from") && foldersOpen() && !await takesFolders(io.signal)) throw closedOrderFolder();
-      return orderHere(p, io, { run: inProcess(find), keep: keepOnDisk(), typed: q => { typedOrder(q); const says = linkSays(q); if (says) io.err(says); }, ...(OWN && { lend: ownLend(OWN) }) });
+      return orderHere(p, io, { run: inProcess(find), keep: keepOnDisk(), typed: q => { typedOrder(q); const says = linkSays(q); if (says) io.err(says); }, ...(OWN && { lend: ownLend(OWN) }), there: {} });
     } }
     : c.words.join(" ") === "check" ? { ...c, run: async (p: Parsed, io: Io) => { return named(p) && forPerson(p, io, {}) ? besideLink(await checkHere(p, io, { run: inProcess(find), check: c.run, typed: typedOrder }), p) : copyAtTerminal(p, io, c.run(p, io), inProcess(find)); } }
     : c.words.join(" ") === "run" ? { ...c, run: async (p: Parsed, io: Io) => { const r = await c.run(p, io); return forPerson(p, io, {}) ? endedHere(r) : r; } } : c).map(withBrief).map(saysNewer),
@@ -673,6 +677,7 @@ const EXAMPLES: Readonly<Record<string, string>> = {
   brief: "rightnow brief --url http://127.0.0.1:8000 --dry-run --json",
   shape: "rightnow shape --json",
   ...(MODELS ? { models: MODELS.MODELS_EXAMPLE } : {}),
+  ...(PROGRAM ? { program: PROGRAM.EXAMPLE } : {}),
   guide: "rightnow guide --step 1 --json",
   "trace import": "rightnow trace import requests.jsonl --out trace.json",
   "trace metrics": "rightnow trace metrics --url http://127.0.0.1:8000/metrics --seconds 600 --out trace.json",
@@ -1033,6 +1038,7 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
     ["brief", "Save your server's measurements."],
     ["shape", "Describe a private model locally."],
     ...(MODELS ? [["models", MODELS.MODELS_HELP.line] as const] : []),
+    ...(PROGRAM ? [["program", PROGRAM.LINE] as const] : []),
     ["bench", "Measure your engine's current speed."],
     ["trace", "Make and check a trace of your traffic."],
   ] },

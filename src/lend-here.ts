@@ -84,7 +84,7 @@ export const SAYS = {
 
 
 export { CTRL_C };
-export interface Taken { id: string; model: { repo: string; revision: string } }
+export interface Taken { id: string; model: { repo: string; revision: string } | { theirs: string; repo?: never } }
 /** `given`: the person said yes to all of it, so from here on a stop is a word on the run that stands here. `unused`: RightNow takes this computer back only while no order holds it. */
 export type Heard = { code: string; until: number; unused?: true } | { order: Taken } | { given: boolean };
 /** The page is done waiting. The person's stop remains available if a run arrives. */
