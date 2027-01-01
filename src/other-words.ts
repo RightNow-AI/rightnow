@@ -6,7 +6,9 @@ import { nextStep, personsScreen, type Next } from "./core/output.ts";
 import { DOCS_URL } from "./core/packages.ts";
 import { ID } from "./kit/manifest.ts";
 import { isModelId, modelOfLink } from "./machine/hf.ts";
+import { programRoad } from "./own/road.ts";
 import { endLending, lendingLines } from "./place.ts";
+import { modelPath, namesFile, noModelThere, TAKES } from "./their-files.ts";
 
 /**
  * Words that people type for something that has another name here, by what they mean. Spelling alone would point them
@@ -25,6 +27,8 @@ interface Line {
   agent?: string;
   /** Only where this release can lend a computer. */
   lends?: true;
+  /** Only where a run can start from the person's own running program. */
+  yours?: true;
   /** For a coding agent in place of that line: what it does cannot be taken back, and only the person decides it. */
   told?: string;
   /** It ends something, so it always takes the whole ID and never the word for the newest run. */
@@ -52,6 +56,12 @@ const LIST = { words: ["runs"] } as const;
 const lent = (of: "lend" | "end" | "pause" | "go"): Line[] => { const line = lendingLines()?.[of]; return line ? [{ ...line, lends: true }] : []; };
 const command = (words: readonly string[], run: string, next = false): Meaning => ({ words, lines: [{ says: MEANT, run }], command: run, ...(next ? { next: { words: run.split(" ") } } : {}) });
 
+/** What is open to someone who came with a part of a model or with a file. */
+const PARTS: readonly Line[] = [
+  { says: "From your own running program, in its folder", run: "program --new original.py", yours: true },
+  { says: "Whether a run of a public model can start", run: "check ORG/NAME --gpu KIND" },
+];
+
 const MEANINGS: readonly Meaning[] = [
   // The account.
   command(["auth", "signin", "sign-in", "signup", "sign-up", "register", "authenticate"], "login", true),
@@ -67,9 +77,12 @@ const MEANINGS: readonly Meaning[] = [
   { words: ["price", "prices", "pricing", "cost", "costs", "quote", "estimate", "fee", "fees"], command: "check",
     lines: [{ says: "What a run costs at most", run: "check ORG/NAME --gpu KIND" }], page: ["The public price page", PRICING_TEXT],
     hint: `It says what a run costs at most. The public price page: ${PRICING_TEXT}` },
-  { words: ["start", "order", "buy", "new", "create", "begin", "launch", "model", "make", "faster", "speedup", "accelerate", "tune", "compile", "kernel", "kernels"], command: "optimize",
+  { words: ["start", "order", "buy", "new", "create", "begin", "launch", "model", "make", "faster", "speedup", "accelerate", "tune", "compile"], command: "optimize",
     lines: [{ says: "Order a run for a model", run: "optimize ORG/NAME --gpu KIND" }],
     hint: "First `rightnow check ORG/NAME --gpu KIND` says whether it can start and what it costs at most. Only the person presses Start, in the browser." },
+  // One kernel, or one part of a model: no run takes it alone, so optimize is not what they mean.
+  { words: ["kernel", "kernels", "operator", "operators", "layer", "layers"], none: TAKES, lines: PARTS },
+  { words: ["adapter", "adapters", "lora"], none: "A run takes a whole model. Merge the adapter into its model first.", lines: PARTS },
   { words: ["demo", "trial", "try", "example", "examples"], none: "There is no demo run.", command: "check",
     lines: [{ says: "A check starts nothing and says what a run costs at most", run: "check ORG/NAME --gpu KIND" }] },
   { words: ["train", "training", "finetune", "fine-tune"], none: "RightNow trains no model.", command: "optimize",
@@ -151,13 +164,16 @@ export function otherWord(word: string, given: string | undefined, own: boolean,
     return { person: `How to update this copy of the program:\n${show("rightnow version --human")}\nrightnow update takes a newer kit.`,
       hint: "`rightnow version --human` says how to update this copy of the program. `rightnow update` takes a newer kit." };
   }
-  const found = MEANINGS.find(m => m.words.includes(word));
-  if (!found) return undefined;
-  const lines = (found.lines ?? []).filter(l => l.lends !== true || endLending() !== null);
+  const named = MEANINGS.find(m => m.words.includes(word));
+  if (!named) return undefined;
+  const model = given === undefined ? undefined : isModelId(given) ? given : modelOfLink(given)?.model;
+  // A file behind a word for an order: optimize takes a model's name, so it is not what they mean.
+  const file = given !== undefined && model === undefined && (named.command === "optimize" || named.lines === PARTS) && (modelPath(given, false) || namesFile(given)) ? noModelThere(given) : null;
+  const found: Meaning = file === null ? named : { words: named.words, none: [...(named.none && named.none !== TAKES ? [named.none] : []), file, TAKES].join("\n"), lines: PARTS };
+  const lines = (found.lines ?? []).filter(l => (l.lends !== true || endLending() !== null) && (l.yours !== true || programRoad() !== null));
   // A release that cannot lend a computer has nothing for a word that means just that.
   if (found.lines && !lines.length && !found.page && !found.none) return undefined;
   const id = given !== undefined && wordShown(given) !== null && (ID.test(given) || SHORT_RUN_ID.test(given)) ? given : undefined;
-  const model = given === undefined ? undefined : isModelId(given) ? given : modelOfLink(given)?.model;
   const filled = (l: Line): string => {
     const reads = /^(?:run|logs) /.test(l.run);
     return l.run.replace("RUN_ID", id ?? (given === undefined && !l.ends && (reads || own) ? "last" : "RUN_ID")).replace("ORG/NAME", model ?? "ORG/NAME");
@@ -172,7 +188,7 @@ export function otherWord(word: string, given: string | undefined, own: boolean,
   ].join("\n");
   const plain = lines.length === 1 && [MEANT, "Try"].includes(lines[0]!.says);
   const hint = found.hint ?? (plain ? undefined : [
-    ...(found.none ? [found.none] : []),
+    ...(found.none ? [found.none.replaceAll("\n", " ")] : []),
     ...lines.filter(l => !l.told).map(l => `${l.says}: \`rightnow ${l.agent ?? l.run}\`.`),
     ...lines.flatMap(l => l.told ?? []),
     ...(found.page ? [`${found.page[0]}: ${found.page[1]}`] : []),

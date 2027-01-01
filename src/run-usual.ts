@@ -100,13 +100,17 @@ const HOURS_FROM = 120;
 export const minutesWords = (n: number): string => (n >= HOURS_FROM ? span(n * 60) : `${n} ${n === 1 ? "minute" : "minutes"}`);
 const about = (usual: number): string => `sually about ${minutesWords(usual)}`;
 export const LONGER = "onger than usual, nothing for you to do";
+/** So many minutes may a step bring nothing new: 30, or twice the time that it usually takes, where that is longer. */
+export const quietAfter = (usual = 0): number => Math.max(30, 2 * usual);
+/** After that nobody here knows any more that there is nothing to do. */
+const longer = (usual: number, ran: number | undefined): string => ran !== undefined && ran > quietAfter(usual) ? "onger than usual" : LONGER;
 
 /** What a person reads of it, one sentence a line, each within 78 columns. */
 export function stepSays(t: Pick<StepTime, "step" | "usual_minutes" | "so_far_minutes" | "longer_than_usual">): string[] {
   const { usual_minutes: usual, so_far_minutes: ran } = t;
   if (usual === undefined) return [];
   const so = !ran ? "" : `, ${usual < HOURS_FROM && ran < HOURS_FROM ? ran : span(ran * 60)} so far`;
-  return [`${PHRASE[t.step]}. U${about(usual)}${so}.`, ...(t.longer_than_usual ? [`L${LONGER}.`] : [])];
+  return [`${PHRASE[t.step]}. U${about(usual)}${so}.`, ...(t.longer_than_usual ? [`L${longer(usual, ran)}.`] : [])];
 }
 
 /** The time of a step that runs, or null where there is nothing to say of it. A start in the future is no start. */
@@ -133,7 +137,7 @@ export function stepLive(at: { step: UsualStep; at: number | null }, time: StepT
   const { usual_minutes: usual, so_far_minutes: ran } = time;
   if (usual === undefined) return [];
   if (ran === undefined) return [`u${about(usual)}`];
-  return time.longer_than_usual ? [span(ran * 60), `l${LONGER}`] : [span(Math.round((now - at.at!) / 1_000)), `u${about(usual)}`];
+  return time.longer_than_usual ? [span(ran * 60), `l${longer(usual, ran)}`] : [span(Math.round((now - at.at!) / 1_000)), `u${about(usual)}`];
 }
 
 /** What an agent does with it: its person hears it once a step, and once more when it takes longer than usual. */

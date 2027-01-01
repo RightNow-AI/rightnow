@@ -5,13 +5,14 @@ import { CliError, usage } from "./core/errors.ts";
 import { pathArg } from "./core/files.ts";
 import { atLoad } from "./core/load.ts";
 import { KIT_IN_PRICE, NO_KIT_LINES, usd, type KitPayment } from "./core/money.ts";
+import { readWithheld } from "./money-back.ts";
 import type { Next } from "./core/output.ts";
 import { diskShort, diskShortSay, type DiskShort } from "./disk.ts";
 import { whenHere } from "./core/clock.ts";
 import { factsWords, halfNamed, sized, typedKind, type ListedGpu } from "./gpu-spelling.ts";
 import { countWords, insteadFor, insteadWords, readInstead } from "./offer.ts";
 import { GATED } from "./signature.ts";
-import { clauseOf, exactFact, exactStep, MODEL_STEP, type WhyExact } from "./why-exact.ts";
+import { clauseOf, exactFact, exactStep, modelStep, type WhyExact } from "./why-exact.ts";
 
 /**
  * The one job (RightNow's one-job order contract, v1): "reach this latency, on one of these GPUs, tell me the best fit".
@@ -663,7 +664,8 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   remote_code: "these model files did not pass the check",
   pickle_weights: "these model files did not pass the check",
   gated: "the model is gated on Hugging Face",
-  internal: clauseOf(MODEL_STEP),
+  // What is said of a private model depends on today's list, so it is asked each time.
+  get internal() { return clauseOf(modelStep()); },
   unreadable: "the model did not read on Hugging Face",
   trillion: "the model is in the trillion range",
   listing_unread: "Hugging Face did not give this model's file list, or it could not be read",
@@ -801,6 +803,8 @@ export interface RunCost {
   held_cents: number | null;
   charged_cents: number | null;
   returned_cents: number | null;
+  /** What of it paid an older amount (money-back.ts). */
+  balance_withheld_cents?: number | null;
 }
 
 /**
@@ -862,7 +866,7 @@ function readCost(v: unknown): RunCost | null {
   const held = cents(c.held_cents);
   const returned = cents(c.returned_cents);
   const charged = cents(c.charged_cents) ?? (held !== null && returned !== null && held >= returned ? held - returned : null);
-  return held === null && charged === null && returned === null ? null : { held_cents: held, charged_cents: charged, returned_cents: returned };
+  return held === null && charged === null && returned === null ? null : { held_cents: held, charged_cents: charged, returned_cents: returned, ...readWithheld(c.balance_withheld_cents, returned) };
 }
 
 /** The run's target, best fit, fit table, cost, end time and kits per GPU type, as closed words and numbers; null when absent. */

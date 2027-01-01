@@ -2,7 +2,7 @@ import { near } from "./core/args.ts";
 import { ERRORS } from "./core/codes.ts";
 import { usage, CliError } from "./core/errors.ts";
 import { requestLoad } from "./core/load.ts";
-import { GOALS, holdFocus, holdShape, type Goal } from "./focus.ts";
+import { GOALS, goalMeant, GOALS_TODAY, holdFocus, holdShape, type Goal } from "./focus.ts";
 import { PREFERENCES } from "./job/job.ts";
 import { dropListWords, keepListWords, type GpuNames } from "./list-words.ts";
 import { countWords, loadToday, offerOf } from "./offer.ts";
@@ -70,9 +70,9 @@ const didYouMean = (word: string | undefined): string => (word ? `Did you mean $
 export function refuseUnknown(words: Words, list: Catalog | null | undefined = seenList()?.list): void {
   const word = unknownWord(words, list);
   if (!word) return void (words.focus && holdShape(words.focus));
-  const { flag, given } = word, known = [...new Set([...OURS[flag], ...listed(flag, list)])], close = meant(given, known);
+  const { flag, given } = word, known = [...new Set([...OURS[flag], ...listed(flag, list)])], close = meant(given, known) ?? (flag === "focus" ? goalMeant(given) : undefined);
   throw new CliError("usage", `This version of rightnow knows no ${NOUN[flag]} named ${given}.`, "usage",
-    `${didYouMean(close)}It knows ${known.join(", ")}. RightNow may take a newer one: rightnow catalog lists today's. Nothing was sent.`,
+    `${didYouMean(close)}It knows ${known.join(", ")}. ${flag === "focus" ? GOALS_TODAY : "RightNow may take a newer one: rightnow catalog lists today's."} Nothing was sent.`,
     { data: { flag, given, known, ...(close && { nearest: close }), sent: false } });
 }
 

@@ -49,6 +49,7 @@ import { noteBench, noteReplays } from "./brief/asked.ts";
 import { briefCommand, SENDING_OPEN } from "./brief/command.ts";
 import { modelsCommand, modelsDigestFlag, modelsFlag, namesRecord, recordFlag } from "./models/road.ts";
 import { dataFits, SHORT_HELP, textFits, type ShortHelp } from "./short-help.ts";
+import { systemHere } from "./own/able.ts";
 import { foldersOpen, lentHere, offerShown, ownCommand, ownPart, programCommand } from "./own/road.ts";
 import { ownLend } from "./lend-here.ts";
 import { todayHere, whoHere } from "./today.ts";
@@ -266,18 +267,18 @@ const PROGRAM = programCommand();
 /** The guide's part for a run on a person's own computer. Its flag is there exactly when the part is. */
 const OWN_PART = ownPart();
 /** What holds for all of it, then its numbered parts, each word as in the whole: an agent's host cuts a longer answer in the middle. */
-const [OWN_ALWAYS = "", ...OWN_PARTS] = (OWN_PART ?? "").split(/^(?=## \d+\. )/m).map(text => text.trimEnd());
+const ownPartsOf = (whole: string): [string, string[]] => { const [always = "", ...parts] = whole.split(/^(?=## \d+\. )/m).map(text => text.trimEnd()); return [always, parts]; };
 const ownPartLine = (n: number): string => `\`rightnow guide --own --part ${n} --json\``;
-const OWN_FIRST = [OWN_ALWAYS, "", "## The parts", "", "Read the part of your next step to its end before you take that step. Short ones that follow come with it.", "",
-  ...OWN_PARTS.map((text, i) => `- ${ownPartLine(i + 1)}: ${/^## (.*)/.exec(text)![1]}`)].join("\n") + "\n";
+const ownFirst = ([always, parts]: ReturnType<typeof ownPartsOf>): string => [always, "", "## The parts", "", "Read the part of your next step to its end before you take that step. Short ones that follow come with it.", "",
+  ...parts.map((text, i) => `- ${ownPartLine(i + 1)}: ${/^## (.*)/.exec(text)![1]}`)].join("\n") + "\n";
 /** One part, with the ones after it that still fit into one answer: each further call can be a question of the agent's host. */
-function ownPartFrom(n: number): string {
+function ownPartFrom(n: number, parts: readonly string[]): string {
   let end = n;
-  const text = (to: number): string => OWN_PARTS.slice(n - 1, to).join("\n\n");
+  const text = (to: number): string => parts.slice(n - 1, to).join("\n\n");
   // Leave room for the reminder, the next line and the wrapper of a 4,096-byte answer.
-  while (end < OWN_PARTS.length && Buffer.byteLength(JSON.stringify(text(end + 1))) <= 3_600) end++;
+  while (end < parts.length && Buffer.byteLength(JSON.stringify(text(end + 1))) <= 3_600) end++;
   return ["What stands under Always in `rightnow guide --own --json` holds here too.", "", text(end),
-    ...(end < OWN_PARTS.length ? ["", `Next in the guide: ${ownPartLine(end + 1)}`] : [])].join("\n") + "\n";
+    ...(end < parts.length ? ["", `Next in the guide: ${ownPartLine(end + 1)}`] : [])].join("\n") + "\n";
 }
 /** A model is named, so the questions at a person's own terminal are about that one. The record of a real call brings its own answers. */
 const named = (p: Parsed): boolean => !namesRecord(p.flags);
@@ -330,6 +331,7 @@ export const COMMANDS: Command[] = [
       if (report) try {
         const file = out === undefined ? null : freshOut(pathArg(out), false);
         // Count the original observations before the local JSON groups devices. No sign-in or model is needed.
+        await ownCommand()?.askOpens(process.env, io.signal);
         const { machine, setup } = await readSetup({ systemOnly: true });
         const text = supportReport({ ...machine, setup }, { installed: programHere(process.execPath)?.how, target: versionData().target, errors: lastErrors(process.env, COMMANDS.map(c => c.words.join(" "))) });
         if (file !== null) writeOutFile(file, text + "\n", { force: false });
@@ -356,7 +358,9 @@ export const COMMANDS: Command[] = [
       }
       const dir = str(p, "kit-dir"), model = target?.model;
       if (dir !== undefined && !model) throw usage("Use --kit-dir with --for ORG/NAME.");
-      const look = await readSetup({ ...target, kitDir: dir, waits: () => { if (!io.json) io.err("Waiting for the GPU's driver."); } }), { machine, ready, working } = look;
+      // Asked only where a word of RightNow's could open this very computer, so nobody else waits for it.
+      await ownCommand()?.askOpens(process.env, io.signal);
+      const look = await readSetup({ ...target, kitDir: dir, waits: inWindows => { if (!io.json) io.err(inWindows ? "Waiting for Windows to answer." : "Waiting for the GPU's driver."); } }), { machine, ready, working } = look;
       const lending = ownCommand()?.DOCTOR_LENDING;
       const free = lending && machine.gpu && !machine.own_run && (!machine.own_wall || machine.own_wall.startsWith(lending.wall)) && !working ? machine.gpu.count : null;
       const today = todayHere(whoHere(process.env).who, free);
@@ -426,11 +430,13 @@ export const COMMANDS: Command[] = [
       if (p.flags.has("part") && bool(p, "all")) throw usage("Choose either --part or --all.", "rightnow guide --step 1 --part 1");
       if (OWN_PART !== null && bool(p, "own")) {
         if (["check", "step", "plan", "all", "mcp"].some(f => p.flags.has(f))) throw usage("Use --own alone or with --part.");
-        const parts = OWN_PARTS.length, part = p.flags.has("part") ? Number(str(p, "part")) : undefined;
+        // The text was made when this program began. Inside Windows it hangs on RightNow's word, which only this call can ask for.
+        if (systemHere().system === "wsl") await ownCommand()?.askOpens(process.env, io.signal);
+        const whole = systemHere().inWindows ? ownPart() ?? OWN_PART : OWN_PART, split = ownPartsOf(whole), parts = split[1].length, part = p.flags.has("part") ? Number(str(p, "part")) : undefined;
         // At a terminal nothing is cut: a person reads the whole way at once.
-        if (part === undefined) return { command: "guide", data: { scope: "own", guide: OWN_FIRST, prompt: null, parts }, text: OWN_PART.trimEnd() };
+        if (part === undefined) return { command: "guide", data: { scope: "own", guide: ownFirst(split), prompt: null, parts }, text: whole.trimEnd() };
         if (!Number.isInteger(part) || part < 1 || part > parts) throw usage(`With --own, --part takes a whole number, 1 to ${parts}.`, "rightnow guide --own --json names them.");
-        const guide = ownPartFrom(part);
+        const guide = ownPartFrom(part, split[1]);
         return { command: "guide", data: { scope: "own", guide, prompt: null, part, parts }, text: guide.trimEnd() };
       }
       if (bool(p, "mcp")) {
@@ -1141,6 +1147,7 @@ const ORDER_FLAGS = {
   ours: ["", OURS_HELP],
   ...modelsFlag(), ...recordFlag(),
   "from-brief": ["FILE", "Preview missing settings from a local brief. Typed settings win."],
+  ...(SENDING_OPEN && { brief: ["SENT", "Your server's numbers, as rightnow brief --send named them."] as [string, string] }),
   revision: ["COMMIT", "Use the full Hugging Face commit you chose.\nGive 40 lowercase hexadecimal characters."],
   gpu: ["KIND", "GPU type, or here for this machine's. Up to four, by commas.\n--gpu here reads this machine's GPU type and count.\nFor an unlisted GPU a check also sends maker, name, type, memory,\nfree memory and free disk."],
   count: ["N", "One GPU by default. With here, read the local count.\nFor several types use --count, or KIND:N for each."],
@@ -1178,6 +1185,7 @@ const ONE_WORKSPACE = ["SLUG", "Only in this workspace, by its slug."] as const;
 const OWN_ORDER = {
   ours: ["", OURS_HELP],
   "from-brief": ["FILE", "Use missing settings from a local brief. Typed settings win."],
+  ...(SENDING_OPEN && { brief: ["SENT", "Your server's numbers, as rightnow brief --send named them."] as [string, string] }),
   "target-ms": ["MS", "With --at-load, target ms per token after the first. No promise."],
   "at-load": ["N", "How many requests at once the target is for."],
   "usual-load": ["N", "Usual concurrent requests without a target. For the Start page alone."],
@@ -1655,7 +1663,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       "Kits for your Python code use write-protected folders. To delete one on Linux or macOS, run chmod -R u+w FOLDER first.\n" +
       "Allow HTTPS on port 443 to www.rightnowai.co for access. Downloads use kits.rightnowai.co and storage.googleapis.com. Keep the download link private.",
     arg: "RUN_ID",
-    flags: { dir: ["DIR", "Kit home. Defaults to the current folder. Use a separate folder for each run."], gpu: ["KIND", "The GPU type whose kit to pull (default: the run's best fit)."],
+    flags: { dir: ["DIR", "Kit home. Defaults to the current folder. Use a separate folder for each run."], gpu: ["KIND", "The GPU type whose kit to pull, or here for this computer's GPU (default: the run's best fit)."],
       refresh: ["", "Ask RightNow for the current kit and check access even with a checked local copy."], shared: SHARE_KIT_FLAG, ...DOWNLOAD_FLAGS,
       post: ["", "Tell RightNow the error code of a refused kit."], "no-send": ["", "Keep error codes local (default)."] },
   },

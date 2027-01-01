@@ -140,7 +140,7 @@ export class Plain {
       let said: Record<string, unknown> = {};
       try { said = JSON.parse(text) as Record<string, unknown>; } catch { /* it became nobody */ }
       const no = code !== 0 ? "user" : (["python", "model", "card", "sounds"] as const).find(k => said[k] !== true);
-      if (no) throw stays(no === "sounds" ? what : no, model);
+      if (no) throw stays(no === "sounds" ? what : no === "model" && kit.step.model.theirs !== undefined ? "program" : no, model);
       return me;
     } catch (e) {
       me?.end();
@@ -149,7 +149,7 @@ export class Plain {
   }
 
   words(words: readonly string[]): string[] {
-    return [this.python, "-I", this.program, String(this.id), String(this.id), this.groups.length > 0 ? this.groups.join(",") : "-", ...words];
+    return [this.python, "-I", "-B", this.program, String(this.id), String(this.id), this.groups.length > 0 ? this.groups.join(",") : "-", ...words];
   }
 
   /** `env` is always checkEnv's list of names, never root's whole environment. Root's places are closed to this user, so each is one of its own. */
@@ -181,6 +181,8 @@ const WHY = {
   user: ["This machine gives no other user", `Start it from an ordinary user's shell, ${AS_ROOT}.`],
   python: ["That user cannot use the Python that was found here", `Activate an environment that every user can read, outside /root, ${AS_ROOT}.`],
   model: ["That user cannot read the model's files", `Move the model to a folder that every user can read, outside /root, and pass it with --model, ${AS_ROOT}.`],
+  // The copy lies in the home of the user who made it, and a check finds it nowhere else.
+  program: ["That user cannot read the copy of your program", "Go on as root with --as-root. Or, from an ordinary user's shell, run rightnow program original.py and then this check."],
   card: ["That user cannot open the GPU", `Give the GPU's device files a group of their own, ${AS_ROOT}.`],
   // Recordings of people are not to be opened to every user of a machine, so no other place is proposed for them.
   sounds: ["That user cannot read the recordings", `Start it from the shell of a user who can, ${AS_ROOT}.`],
@@ -188,4 +190,4 @@ const WHY = {
   rows: ["That user cannot read the file with your requests", `Start it from the shell of a user who can, ${AS_ROOT}.`],
 } as const;
 const stays = (what: keyof typeof WHY, model?: string): CliError => new CliError("start_refused", `This shell is root, and a kit runs as an ordinary user. ${WHY[what][0]}, so nothing was started.`, "refused", WHY[what][1],
-  { data: { as_root_needed_for: what, ...(what === "model" && model !== undefined && { model_dir: model }) }, retry: false });
+  { data: { as_root_needed_for: what === "program" ? "model" : what, ...((what === "model" || what === "program") && model !== undefined && { model_dir: model }) }, retry: false });

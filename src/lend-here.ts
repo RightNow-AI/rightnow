@@ -40,6 +40,7 @@ export const SAYS = {
   window: "Another window on this computer lends it already. Its code stands there: choose the machine with that code.",
   itself: typeof OWN_ROAD_LEFT_OUT === "undefined" ? "This computer is lent already, and that goes on by itself. rightnow connect --status shows its code: choose the machine with that code." : "", by_itself: "on this computer, and goes on by itself",
   works: (id: string, away = "on this computer, in another window"): string => `Run ${id} works ${away}. A computer takes one run at a time.`,
+  unsure: (id: string, says: string): string => `Run ${id} has this computer. ${says}`,
   waits: (id: string, soon = false): string => `Run ${id} waits for this computer. ${soon ? AGAIN_SOON : "This goes on with it:"}`,
   unsaid: (id: string): string => `You asked to stop run ${id}. RightNow did not confirm it. Try again:`,
   another: "Nothing new was lent and nothing was ordered. For a run on another computer, add --no-lend.",
@@ -94,7 +95,7 @@ export interface LendAsk { between?: string; count?: number; longest?: number; w
 /** The road to a run on this computer, where this release has it. A test plays it. */
 export interface Lend {
   /** What stands here already, by the files of an earlier start alone. `works`: a window lends this computer now. `away`: where that window is, if this program cannot see it. `stopped`: its person stopped it, and RightNow did not confirm that yet. */
-  stands(): Promise<{ what: "run" | "offer" | "unread"; run: string | null; works: boolean; /** No window holds it: it goes on by itself (own/keeper.ts). */ itself?: true; away?: string; stopped?: true; /** That run has not begun here. */ waits?: true } | null>;
+  stands(): Promise<{ what: "run" | "offer" | "unread"; run: string | null; works: boolean; /** No window holds it: it goes on by itself (own/keeper.ts). */ itself?: true; away?: string; /** Nobody can know yet whether that one still works: the words for it. */ unsure?: string; stopped?: true; /** That run has not begun here. */ waits?: true } | null>;
   start(ask: LendAsk, io: LendIo, heard: (what: Heard) => void): Promise<Result>;
   /** What of a run is still on this computer, by a look alone. */
   left?(): readonly string[];
@@ -114,8 +115,9 @@ type Own = NonNullable<ReturnType<typeof ownCommand>>;
 /** The real one: rightnow connect in this process. */
 export const ownLend = (own: Own, env: Record<string, string | undefined> = process.env): Lend => ({
   async stands() {
-    const here = await standsHere(env), { itself, away, stopped, waits } = own.lentHere(env) ?? {};
-    return here && { what: here.what, run: here.run, works: own.worksHere(own.ownRoot(env)), ...(itself && { itself }), ...(away && { away }), ...(stopped && { stopped }), ...(waits && { waits }) };
+    const here = await standsHere(env), seen = own.seenHere(env), { itself, away, unsure, stopped, waits } = seen ?? {}, works = seen ? seen.works : own.worksHere(own.ownRoot(env));
+    // An offer that nobody holds any more is none.
+    return here && (works || here.what !== "offer") ? { what: here.what, run: here.run, works, ...(itself && { itself }), ...(away && { away }), ...(unsure && { unsure }), ...(stopped && { stopped }), ...(waits && { waits }) } : null;
   },
   async start({ between, count, longest, workspace_id, model, revision, folder, resumes }, io, heard) {
     const typed = ["connect", ...(between === undefined ? [] : ["--between", between]),

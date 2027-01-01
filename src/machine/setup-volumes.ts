@@ -31,7 +31,7 @@ async function removable(f: Reads, mount: Mount | null) {
   return value === "1" ? true : value === "0" ? false : null;
 }
 
-export async function readVolumes(f: Reads, all: Mount[], places: Places, read: Promise<ModelRead | null>, space: Room = statfs) {
+export async function readVolumes(f: Reads, all: Mount[], places: Places, read: Promise<ModelRead | null>, space: Room = statfs, /** The Windows drive that holds these disks, where no model was read with it. null: it was not read. */ drive?: Promise<number | null>) {
   const virtual = (p: string) => f.root ? "/" + relative(f.root, p).split(sep).join("/") : p;
   const rooms = new Map<string, Promise<ReturnType<typeof diskSpace> | null>>();
   const room = (path: string, key: string, m: Mount | null) => {
@@ -109,7 +109,7 @@ export async function readVolumes(f: Reads, all: Mount[], places: Places, read: 
     add(m.device, m, f.path(m.at));
   await Promise.all(jobs);
   // As in readyFor, the Windows disk also has to hold a file on the Linux virtual disk.
-  const host = model?.windows;
+  const host = model ? model.windows : await drive;
   if (host !== undefined) for (const v of volumes) {
     if (!v.network && v.free_bytes !== null) v.free_bytes = amount(host) ? Math.min(v.free_bytes, host) : null;
   }

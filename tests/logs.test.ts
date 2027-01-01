@@ -13,6 +13,7 @@ import { dayLine, eventLine, followLogs, LOG_HEAD, LOGS_COMMAND, pageFrom, passi
 import { marks } from "../src/core/style.ts";
 import { argvOf, toolList } from "../src/mcp.ts";
 import { readRun, waitForRun, withDetail, type WaitClock } from "../src/remote.ts";
+import { ownRunSay } from "../src/run-own.ts";
 
 /**
  * `rightnow logs RUN`: pages read in order and chained by next, only new events shown while following, and every event
@@ -831,6 +832,20 @@ test("the log of a run on the person's own machine opens with where that machine
       const text = person.outs.join("\n");
       expect(text).toMatch(said);
       expect(text).not.toMatch(not);
+    } finally { api.stop(); }
+  }
+});
+
+test("the log of a run whose own machine is silent says since when and what helps there, in the words of the run itself", async () => {
+  const own_run = { state: "away", last_heard_utc: "2026-12-23T09:00:00Z", returns_by_utc: "2026-12-23T10:00:00Z" } as const, plain = (text: string) => text.replace(/\s+/g, " ");
+  const running = { schema: "optimization-run-live.v1", id: RUN, phase: "running", stage: "measuring_stock", now: "measuring_stock", updated_at: null, ends_by: "2026-12-23T20:00:00Z" };
+  for (const live of [running, null]) for (const follow of [true, false]) for (const machine of [own_run, { state: "working" }]) {
+    const api = eventsApi({ "": page([ev(1, { stage: "measuring_stock", status: "started" })], { more_expected: false }) }, { schema: "optimization-run-detail.v1", id: RUN, live }, { id: RUN, state: "measuring", kit_state: "locked", result: null, runs_on: "theirs", own_run: machine });
+    try {
+      const person = testIo();
+      await followLogs({ session: sessionFor(api.url), id: RUN, follow, tail: null, after: null, io: person.io, clock: testClock() });
+      const text = plain(person.outs.join("\n"));
+      for (const says of ownRunSay(own_run, false)) expect(text.includes(plain(says)), `${says} ${follow}`).toBe(machine === own_run);
     } finally { api.stop(); }
   }
 });

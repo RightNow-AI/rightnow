@@ -29,14 +29,34 @@ export const chargedFor = (stopped: boolean): string => (stopped ? "for this run
  * sum. `end`: whether RightNow confirmed no gain, or the buyer stopped it. A figure of the fixed part is never sent, and one
  * that comes is not read: it stands in the returned amount.
  */
-export function moneyBack(body: Record<string, unknown>, money: { charged: number; returned: number } | null, whole: string | null, end: "no_gain" | "stopped" | "other" = "no_gain"): { back: string[]; charged: string | null } {
+export function moneyBack(body: Record<string, unknown>, money: { charged: number; returned: number; withheld?: number | null | undefined } | null, whole: string | null, end: "no_gain" | "stopped" | "other" = "no_gain"): { back: string[]; charged: string | null } {
   if (whole !== null) return { back: [whole], charged: null };
   if (money === null) return { back: [], charged: null };
-  const part = end === "no_gain" && money.charged > 0 && body.no_fixed_part !== true ? BACK.get(body.fixed_part_returned) : undefined;
+  // Which part of the return the older amount took is not said, so no part is named as back beside it.
+  const part = end === "no_gain" && money.withheld === undefined && money.charged > 0 && body.no_fixed_part !== true ? BACK.get(body.fixed_part_returned) : undefined;
   return {
-    back: money.returned <= 0 ? [] : [`${usd(money.returned)} is back on your balance.`, ...(part ? [`${part} is back on your balance for your next run. It is included in this amount.`] : [])],
+    back: money.returned <= 0 ? [] : [...onBalance(money.returned, money.withheld), ...(part ? [`${part} is back on your balance for your next run. It is included in this amount.`] : [])],
     charged: money.charged <= 0 ? null : `${usd(money.charged)} was charged ${chargedFor(end === "stopped")}.`,
   };
+}
+
+/**
+ * What of a return paid an older amount before the rest reached the balance, by RightNow's own word to the payer alone. Left out: it
+ * said nothing of one, or zero. Null: what it said is no part of this return, and then no figure of the balance is said at all.
+ */
+export interface Withheld { balance_withheld_cents?: number | null }
+export function readWithheld(said: unknown, returned: number | null): Withheld {
+  if (said === undefined || said === 0 || returned === null) return {};
+  return { balance_withheld_cents: typeof said === "number" && Number.isSafeInteger(said) && said > 0 && said <= returned ? said : null };
+}
+/** The amounts of a run while they are not final. */
+export const notFinal = <T extends object>(money: T) => ({ ...money, charged_cents: null, returned_cents: null, balance_withheld_cents: undefined });
+/** How much of a return is on the balance. Only what an older amount took of it changes the one sentence. */
+export function onBalance(returned: number, withheld?: number | null): string[] {
+  if (withheld === undefined) return [`${usd(returned)} is back on your balance.`];
+  if (withheld === null) return ["Its run page says what went back to your balance."];
+  if (withheld === returned) return [`${usd(returned)} was returned, and all of it settled an older amount that was open.`];
+  return [`${usd(returned - withheld)} is back on your balance.`, `${usd(withheld)} of the return settled an older amount that was open.`];
 }
 
 export const usableUntil = (day: string): string => `Usable until ${day}.`;

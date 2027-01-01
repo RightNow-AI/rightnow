@@ -8,7 +8,7 @@ import { runChild } from "../core/child.ts";
 import { firstOnPath, isSystemProgram, outsideProject, personsOwn, personsProgram, systemHome, systemPath, systemProgram, type Look } from "../core/programs.ts";
 import { homeMask } from "../core/files.ts";
 import { GB } from "../core/size.ts";
-import { ALL_GPUS, closedToday, containerShare, IN_WINDOWS, kitsOn, MAC_TODAY, macToday, nameOf, RENT_GPU, sharedGpuFile, systemHere, WINDOWS_DRIVE, WSL_ROAD, WSL_UNREAD, WSL_USE } from "../own/able.ts";
+import { ALL_GPUS, anyMaker, closedToday, containerShare, insideWindows, IN_WINDOWS, kitsOn, MAC_TODAY, macToday, nameOf, RENT_GPU, sharedGpuFile, systemHere, WINDOWS_DRIVE, WSL_UNREAD, WSL_USE } from "../own/able.ts";
 import { homeSpace, ownCommand } from "../own/road.ts";
 import { AMD_PICKS, NVIDIA_PICKS } from "./gpu-languages.ts";
 import { readDriverFiles, runtimeSays, sureName, type FilesRead } from "./driver-files.ts";
@@ -276,7 +276,7 @@ const WINDOWS_ENV = ["ProgramFiles", "ProgramW6432", "SystemRoot"] as const;
  * the project that this is called in is never looked at. One that is not there answers as a tool that did not start.
  */
 export async function runLocal(argv: string[], timeoutMs: number, checkTarget = false): Promise<RunOut> {
-  const look = WSL_ROAD.open && argv[0] === "nvidia-smi" && systemHere().inWindows ? { also: ["/usr/lib/wsl/lib"] } : {};
+  const look = argv[0] === "nvidia-smi" && systemHere().inWindows ? { also: ["/usr/lib/wsl/lib"] } : {};
   const file = isAbsolute(argv[0]!) ? argv[0]! : systemProgram(argv[0]!, look);
   if (file === null || (checkTarget && !isSystemProgram(realpathSync(file), look))) return { ok: false, out: "", code: null, timedOut: false };
   return start([file, ...argv.slice(1)], timeoutMs, systemPath(look), systemHome());
@@ -913,8 +913,8 @@ function driverSays(s: DriverSays, container: boolean): [string, string] {
   }
 }
 /** Why this computer has no GPU that rightnow can use, and the next step: a sentence of ours for each. Null: nothing here says why. `named`: with the GPUs that the driver's files name. */
-export function unreadAdvice(r: Pick<Report, "gpu_driver" | "gpu_without_driver" | "gpu_by_driver" | "gpu_tool">, named = false, container = !!systemHere().container, path = process.env.PATH, inside = WSL_ROAD.open && !!systemHere().inWindows): [string, string] | null {
-  if (WSL_ROAD.open && inside) return ["Linux inside Windows could not read a GPU.", WSL_UNREAD];
+export function unreadAdvice(r: Pick<Report, "gpu_driver" | "gpu_without_driver" | "gpu_by_driver" | "gpu_tool">, named = false, container = !!systemHere().container, path = process.env.PATH, inside = !!systemHere().inWindows): [string, string] | null {
+  if (inside) return ["Linux inside Windows could not read a GPU.", WSL_UNREAD];
   return r.gpu_driver ? driverSays(r.gpu_driver, container) : toolLeft(r.gpu_tool) ?? (r.gpu_without_driver ? driverAdvice(r.gpu_without_driver, container, path) : r.gpu_by_driver ? toolAdvice(named ? r.gpu_by_driver : undefined, r.gpu_tool) : null);
 }
 /** A tool that is here and was not asked: that it is, where, and what gets it asked. Null: there is none. */
@@ -952,12 +952,12 @@ export function toolAdvice(gpu?: Gpu, tool?: GpuTool): [string, string] {
  * and the UUID is kept beside its GpuUse for the kit's GPU guard (gpuUuid), in memory only: neither reaches the report.
  * gpu null when no GPU was read, gpus null when their use was not.
  */
-export async function readGpus(run: Run = runLocal, platform: string = process.platform, files: string | null = ofHere(run) ? "" : null, word: () => string | null = ofHere(run) ? chipWord : () => null, explain = false, inside = WSL_ROAD.open && !!systemHere(platform).inWindows): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null; available_mib?: number; other_gpus?: Report["other_gpus"]; gpu_without_driver?: GpuWithoutDriver; gpu_driver?: DriverSays; gpu_by_driver?: Gpu; gpu_tool?: GpuTool }> {
+export async function readGpus(run: Run = runLocal, platform: string = process.platform, files: string | null = ofHere(run) ? "" : null, word: () => string | null = ofHere(run) ? chipWord : () => null, explain = false, inside = !!systemHere(platform).inWindows): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null; available_mib?: number; other_gpus?: Report["other_gpus"]; gpu_without_driver?: GpuWithoutDriver; gpu_driver?: DriverSays; gpu_by_driver?: Gpu; gpu_tool?: GpuTool }> {
   // A Mac's own GPU shares the machine's memory. macOS does not say what uses it.
   if (platform === "darwin") return { gpu: await readApple(run, word), gpus: null };
   let state: DriverSays["state"] | undefined;
   // The Windows driver can list desktop processes without a memory reading, and omit other processes.
-  const said = await readTools(run, platform, q => { state = stateSaid(q); }, WSL_ROAD.open && inside), root = platform === "linux" ? files : null;
+  const said = await readTools(run, platform, q => { state = stateSaid(q); }, inside), root = platform === "linux" ? files : null;
   if (said.gpu_driver) return said;
   // Only a driver that is here has two versions, a right to ask for or a GPU to lose. The other two words need a GPU of this maker that something else here names.
   const why = (maker?: string): { gpu_driver?: DriverSays } => explain && !said.gpu && state &&
@@ -1073,8 +1073,8 @@ export function screenBuses(root = "/sys/class/drm"): Set<string> {
   return found;
 }
 /** The numbers of those GPUs here that a screen is plugged into. */
-export async function screenGpus(gpu: Gpu, buses: typeof busAddresses = busAddresses, plugs: () => ReadonlySet<string> = screenBuses, inside = WSL_ROAD.open && !!systemHere().inWindows): Promise<ReadonlySet<number>> {
-  if (WSL_ROAD.open && inside) return new Set(gpuNumbers(gpu));
+export async function screenGpus(gpu: Gpu, buses: typeof busAddresses = busAddresses, plugs: () => ReadonlySet<string> = screenBuses, inside = !!systemHere().inWindows): Promise<ReadonlySet<number>> {
+  if (inside) return new Set(gpuNumbers(gpu));
   const on = plugs(), numbers = on.size > 0 ? gpuNumbers(gpu) : undefined, at = numbers && await buses(gpu, numbers);
   return new Set(at ? numbers!.filter((_, i) => on.has(busKey(at[i]!))) : []);
 }
@@ -1084,7 +1084,7 @@ export async function screenGpus(gpu: Gpu, buses: typeof busAddresses = busAddre
  * those. In the order asked for. Null where the answer is not whole or not of exactly these: one more, one less, another address,
  * or a program on a GPU that nobody asked about.
  */
-export async function nvidiaUseAt(at: { numbers: readonly number[]; cards: readonly string[] }, run: Run = runNamed, platform: string = process.platform, inside = WSL_ROAD.open && !!systemHere(platform).inWindows): Promise<GpuUse[] | null> {
+export async function nvidiaUseAt(at: { numbers: readonly number[]; cards: readonly string[] }, run: Run = runNamed, platform: string = process.platform, inside = !!systemHere(platform).inWindows): Promise<GpuUse[] | null> {
   const desktop = platform === "win32" || inside;
   // The address in the letters that the tool itself writes.
   const only = ["nvidia-smi", "-i", at.cards.join(",").toUpperCase()];
@@ -1415,7 +1415,7 @@ export async function doctorVersions(until: number, send: (reading: VersionRead)
 export function homeFreeBytes(): number {
   const { free_bytes } = diskSpace(statfsSync(homedir()));
   if (free_bytes === null) return NaN;
-  const room = homeSpace(free_bytes, WSL_ROAD.open && !!systemHere().inWindows, process.env);
+  const room = homeSpace(free_bytes, !!systemHere().inWindows, process.env);
   return room.windowsUnknown ? NaN : room.free;
 }
 function homeDriveBytes(): number {
@@ -1431,7 +1431,7 @@ export async function doctor(run: Run | DisplayRead = runNamed, booted: () => bo
   if (typeof run !== "function") return (await import("./setup.ts")).displayReport(run);
   const checks: Omit<Check, "result">[] = [];
   const linux = platform === "linux", inventory = looks.get(run) === runNamed || looks.get(run) === runLocal;
-  const system = systemHere(platform, WSL_ROAD.open ? env : undefined), inside = !!system.inWindows;
+  const system = systemHere(platform, insideWindows() ? env : undefined), inside = !!system.inWindows;
   const [{ gpu, gpus: measured, available_mib, ...unread }, addressing, found, sd, df, python] = await Promise.all([
     readGpus(run, platform, files, word, true, inside),
     readAddressing(run, platform),
@@ -1444,7 +1444,7 @@ export async function doctor(run: Run | DisplayRead = runNamed, booted: () => bo
   ]);
   if (gpu?.sm !== undefined && addressing) gpu.addressing_mode = addressing;
   const kits = linux || kitsOn(system.system, system.arch);
-  checks.push({ id: "os", state: kits ? "true" : "false", value: platform, why: kits ? `${WSL_ROAD.open && inside ? IN_WINDOWS : nameOf(linux ? "linux" : system.system)}.` : "Serving a kit needs Linux. Traces and status work here." });
+  checks.push({ id: "os", state: kits ? "true" : "false", value: platform, why: kits ? `${inside ? IN_WINDOWS : nameOf(linux ? "linux" : system.system)}.` : "Serving a kit needs Linux. Traces and status work here." });
   const gpus = measured, busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
   const other = unread.other_gpus, allRead = gpus !== null && other?.gpus !== null;
   const inUse = busy.length + (other?.gpus?.filter(g => g.busy).length ?? 0);
@@ -1457,7 +1457,7 @@ export async function doctor(run: Run | DisplayRead = runNamed, booted: () => bo
   // The setup worker joins the lending record to this check when it assembles the report.
   const lending = !inventory && !gpu && unread.gpu_driver?.state === "compute_unknown" && ownCommand()?.lendingForDoctor(env);
   checks.push(advice ? { id: "gpu", state: "false", value: null, why: lending && "run_id" in lending ? LOCAL_COMPUTE : advice.join(" ") }
-    : !gpu ? { id: "gpu", state: "false", value: null, why: `${platform === "darwin" ? "No Apple chip was read on this Mac. Checks and orders work from it." : `No GPU was read${linux ? ", neither by its maker's tool nor in the files of its driver" : " by its maker's tool"}. Check that its driver is installed. On Linux and Windows, check nvidia-smi, amd-smi or rocm-smi.`} This kit check does not block a benchmark on a running endpoint.` }
+    : !gpu ? { id: "gpu", state: "false", value: null, why: `${platform === "darwin" ? "No Apple chip was read on this Mac. Checks and orders work from it." : `No GPU was read${linux ? ", neither by its maker's tool nor in the files of its driver" : " by its maker's tool"}. ${anyMaker() ? "Check that its driver is installed and that its maker's own tool lists it." : "Check that its driver is installed. On Linux and Windows, check nvidia-smi, amd-smi or rocm-smi."}`} This kit check does not block a benchmark on a running endpoint.` }
     : unread.gpu_driver ? { id: "gpu", state: "true", value: gpu.mixed ? `${gpu.count} GPUs` : `${gpu.count}x ${gpu.name}`,
         why: driverSays(unread.gpu_driver, !!system.container).join(" ") }
     : other ? { id: "gpu", state: "true", value: `${gpu.count + other.gpu.count} GPUs`, why: [{ gpu, gpus }, other].map(r => {

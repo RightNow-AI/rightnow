@@ -38,7 +38,7 @@ export const hereSendsLess = (commit: boolean, spot: { kind: string; runs_on: st
   `The check sends the model's name${commit ? ", its commit" : ""} and this computer's GPU type and number${spot.kind === "personal" ? ", for your own use on this computer" : spot.runs_on === "theirs" ? ", for a run on your own GPUs" : ""}.`;
 /** What goes out with a check, from the very body that goes out. A member without words of its own is still named, as it is written. */
 export function sends(body: Readonly<Record<string, unknown>>, beside?: string, /** RightNow's list says at the check how many of this computer's GPUs a run takes. */ fewer = false): string {
-  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, kind, runs_on, focus, sizes, shared_card, half_precision, machine, converted_copy, ...more } = body;
+  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, kind, runs_on, focus, sizes, shared_card, half_precision, machine, converted_copy, brief, ...more } = body;
   const gpus = (candidates ?? [{ gpu_kind, gpu_count }]) as readonly Candidate[], aim = target as Target | undefined, own = machine as OwnMachine | undefined;
   const sent = [`the model ${hf_repo}`, hf_revision && `its commit ${hf_revision}`, converted_copy && copySends(converted_copy as CopyCommits), own ? `this machine's ${own.count}x ${cardName(own)}${cardSaid(own)}${own.host_gb !== undefined || own.disk_gb !== undefined ? " with its free memory and disk" : ""}` : `the GPUs ${gpus.map(c => candidateWords([c])).join(" or ")}${alsoSpelled(gpus, fewer)}`,
     aim && `your target of ${aim.value} ms per token at ${aim.at_load} ${aim.at_load === 1 ? "request" : "requests"} at once`,
@@ -46,6 +46,7 @@ export function sends(body: Readonly<Record<string, unknown>>, beside?: string, 
     Array.isArray(focus) && `what to aim for: ${(focus as Goal[]).map(goalWords).join(", then ")}`,
     Array.isArray(sizes) && `the sizes your code sends: ${sizesList(sizes as Size[])}`,
     shared_card !== undefined && (shared_card === "unknown" ? "that you do not know whether other programs share the card" : `that ${shared_card === true ? "other programs share" : "no other program shares"} the card`),
+    brief !== undefined && "the reference of your server's numbers that you already sent",
     half_precision !== undefined && (half_precision === "unknown" ? "that you do not know whether your program loads the model in half precision" : `that your program ${half_precision === true ? "loads" : "does not load"} the model in half precision`),
     // Whom the run is for and whose GPUs they are: one sentence that names both where both go out.
     kind === "personal" ? (runs_on === "theirs" ? "that the run is for your own use on your own computer" : "that it is your own computer") : runs_on === "theirs" ? "that the run is on your own company's GPUs" : runs_on === "ours" ? "that the run is on RightNow's GPUs" : kind !== undefined && `the kind ${kind}`, ...Object.entries(more).map(([name, value]) => `${name} ${JSON.stringify(value)}`), beside].filter(Boolean);

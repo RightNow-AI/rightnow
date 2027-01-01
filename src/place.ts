@@ -1,7 +1,10 @@
 import { bool, str, type Parsed } from "./core/args.ts";
 import { usage } from "./core/errors.ts";
+import { refOf } from "./brief/sent.ts";
 import { copyParsed } from "./profiles/profiles.ts";
-import { offeredOther, ownGuide, ownLine, ownSpan } from "./own/road.ts";
+import { readGpus, type Gpu } from "./machine/doctor.ts";
+import { closedToday, systemHere, type Closed } from "./own/able.ts";
+import { offeredOther, ownCommand, ownGuide, ownLine, ownSpan } from "./own/road.ts";
 export { endLending, lendingLines, lendsHere, lendsOne, ownStops } from "./own/road.ts";
 import { readPlaces, type Place } from "./one-job.ts";
 
@@ -27,6 +30,21 @@ export function placeSwitches(p: Parsed, entries: Iterable<readonly [string, str
 
 /** This release can lend a computer to a run. Without that, no page of a run on the person's own GPUs is ever linked. */
 export const ownRoadHere = (): boolean => ownLine() !== null;
+export const rootOnly = (shut: Closed | null): Closed | undefined => shut?.reason.startsWith("root_") ? shut : undefined;
+/** Why root can't lend this computer, or nothing. The GPU is read only for root, and RightNow's public list only where its word decides. `bare`: a container without a GPU is looked at too. */
+export async function rootHere(here = systemHere(), env: Record<string, string | undefined> = process.env, signal?: AbortSignal, read: () => Promise<Gpu | null> = async () => (await readGpus()).gpu, bare = false): Promise<Closed | undefined> {
+  const gpu = here.root ? await read() : null;
+  if (!here.root || !(gpu || (bare && here.container))) return undefined;
+  return (gpu ? rootOnly(closedToday(here, gpu.vendor)) : undefined) ?? await ownCommand()?.wordShut(env, signal, here) ?? undefined;
+}
+/**
+ * The same before a sign-in and before a check, where this very computer is to be lent. A GPU would change nothing in a container that isn't
+ * taken, so one without a GPU hears it too. A word that nobody could read is no no: the check asks for it again.
+ */
+export async function rootFirst(here?: Parameters<typeof rootHere>[0], env?: Parameters<typeof rootHere>[1], signal?: AbortSignal): Promise<Closed | undefined> {
+  const shut = await rootHere(here, env, signal, undefined, true);
+  return shut?.reason === "word_unread" ? undefined : shut;
+}
 /** For display only. Never put a placeholder in a command an agent can run. */
 export const gpuForm = (count: number): string => Array.from({ length: count }, () => "N").join(",");
 /** `line`: the command that lends, named where the person reads this at another one. */
@@ -78,8 +96,10 @@ export const spotBody = ({ kind, runs_on }: Spot) => ({ kind, runs_on });
  * total of every place. That a run is for the person's own use is said as before.
  */
 export function asTaken(body: Record<string, unknown>, takes: boolean): Record<string, unknown> {
-  if (takes || body.runs_on === undefined) return body;
-  const { runs_on: _place, kind, ...rest } = body;
+  // Of a person's sent numbers a check names the reference alone. The digest beside it is for the Start page.
+  const sends = typeof body.brief === "string" ? { ...body, brief: refOf(body.brief) } : body;
+  if (takes || sends.runs_on === undefined) return sends;
+  const { runs_on: _place, kind, ...rest } = sends;
   return kind === "personal" ? { ...rest, kind } : rest;
 }
 

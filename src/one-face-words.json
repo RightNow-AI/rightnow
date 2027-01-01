@@ -18,6 +18,11 @@
       "next": "Connect Hugging Face again, then check again.",
       "step": "settings"
     },
+    "because.adapter": {
+      "fact": "An adapter can't run on its own.",
+      "next": "Check the model this adapter belongs to.",
+      "step": "check_model"
+    },
     "because.call_function": {
       "fact": "We cannot replay the function that this call used.",
       "next": "Record a call to the model's own forward function.",
@@ -33,6 +38,66 @@
       "next": "Try again later, or start without the recorded call.",
       "step": "check_again"
     },
+    "because.chip_closed_space": {
+      "fact": "A run cannot start on this computer yet: it cannot keep your files apart from our tests.",
+      "next": "Connect another Linux computer with a GPU.",
+      "step": "this_computer"
+    },
+    "because.chip_closed_space_plain": {
+      "fact": "This run cannot start at the moment.",
+      "next": "Connect another Linux computer with a GPU.",
+      "step": "this_computer"
+    },
+    "because.chip_count_waits": {
+      "fact": "This run cannot use the number of GPUs you chose.",
+      "next": "Try a different number of GPUs.",
+      "step": "change_setup"
+    },
+    "because.chip_gpu_in_list": {
+      "fact": "The spelling of the GPU name differs.",
+      "next": "Check again with the suggested GPU name.",
+      "step": "check_again"
+    },
+    "because.chip_gpu_waits": {
+      "fact": "A run cannot start on the GPU you chose.",
+      "next": "Try another GPU.",
+      "step": "change_setup"
+    },
+    "because.chip_no_figure": {
+      "fact": "We have no price for a run on your GPU.",
+      "next": "Try another GPU.",
+      "step": "change_setup"
+    },
+    "because.chip_not_known": {
+      "fact": "We cannot confirm a build for your GPU.",
+      "next": "Check again later.",
+      "step": "check_again"
+    },
+    "because.chip_not_reached": {
+      "fact": "We cannot build a kit for the reported target.",
+      "next": "Try another GPU.",
+      "step": "change_setup"
+    },
+    "because.chip_old_cards": {
+      "fact": "We cannot build a kit for the reported target.",
+      "next": "Try another GPU.",
+      "step": "change_setup"
+    },
+    "because.chip_other_makers": {
+      "fact": "Our program cannot use the GPU driver here.",
+      "next": "Connect another Linux computer with a GPU.",
+      "step": "this_computer"
+    },
+    "because.chip_processors": {
+      "fact": "Our program cannot run on this processor.",
+      "next": "Connect another Linux computer with a GPU.",
+      "step": "this_computer"
+    },
+    "because.chip_systems": {
+      "fact": "A run on your own GPUs needs Linux and a GPU.",
+      "next": "Connect a Linux computer with a GPU.",
+      "step": "this_computer"
+    },
     "because.closed_space": {
       "fact": "A run cannot start on this computer yet: it cannot keep your files apart from our tests.",
       "next": "Connect another Linux computer with an NVIDIA GPU.",
@@ -42,6 +107,16 @@
       "fact": "This run cannot start at the moment.",
       "next": "Connect another Linux computer with an NVIDIA GPU.",
       "step": "this_computer"
+    },
+    "because.config_path": {
+      "fact": "This model points to files we can't use.",
+      "next": "Check another version.",
+      "step": "check_model"
+    },
+    "because.converted_weights": {
+      "fact": "This version has no safetensors files.",
+      "next": "Review the Hugging Face converter's copy.",
+      "step": "check_model"
     },
     "because.count_many": {
       "fact": "This setup cannot use the number of GPUs you chose.",
@@ -55,8 +130,8 @@
     },
     "because.count_waits": {
       "fact": "We cannot start this run on this number of GPUs now.",
-      "next": "The pricing page lists the GPUs that can take a run.",
-      "step": "prices"
+      "next": "Check with one GPU, it is free.",
+      "step": "change_setup"
     },
     "because.disk": {
       "fact": "This disk has too little room for the run.",
@@ -85,12 +160,12 @@
     },
     "because.fewer_bits": {
       "fact": "These weights already use fewer bits.",
-      "next": "Check the original model, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.films": {
       "fact": "This model may take video.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.gated": {
@@ -120,8 +195,8 @@
     },
     "because.gpu_waits": {
       "fact": "We cannot start a run on this GPU now.",
-      "next": "The pricing page lists the GPUs that can take a run.",
-      "step": "prices"
+      "next": "Run the free check on a computer with another GPU.",
+      "step": "this_computer"
     },
     "because.hub_waits": {
       "fact": "Hugging Face did not answer.",
@@ -130,8 +205,13 @@
     },
     "because.large_answers": {
       "fact": "This model may return a large answer.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
+    },
+    "because.listing_unread": {
+      "fact": "We couldn't read this model just now.",
+      "next": "Check it again in a minute.",
+      "step": "check_again"
     },
     "because.load_many": {
       "fact": "This setup cannot take that many requests at once.",
@@ -144,13 +224,13 @@
       "step": "change_setup"
     },
     "because.makers_form": {
-      "fact": "A run cannot read these files.",
-      "next": "Try a version in the standard Hugging Face format.",
+      "fact": "We can't read these files.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.maps_out": {
       "fact": "This model may return images or points.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.may_not_fit": {
@@ -158,14 +238,19 @@
       "next": "Choose a larger GPU for this run.",
       "step": "change_setup"
     },
+    "because.missing_weights": {
+      "fact": "This version has no safetensors files.",
+      "next": "Check another version.",
+      "step": "check_model"
+    },
     "because.model_too_large": {
-      "fact": "This model is larger than a run can take.",
-      "next": "Check a smaller version of it, it is free.",
+      "fact": "This model is too large for our first check.",
+      "next": "Try a smaller version.",
       "step": "check_model"
     },
     "because.model_waits": {
       "fact": "We could not prepare this model for a run.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.new_today": {
@@ -179,23 +264,23 @@
       "step": "wait_until"
     },
     "because.no_config": {
-      "fact": "This repository has no config file at the top level.",
-      "next": "Check the original model, it is free.",
+      "fact": "We couldn't find the file we need to load this model.",
+      "next": "Check another version.",
       "step": "check_model"
     },
     "because.no_figure": {
       "fact": "This GPU has no price here.",
-      "next": "The pricing page lists the GPUs that can take a run.",
-      "step": "prices"
+      "next": "Run the free check on a computer with another GPU.",
+      "step": "this_computer"
     },
     "because.no_request": {
       "fact": "We could not identify the inputs of this model.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.no_safetensors": {
-      "fact": "This model has no weights in safetensors.",
-      "next": "Check the original model, it is free.",
+      "fact": "A run needs weights in safetensors.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.no_such_version": {
@@ -205,7 +290,7 @@
     },
     "because.not_found": {
       "fact": "We could not find this model. It may be private.",
-      "next": "Check the spelling of the model's name.",
+      "next": "Check the spelling, or check a private model by its folder on your computer.",
       "step": "check_model"
     },
     "because.not_here": {
@@ -220,8 +305,8 @@
     },
     "because.not_reached": {
       "fact": "We cannot build a kit for this GPU.",
-      "next": "The pricing page lists the GPUs that can take a run.",
-      "step": "prices"
+      "next": "Run the free check on a computer with another GPU.",
+      "step": "this_computer"
     },
     "because.not_reached_unlisted": {
       "fact": "We cannot build a kit for this GPU right now.",
@@ -240,13 +325,18 @@
     },
     "because.original_shut": {
       "fact": "We do not open packed files, and their original cannot start either.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.other_count": {
       "fact": "This setup cannot use the number of GPUs you chose.",
       "next": "Choose another number of GPUs.",
       "step": "change_setup"
+    },
+    "because.other_files": {
+      "fact": "We can't read all the files this model needs.",
+      "next": "Check another model.",
+      "step": "check_model"
     },
     "because.other_makers": {
       "fact": "We cannot start a run on this GPU now.",
@@ -279,13 +369,13 @@
       "step": "check_again"
     },
     "because.own_code": {
-      "fact": "This model brings a program of its own, and we do not run other people's programs.",
-      "next": "Check a version of it in the Hugging Face library's own form.",
+      "fact": "This model needs its own code to run.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.own_code_plain": {
-      "fact": "This run cannot start at the moment.",
-      "next": "Check a version of it in the Hugging Face library's own form.",
+      "fact": "This model needs its own code to run.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.own_day": {
@@ -305,7 +395,7 @@
     },
     "because.parts": {
       "fact": "This model has several parts.",
-      "next": "Check a part that has a model page of its own.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.personal_own": {
@@ -314,28 +404,28 @@
       "step": "other_place"
     },
     "because.pickle": {
-      "fact": "The weights of this model are in the .bin form, which can run code: we read safetensors.",
-      "next": "Check a version of it with safetensors, it is free.",
+      "fact": "A run needs weights in safetensors.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.pickle_plain": {
-      "fact": "This run cannot start at the moment.",
-      "next": "Check a version of it with safetensors, it is free.",
+      "fact": "A run needs weights in safetensors.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.picture_size": {
       "fact": "This model names no single picture size.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.private": {
       "fact": "This model is private, and we read public models today.",
-      "next": "Check a public model by name, it is free.",
+      "next": "Check it by its folder on your computer, it is free.",
       "step": "check_model"
     },
     "because.private_plain": {
       "fact": "This run cannot start at the moment.",
-      "next": "Check a public model by name, it is free.",
+      "next": "Check it by its folder on your computer, it is free.",
       "step": "check_model"
     },
     "because.processors": {
@@ -348,9 +438,14 @@
       "next": "Choose a smaller size for a request.",
       "step": "change_setup"
     },
+    "because.rounding_decides": {
+      "fact": "On some inputs your model's own answer changes with rounding alone, so no test can prove a faster version right.",
+      "next": "Let your coding agent compare your model in float32 and float64 on your own inputs. Where the answers differ, rounding decides them.",
+      "step": "change_setup"
+    },
     "because.rows": {
       "fact": "This model may return a list of objects.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.same_answers": {
@@ -358,9 +453,19 @@
       "next": "Choose another rule for the answers.",
       "step": "change_setup"
     },
+    "because.separate_weights": {
+      "fact": "These files are in different folders.",
+      "next": "Check a version with the files together.",
+      "step": "check_model"
+    },
+    "because.size_unknown": {
+      "fact": "We couldn't read the size of this model.",
+      "next": "Check another model.",
+      "step": "check_model"
+    },
     "because.sounds": {
       "fact": "This model may take sound.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.start_without": {
@@ -380,7 +485,7 @@
     },
     "because.text_read": {
       "fact": "This model may read text.",
-      "next": "Check any model by name, it is free.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "because.too_large": {
@@ -402,6 +507,11 @@
       "fact": "This setup cannot take that many requests at once.",
       "next": "Choose fewer requests at once.",
       "step": "change_setup"
+    },
+    "because.too_many_files": {
+      "fact": "This repository has too many files for us to check.",
+      "next": "Check another model.",
+      "step": "check_model"
     },
     "because.unread": {
       "fact": "We could not read the files that a run needs.",
@@ -485,7 +595,7 @@
     },
     "because.way_record_it": {
       "fact": "The check then says if it can start.",
-      "next": "Let your coding agent record one real call of this model.",
+      "next": "Record one real call of this model.",
       "step": "record"
     },
     "because.way_set": {
@@ -504,8 +614,8 @@
       "step": "check_again"
     },
     "because.written_text": {
-      "fact": "This model may write text.",
-      "next": "Check any model by name, it is free.",
+      "fact": "This model may write text. Runs for such models are not open yet.",
+      "next": "Check another model.",
       "step": "check_model"
     },
     "end.agent_access_narrowed": {
@@ -913,9 +1023,14 @@
       "step": "check_again"
     },
     "end.own_answers_alike": {
-      "fact": "Your model gave nearly the same answer to every test, so no version could be proven.",
-      "next": "To go further, start a run with another model or other GPUs.",
+      "fact": "On some inputs our tests could not tell a right answer of your model from a wrong one, so no faster version could be proven.",
+      "next": "Let your coding agent compare your model in float32 and float64 on your own inputs. Where the answers differ, rounding decides them.",
       "step": "change_setup"
+    },
+    "end.own_broke_off": {
+      "fact": "Something on our side stopped this run before it finished.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
     },
     "end.own_call_beside": {
       "fact": "It ended by a fault of ours, before your call was played. Your recording is fine.",
@@ -1062,6 +1177,36 @@
       "next": "You can start the same run again.",
       "step": "run_again"
     },
+    "end.own_program_changed": {
+      "fact": "The files of your program are not the ones that you ordered with.",
+      "next": "Leave them as they are, record the call again and start again.",
+      "step": "record"
+    },
+    "end.own_program_not_opened": {
+      "fact": "Your program did not start from its copy alone.",
+      "next": "Run rightnow program there again to see which file is missing.",
+      "step": "record"
+    },
+    "end.own_program_not_repeatable": {
+      "fact": "Your program gave different answers when it ran the same call twice.",
+      "next": "Fix its random seed, record the call again and start again.",
+      "step": "record"
+    },
+    "end.own_program_out_of_memory": {
+      "fact": "Your program ran out of memory on this GPU.",
+      "next": "Close other programs on this GPU or use one with more memory, then start again.",
+      "step": "this_computer"
+    },
+    "end.own_program_reached_out": {
+      "fact": "Your program asked for the internet, and a run has none.",
+      "next": "Load its files before the recorded call, then record it again.",
+      "step": "record"
+    },
+    "end.own_program_too_slow": {
+      "fact": "Your program answered too slowly to be measured in the time of this run.",
+      "next": "Record a smaller call and start again.",
+      "step": "record"
+    },
     "end.own_restarted": {
       "fact": "Your machine was started anew during a test, or its GPU no longer answered.",
       "next": "You can start the same run again.",
@@ -1101,6 +1246,11 @@
       "fact": "The model's files on your machine are not whole, or not this run's.",
       "next": "Get the model's files there again. Then start the run again.",
       "step": "this_computer"
+    },
+    "end.person_withdrew": {
+      "fact": "You withdrew from this order.",
+      "next": "See the run.",
+      "step": "run_page"
     },
     "end.second_run": {
       "fact": "A version was faster in our checks, but no kit of it passed our last check.",
@@ -1187,6 +1337,16 @@
       "next": "Try another model.",
       "step": "check_model"
     },
+    "end.start_last_start": {
+      "fact": "This computer is too slow for your kit's last check.",
+      "next": "Try a faster computer.",
+      "step": "change_setup"
+    },
+    "end.start_last_start_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try a faster computer.",
+      "step": "change_setup"
+    },
     "end.start_line_too_slow": {
       "fact": "Your connection was too slow for the test files.",
       "next": "Use a cable or a faster connection for a new run.",
@@ -1217,6 +1377,26 @@
       "next": "Choose fewer GPUs for a new run.",
       "step": "change_setup"
     },
+    "end.start_model_not_opened": {
+      "fact": "The model couldn't be opened.",
+      "next": "Record the call again on that machine, or use another kind of GPU. Then start a new run.",
+      "step": "record"
+    },
+    "end.start_model_not_opened_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Record the call again on that machine, or use another kind of GPU. Then start a new run.",
+      "step": "record"
+    },
+    "end.start_no_builder": {
+      "fact": "We cannot build a kit for this GPU yet.",
+      "next": "Try a computer with another GPU.",
+      "step": "this_computer"
+    },
+    "end.start_no_builder_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try a computer with another GPU.",
+      "step": "this_computer"
+    },
     "end.start_no_money": {
       "fact": "Your At most was too low for this model on this GPU.",
       "next": "Start again with a higher At most.",
@@ -1226,6 +1406,16 @@
       "fact": "A version was faster in our checks, but no kit of it passed our last check.",
       "next": "Start again with a higher At most.",
       "step": "change_setup"
+    },
+    "end.start_no_prompts": {
+      "fact": "We could not write the test texts for this model.",
+      "next": "Record one real call, then start again.",
+      "step": "record"
+    },
+    "end.start_no_prompts_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Record one real call, then start again.",
+      "step": "record"
     },
     "end.start_no_such_length": {
       "fact": "We have no test texts as long as your shortest request.",
@@ -1276,6 +1466,21 @@
       "fact": "A version was faster in our checks, but no kit of it passed our last check.",
       "next": "Try a model that loads without it.",
       "step": "check_model"
+    },
+    "end.start_rounding_decides": {
+      "fact": "On some inputs your model's own answer changes with rounding alone, so no test can prove a faster version right.",
+      "next": "Let your coding agent compare your model in float32 and float64 on your own inputs. Where the answers differ, rounding decides them.",
+      "step": "change_setup"
+    },
+    "end.start_rounding_decides_back": {
+      "fact": "On some inputs your model's own answer changes with rounding alone, so no test can prove a faster version right. Everything is back on your balance.",
+      "next": "Let your coding agent compare your model in float32 and float64 on your own inputs. Where the answers differ, rounding decides them.",
+      "step": "change_setup"
+    },
+    "end.start_rounding_decides_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Let your coding agent compare your model in float32 and float64 on your own inputs. Where the answers differ, rounding decides them.",
+      "step": "change_setup"
     },
     "end.start_too_short": {
       "fact": "The prompts and answers of this run are longer than this model can take.",

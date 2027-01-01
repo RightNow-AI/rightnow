@@ -6,7 +6,8 @@
  * the shared table's, and one that no table of this version names is answered by what is known and the check's own page. So RightNow
  * can open or add a line without a release of this command, and no list of models stands in it.
  */
-import { MODEL_STEP } from "./why-exact.ts";
+import { modelStep } from "./why-exact.ts";
+import { privateStep } from "./their-files.ts";
 import { OLD_GPU } from "./core/codes.ts";
 import { checkWhere, hereLine } from "./own/able.ts";
 import { type No, noSays, readFace, updateFirst, updateLine } from "./one-face.ts";
@@ -19,7 +20,7 @@ const COUNT_STEP = "Run rightnow catalog to see the numbers that can start.";
 const AGAIN = "Run the same check again: it costs nothing.";
 const ANOTHER = "Check another model.";
 /** The fact, and behind it what the person can do next. A step that names a computer is read from the rows of this release (own/able.ts), and `recorded` says that the check named the record of a real call. */
-type Said = string | readonly [fact: string, step: string | ((recorded: boolean) => string)];
+type Said = string | (() => string) | readonly [fact: string, step: string | ((recorded: boolean) => string)];
 export const PERSONAL = "A personal run is on your own GPU, never on RightNow's.";
 const SAYS = {
   starts_closed: ["RightNow takes no new runs at the moment.", AGAIN],
@@ -51,7 +52,7 @@ const SAYS = {
   no_safetensors: "The model has no weights in safetensors files, the only form that RightNow opens. Name a model that has them.",
   pickle: "The model's weights are in the older .bin form, which can run code when it is opened. RightNow reads safetensors. Name a model that has them.",
   own_code: ["This model brings a program of its own, and RightNow runs no model's own program.", "Check a version of it in the Hugging Face library's own form."],
-  private: "This model is private, and RightNow reads public ones so far. If it was made from a public model, check that one.",
+  private: ["This model is private.", () => privateStep()],
   gated: "This model asks for an approval on its own page, and RightNow cannot bring yours yet. Check one that is open to everybody.",
   fewer_bits: "This model's weights are already kept in fewer bits. Name the original model.",
   // What this very model is, never a list of kinds: RightNow decides which model a line is true of.
@@ -66,7 +67,7 @@ const SAYS = {
   maps_out: ["RightNow cannot check this model's answers at every size on your own GPUs yet.", ANOTHER],
   no_request: ["RightNow cannot test this model on your own GPUs yet.", ANOTHER],
   model_waits: ["RightNow does not open this model yet.", ANOTHER],
-  not_found: MODEL_STEP,
+  not_found: modelStep,
   several_gpus: ["This computer has more GPUs than this run takes.", "If another one of yours has a single GPU, check with that one."],
   closed_space: ["That computer cannot keep your files apart from RightNow's tests yet.", recorded => checkWhere("system", recorded)],
   disk: "The disk of that computer has too little free space for the run. Free some space and check again.",
@@ -106,17 +107,18 @@ export function readBecause(v: unknown, lendOne = false, recorded = false, takes
     const shared = readFace({ face: `because.${line}` }, "because");
     return { line: shared ? line : "other", says: shared ? noSays(shared) : CHECK_PAGE_SAYS };
   }
-  return { line, says: typeof message === "string" ? message : `${message[0]} ${typeof message[1] === "string" ? message[1] : message[1](recorded)}` };
+  return { line, says: typeof message === "string" ? message : typeof message === "function" ? message() : `${message[0]} ${typeof message[1] === "string" ? message[1] : message[1](recorded)}` };
 }
 /** Where the answer supplies a check, it replaces the general suggestion beside the fact. The one about a computer with a single GPU stays, unless one GPU is `tooSmall` for the model. */
 export function withCheck(because: Because, tooSmall = false): Because {
   const message = ownWords(because.line);
-  if (message === undefined || typeof message === "string") return because;
+  // The way on for a private model is about that very model, and the check that came along is about another one.
+  if (message === undefined || typeof message === "string" || typeof message === "function" || because.line === "private") return because;
   if (because.line === "several_gpus") return because.says.startsWith(ONE_GPU) ? { line: because.line, says: ONE_GPU } : tooSmall ? { line: because.line, says: message[0] } : because;
   return { line: because.line, says: message[0] };
 }
-/** The same for a coding agent, which has to say it to its person. */
-export const becauseStep = (because: Because): string => `Tell the person why nothing starts: ${because.says}`;
+/** The same for a coding agent, which has to say it to its person. A reason that ends with a line to run ends there: the next sentence never reads as a part of it. */
+export const becauseStep = (because: Because): string => `Tell the person why nothing starts: ${because.says}${/[.?!]$/.test(because.says) ? "" : "\n"}`;
 
 /** Only a local step selects an action. A check uses the original arguments without an earlier yes. */
 export function noAction(no: No, options: {

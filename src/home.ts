@@ -7,15 +7,15 @@ import { LENT_ELSE, linesThere } from "./core/packages.ts";
 import { lineFor, pick, type Entry, type Picked, type PickList } from "./core/pick.ts";
 import { VERSION } from "./core/version.ts";
 import { typedLine } from "./core/yes.ts";
-import { seenList } from "./known-words.ts";
 import { allWorking, gpuLines, gpuList, NONE_FREE, readGpus, unreadAdvice } from "./machine/doctor.ts";
 import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { gpuNote } from "./machine/ready.ts";
 import { IN_WINDOWS, RENT_GPU, nameOf, needsHere, ownNeeds, rootCanLend, shutHere, systemHere, WALL_CHECK, WSL_UNREAD } from "./own/able.ts";
-import { foldersOpen, getsReady, lentHere, ownCommand, ownLine as lendLine, ownRefusesToday } from "./own/road.ts";
+import { getsReady, ownCommand, ownLine as lendLine, ownRefusesToday, seenHere } from "./own/road.ts";
 import { keepOnDisk, keptWords } from "./person-order.ts";
 import { activeProfile } from "./profiles/context.ts";
 import { BRANCH_LEFT_OUT, doctorCounts, folderAdvice, modelPath, signInWaits } from "./remote.ts";
+import { foldersTaken } from "./their-files.ts";
 import { whoHere, type Who } from "./today.ts";
 
 /** Every sentence of this screen. What a person's GPU is called and how much of it is in use comes from rightnow doctor. */
@@ -54,7 +54,7 @@ export interface Facts {
   who: Who;
   waits: boolean;
   page: ReturnType<typeof keptWords>;
-  here: ReturnType<typeof lentHere>;
+  here: ReturnType<typeof seenHere>;
   /** A program of its own gets this computer ready to be lent, and nothing is offered yet. */
   gets_ready?: true;
   preparing?: string;
@@ -72,7 +72,7 @@ const read = <T, U>(does: () => T, or: U): T | U => { try { return does(); } cat
 
 export function factsHere(env: Record<string, string | undefined> = process.env, now = Date.now(), here = systemHere(undefined, env)): Facts {
   const { who, saved } = whoHere(env), profile = activeProfile(), line = lendLine(), shut = line === null ? null : shutHere(here);
-  const lent = read(() => lentHere(env), null), ready = !lent && read(() => getsReady(env), false);
+  const lent = read(() => seenHere(env), null), ready = !lent && read(() => getsReady(env), false);
   return {
     who, waits: !env.RIGHTNOW_TOKEN && signInWaits(env),
     page: typeof who === "object" && saved && (!profile || saved.id === profile.workspaceId) ? read(() => keptWords(keepOnDisk(env).read(), saved.id, now), null) : null,
@@ -88,8 +88,11 @@ const row = (name: string, says: string): string => `  ${name.padEnd(12)}${says}
 function hereRows({ here, gets_ready, preparing }: Facts): string[] {
   const till = (says: (at: string) => string): string => (here?.until ? says(here.until) : "");
   if (!here) return gets_ready ? [row(SAYS.offered, preparing ?? SAYS.gets_ready)] : [];
-  return [here.what === "offer" ? row(SAYS.offered, here.works ? (here.away ?? (here.itself ? SAYS.itself : SAYS.offer_works)) + till(SAYS.until) : SAYS.offer_waits)
-    : row(SAYS.run_here, here.what === "unread" ? SAYS.run_unread : here.works ? (here.away ?? (here.itself ? SAYS.itself : SAYS.run_works)) + till(SAYS.lent) : here.stopped ? SAYS.run_stopped + till(SAYS.recorded) : SAYS.run_waits + till(SAYS.until)),
+  const name = here.what === "offer" ? SAYS.offered : SAYS.run_here;
+  // Nobody can know yet whether another container still has it, so neither of the surer words stands here.
+  const unsure = here.unsure === undefined ? null : fitHint(`${here.unsure}${here.until ? ` This computer is lent until ${here.until}.` : ""}`, 64).split("\n").map((line, i) => row(i ? "" : name, line));
+  return [...unsure ?? [here.what === "offer" ? row(SAYS.offered, here.works ? (here.away ?? (here.itself ? SAYS.itself : SAYS.offer_works)) + till(SAYS.until) : SAYS.offer_waits)
+    : row(SAYS.run_here, here.what === "unread" ? SAYS.run_unread : here.works ? (here.away ?? (here.itself ? SAYS.itself : SAYS.run_works)) + till(SAYS.lent) : here.stopped ? SAYS.run_stopped + till(SAYS.recorded) : SAYS.run_waits + till(SAYS.until))],
     ...(here.to ? [row(SAYS.lent_to, `the workspace ${here.to}`)] : []), ...(here.version_note ? [row("", here.version_note)] : [])];
 }
 /** The lines that stand before anything is waited for. */
@@ -152,7 +155,7 @@ interface GpuRead { name: string | null; note: string; cards?: string[]; hint?: 
 async function gpuHere(): Promise<GpuRead> {
   const r = { os: process.platform, ...await readGpus() };
   // From files, once the GPU is known: no program is started for it.
-  const [refuses] = await ownRefusesToday(process.env, r.gpu);
+  const [refuses] = await ownRefusesToday(process.env, r.gpu, { asks_nobody: true });
   const { gpu, gpus } = r, cards = gpu?.mixed ? gpuList(gpu) : null;
   const why = refuses?.says ?? (gpu && allWorking(gpu, gpus) ? NONE_FREE : undefined);
   const hint = !why ? doctorCounts(gpu, true, gpus).hint : undefined;
@@ -161,6 +164,8 @@ async function gpuHere(): Promise<GpuRead> {
 }
 /** How long a terminal that draws nothing twice waits for the GPUs, whose row could not be filled in later. */
 const GPU_WAIT_MS = 3_000;
+/** The most that the first screen waits for RightNow's word on a Linux inside Windows. Not heard by then: it says what it said before. */
+const WORD_WAIT_MS = 2_000;
 
 /**
  * What `rightnow optimize` needs to know, asked in its order: the model, the GPU, and on the person's own GPU who the run is
@@ -182,7 +187,7 @@ async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: s
     page = !!link && said !== `${link.model}/`;
     const folder = !page && modelPath(said, false);
     if (folder) {
-      const advice = folderAdvice(said, foldersOpen() && !!seenList()?.list.takesOwnFiles, undefined, folder === "unread");
+      const advice = folderAdvice(said, foldersTaken(), undefined, folder === "unread");
       say(advice.message, personHint(advice), SAYS.which_model);
       continue;
     }
@@ -208,7 +213,7 @@ async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: s
   // Nothing more happens here: the sign-in, the check, the yes to lend and the Start page are asked for on that computer.
   if (there) {
     const needs = ownNeeds();
-    say("", rootCanLend() ? "On that computer" : SAYS.there, "", ...linesThere(...words).map(line => `  ${line}`), "", ...[RENT_GPU, LENT_ELSE, needs, SAYS.there_needs].flatMap(s => (s ? [fitHint(s, 78)] : [])));
+    say("", rootCanLend() ? "On that computer:" : SAYS.there, "", ...linesThere(...words).map(line => `  ${line}`), "", ...[RENT_GPU, LENT_ELSE, needs, SAYS.there_needs].flatMap(s => (s ? [fitHint(s, 78)] : [])));
     return EXIT.ok;
   }
   // Their own number before ours. Only offered: the check goes on, and nothing of theirs is looked for or measured here.
@@ -219,12 +224,14 @@ async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: s
 const drawnOn = (term: LiveTerminal): NodeJS.WritableStream => new Writable({ write: (chunk, _how, done) => { term.write(String(chunk)); done(); } });
 
 /**
- * `rightnow` alone, typed by a person at their own terminal: what stands here, and a list of what they can do next. Nothing is
+ * `rightnow` alone, typed by a person at their own terminal: what stands here, and a list of what they can do next. Nothing about them or their work is
  * sent before a pick, and no pick is a yes to anything. It gives back the words of the command that was picked, which then runs
  * exactly as if it had been typed, or the exit code where none was. A pipe, --json and a coding agent never come here (main.ts).
  */
 export async function homeHere(io: Io, d: HomeDeps = {}): Promise<readonly string[] | number> {
   const { facts, gpu: reads = gpuHere, latest = () => facts ?? factsHere(how.env), ...how } = d;
+  // Inside Windows only RightNow's word says whether a run can start here. The public list is read for it, with nothing of this computer, and no longer than a moment.
+  if (!facts && systemHere(undefined, how.env).system === "wsl") await ownCommand()?.askOpens(how.env ?? process.env, AbortSignal.any([AbortSignal.timeout(WORD_WAIT_MS), ...(io.signal ? [io.signal] : [])])).catch(() => {});
   let f = facts ?? factsHere(how.env);
   const fits = (lines: readonly string[]): string[] => narrowed(lines.join("\n"), io.tty?.errColumns).split("\n"), say = (...lines: string[]): void => io.err(fits(lines).join("\n") + "\n");
   say(...homeHead(f));

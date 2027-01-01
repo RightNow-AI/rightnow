@@ -17,7 +17,7 @@ import { ourEndLines, ourEndWords, readOurEnd } from "../run-look.ts";
 import { ownNeverBegan } from "../run-own.ts";
 import { beyondWords, readBeyond } from "../run-why.ts";
 import { stepSays } from "../run-usual.ts";
-import { readSaid, type RunSaid } from "../run-said.ts";
+import { quietOf, quietSays, readSaid, type RunSaid } from "../run-said.ts";
 import type { Command } from "../commands.ts";
 import { LOG_CURSOR as CURSOR, logPosition, logPrefix, unavailable, type LogPlace } from "../profiles/run-record.ts";
 
@@ -314,12 +314,12 @@ async function readDetail(session: Session, id: string, signal?: AbortSignal): P
  */
 async function liveStatus(session: Session, id: string, signal?: AbortSignal) {
   try {
-    const { readRun, kitOnHold, liveInLine, matchesLiveState, detailOf, awaitingSettlement, moneyOpen, hideComparison, logEnd, ownLogLine, ourEnd, stepTime, stillWord, waitsFor } = await import("../remote.ts");
+    const { readRun, kitOnHold, liveInLine, matchesLiveState, detailOf, awaitingSettlement, moneyOpen, hideComparison, logEnd, ownLogLine, ourEnd, stepTime, stillWord, waitsFor, machineNeeds } = await import("../remote.ts");
     const d = await readRun(session, id, { timeoutMs: 15_000, ...(signal ? { signal } : {}) });
     // The detail alone brings the amounts, so its reading decides whether they are still open.
     let settling = moneyOpen(d);
     let end: ReturnType<typeof logEnd> = {};
-    return { review: kitOnHold(d), settling: () => settling, own: d.runs_on !== undefined, began: ownNeverBegan(d.own_run), still: d.own_run ? stillWord(d) : null, waits: waitsFor(d), lastEvent: d.agent_events?.at(-1), ownLine: ownLogLine, end: () => end, time: (body: Record<string, unknown>) => stepTime(detailOf(d, body)), current: (body: Record<string, unknown>): RunLive | null => {
+    return { review: kitOnHold(d), settling: () => settling, own: d.runs_on !== undefined, began: ownNeverBegan(d.own_run), still: d.own_run ? stillWord(d) : null, waits: waitsFor(d), needs: machineNeeds(d), lastEvent: d.agent_events?.at(-1), ownLine: ownLogLine, end: () => end, time: (body: Record<string, unknown>) => stepTime(detailOf(d, body)), current: (body: Record<string, unknown>): RunLive | null => {
       // Use the same two reads as run. The last event does not settle the order.
       const read = detailOf(d, body);
       settling = moneyOpen(read);
@@ -1047,22 +1047,26 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
     if (live !== null) {
       const current = !status && live.phase === "ended" ? { ...live, money: null } : live;
       // Whose act the end was, and why, stand before the run's other lines, as in its own block.
-      const ours = status && !status.review ? readOurEnd(current.end_why) : null, time = status?.time(detail!);
+      const ours = status && !status.review ? readOurEnd(current.end_why) : null, time = status?.time(detail!), heardAt = Date.parse(shown.at(-1)?.at_utc ?? "");
       if (ours) for (const line of ourEndLines(ours, status?.began)) out(fitHint(`  ${line}`, 80));
-      for (const line of runLiveLines(current, { snapshot: o.follow, review: status?.review ?? true, settling: status?.settling() === true, still: status?.still ?? null, lastEvent: status?.lastEvent, now: clock.now(), ...(time && { stepTime: stepSays(time) }),
+      for (const line of runLiveLines(current, { snapshot: o.follow, review: status?.review ?? true, settling: status?.settling() === true, still: status?.still ?? null, lastEvent: status?.lastEvent, heardAt, now: clock.now(), ...(time && { stepTime: stepSays(time) }),
         ...(ours ? { specificFailure: true, agentEnd: ourEndWords(ours, status?.began) } : status?.end()) })) out(status?.own ? status.ownLine(line, status.end().agentEnd?.line) : line);
+      // Its own machine does not answer: since when, and what helps there, as the run itself says it.
+      if (live.phase !== "ended") for (const line of status?.needs ?? []) out(line);
       await flush();
       liveSaid = true;
       const said = Date.parse(live.updated_at ?? live.started_at ?? "");
       if (Number.isFinite(said)) movedAt -= Math.max(0, clock.now() - said);
       stands = !!status?.still || live.phase === "waiting";
-      standing = (status?.still || liveNow(live) || standing).split(".")[0]!;
-    } else if (status && status.waits.length > 0 && shown.length === 0) {
-      // Before the first line and without a view of the run, the log says what the run waits for.
-      for (const line of status.waits) out(line);
+      const quiet = status && !status.review ? quietSays(quietOf(live, [status.lastEvent?.at, heardAt], clock.now()), clock.now()) : null;
+      standing = (status?.still || quiet || liveNow(live) || standing).split(".")[0]!;
+    } else if (status && (status.needs.length > 0 || (status.waits.length > 0 && shown.length === 0))) {
+      // Without a view of the run the log says what the run waits for: before the first line, and while its own machine does not answer.
+      const waits = status.waits.length > 0 ? status.waits : status.needs;
+      for (const line of waits) out(line);
       await flush();
       stands = true;
-      standing = status.waits[0]!.split(".")[0]!;
+      standing = waits[0]!.trim().split(".")[0]!;
     }
   }
   const waiting = (frame: string): string => {

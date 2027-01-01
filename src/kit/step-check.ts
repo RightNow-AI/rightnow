@@ -542,7 +542,7 @@ export async function runCheck(kit: StepKit, model: string, o: CheckOptions): Pr
       const passed = passedHere(answer.verdict);
       if (passed) {
         requireZero();
-        if (o.compared) confirmFiles(o.compared);
+        if (o.compared) confirmFiles(o.compared, kit.step.model.theirs);
       }
       if (measured) {
         answer.measured = measured;
@@ -639,7 +639,8 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
     let watch: ReturnType<typeof setInterval> | undefined, left: number[] = [];
     let end: { code: number | null; signal: NodeJS.Signals | null };
     try {
-      const words = [python, "-B", join((plain?.kit ?? kit).dir, STEP_CHECK), "--weights", model, "--out", file, "--tied", ...a.words, ...(second ? ["--second", second] : []), ...(o.more ?? [])], [first, ...rest] = plain?.words(words) ?? words;
+      // The copy of a program of theirs goes in under the name that such a kit's check has for it.
+      const words = [python, "-B", join((plain?.kit ?? kit).dir, STEP_CHECK), kit.step.model.theirs === undefined ? "--weights" : "--original", model, "--out", file, "--tied", ...a.words, ...(second ? ["--second", second] : []), ...(o.more ?? [])], [first, ...rest] = plain?.words(words) ?? words;
       // Older checks still run --quick. runAnswers discards every timing they return.
       const replay = theirs || beside ? null : replayCall(kit.step);
       const seen = { ...checkEnv(env, mark), ...(name === ANSWERS && { RIGHTNOW_ANSWERS_ONLY: "1" }),
@@ -726,6 +727,12 @@ export const NO_ENSUREPIP = "If venv has no ensurepip here, add --without-pip to
 /** How a line for the person names the Python that was found: one of ours has another name than their own. */
 export const pythonWord = (env: Env): string => { const found = pythonOf(env); return found !== null && isOwnPython(found, env) ? shellQuote(found) : "python3"; };
 /**
+ * Whether a line that installs goes into the environment that is active in this shell. Where the Python that counts is one of
+ * ours it never does: its files are held to a list, so one that an installer changed is not started any more, and one that is
+ * laid anew has lost what was installed. Then an environment of its own is made around it.
+ */
+export const intoActive = (env: Env): boolean => Boolean(env.VIRTUAL_ENV || env.CONDA_PREFIX) && pythonWord(env) === "python3";
+/**
  * pip as every line of ours starts it. -s: a package that lies in the user's own folder is not there for a kit's programs,
  * which have a home of their own. pip would count it as installed and leave it out, and the same check would end the same
  * way again. --ignore-installed is no way out: over an older version in the same environment it leaves both on record.
@@ -747,13 +754,15 @@ export const inNewEnv = (env: Env, install: (python: string) => string): string[
 export function packageLines(kit: StepKit, env: Env): { say: string; maybe: string; lines: string[]; then: string } | null {
   if (!kit.manifest.files.some(f => f.path === PACKAGES)) return null;
   const install = (python: string) => `${pipInstall(python)} --no-deps --require-hashes --only-binary :all: -r ${shellQuote(join(kit.dir, PACKAGES))}`;
-  return env.VIRTUAL_ENV || env.CONDA_PREFIX
-    ? { say: "This line adds the packages to the Python environment that is active in this shell. It can change their versions there:", maybe: "Only if packages are missing here, this line adds them to the active Python,\nin the versions that the kit needs:", lines: [install(pythonWord(env))], then: frameToo(kit.step) }
+  return intoActive(env)
+    ? { say: "This line adds the packages to the Python environment that is active in this shell. It can change their versions there:", maybe: "Only if packages are missing here, this line adds them to the active Python,\nin the versions that the kit needs:", lines: [install("python3")], then: frameToo(kit.step) }
     : { say: "These lines add the packages in an environment of their own, which sees the framework you have and leaves your Python as it is:", maybe: "Only if packages are missing here, these lines add them in an environment\nof their own, which leaves your Python as it is:", then: `${NO_ENSUREPIP}\n${frameToo(kit.step)}`,
       lines: inNewEnv(env, install) };
 }
 /** What to do where one of them is not in the Python that was found. */
 export function withRuntime(kit: StepKit, env: Env = process.env): string {
+  // Its papers name no package: what the program needs, the person's own Python has.
+  if (kit.step.model.theirs !== undefined) return "Activate the Python environment that your program runs in, then run the same check again.";
   const p = packageLines(kit, env);
   return p === null ? `Activate the Python environment that has ${neededWords(kit)}, then run the same check again.`
     : `The kit needs ${neededWords(kit)}. ${p.say}\n${p.lines.map(l => `  ${l}`).join("\n")}\nThen run the same check again in that shell. ${p.then}`;

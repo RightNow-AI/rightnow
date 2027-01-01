@@ -16,8 +16,9 @@ import { timeData, timeWords, type CheckTime } from "./step-time.ts";
 import { ROWS_ASK, ROWS_SAYS } from "./step-rows.ts";
 import { SOUNDS_ASK, SOUNDS_SAYS } from "./step-sounds.ts";
 import { callWords, everyLength, lengthsData, paperData, sizeData, type Lengths, type SizeData } from "./step-papers.ts";
-import { takesSizes, useData, type UseIn } from "./step.ts";
+import { callsOf, takesSizes, useData, type UseIn } from "./step.ts";
 import { wordLines, wordNotes, wordsOf, type EngineWords } from "./step-engine.ts";
+import { programOf } from "../own/road.ts";
 import { homeFor, newestKit, offerChanged, REASON_WORDS, type UpdateOptions } from "./update.ts";
 import { readRun } from "./verification-post.ts";
 
@@ -51,7 +52,7 @@ function useOf(k: StepKit, f: Facts, at: string): { data: SizeData & { serve: st
     const serve = [selfBin(), "kit", "serve", at, ...(f.model_folder ? ["--model", f.model_folder] : [])];
     return { data: { serve, ...selection }, lines: ["A server that runs now keeps the kit it was started with. To use this one, stop it and start in your own terminal:", `  ${gpu ? gpu.in_front + " " : ""}${commandLine(serve)}`] };
   }
-  const where: UseIn = { ...(f.use_python !== undefined && { use_python: f.use_python }), ...(f.use_needs !== undefined && { use_needs: f.use_needs }) }, its = useData(k.dir, f.model_folder ?? MODEL_ASK, where, k.step.papers.called);
+  const where: UseIn = { ...(f.use_python !== undefined && { use_python: f.use_python }), ...(f.use_needs !== undefined && { use_needs: f.use_needs }) }, its = useData(k.dir, f.model_folder ?? MODEL_ASK, where, callsOf(k));
   const sizes = sizeData(k.step.papers);
   return { data: { serve: [], ...selection, ...its, ...lengthsData(k.step.papers), ...sizes }, lines: [...(f.uses_gpus ? [f.uses_gpus.says] : []), its.before_use, "Your own code keeps the kit whose folder it names. To use this one:", ...its.use.map(l => `  ${l}`), ...takesSizes(sizes).lines, its.way_back, ...everyLength(k.step.papers.lengths), ...callWords(paperData(k.step.papers))] };
 }
@@ -72,6 +73,8 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
   homeFor(loc, run);
   // The kit in use is the one the home names, also when another kit's folder was given.
   const cur = loc.otherHome ? await open(homeKit(loc.home, loc.otherHome.current), run) : named, root = dirname(cur.dir);
+  const program = programOf(cur);
+  if (program) throw program.noSwitch(root, run);
   const ref = (k: StepKit) => ({ kit_id: k.manifest.kit_id, dir: k.dir });
   type Checked = Facts & { modelFiles?: { held: StepKit; folder: string; files: Map<string, string> } };
   const facts = async (k: StepKit): Promise<Checked> => {

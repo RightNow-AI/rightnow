@@ -32,7 +32,10 @@ export interface Looked extends Address { /** Null: it answered itself. */ reado
 
 type Ask = (url: string, init: RequestInit) => Promise<Pick<Response, "status" | "headers"> & { body?: Response["body"] | null }>;
 interface Target { model: string; revision?: string }
-export interface Looks { signal?: AbortSignal; target?: Target; /** Tests alone. */ ask?: Ask; timeoutMs?: number; env?: Record<string, string | undefined> }
+/** One file as the Hub's list names it: its size, and the digest that Hugging Face's own tools keep it by. */
+export interface HubFile { path: string; bytes: number; sha256?: string; git_blob?: string }
+export interface HubList { revision: string; files: HubFile[] }
+export interface Looks { signal?: AbortSignal; target?: Target; /** What the Hub's list says of the target's files, where that list was read. */ sized?: (list: HubList) => void; /** Tests alone. */ ask?: Ask; timeoutMs?: number; env?: Record<string, string | undefined> }
 /**
  * A proxy that wants a sign-in or refuses the way to a host, a page of the network's own, or its page with a refusal. Bun gives a
  * proxy's refusal back as if the host had said it. So behind a proxy a refusal without a type, or a 403 in plain words, is the
@@ -57,8 +60,9 @@ const modelHost = (u: URL) => u.protocol === "https:" && !u.port && !u.username 
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*(?:huggingface|hf)\.co$/.test(u.hostname);
 
 const WEIGHTS = /\.(?:safetensors|bin|pt|pth|ckpt|gguf|onnx|h5|msgpack)$/i;
+const HEX = (v: unknown, length: number): boolean => typeof v === "string" && v.length === length && /^[a-f0-9]+$/.test(v);
 /** A bounded file list. Even when main was requested, resolve the file at the commit in this answer. */
-async function weight(body: Response["body"] | null, target: Target): Promise<URL | null> {
+async function weight(body: Response["body"] | null, target: Target, sized?: Looks["sized"]): Promise<URL | null> {
   if (!body) return null;
   const reader = body.getReader(), decoder = new TextDecoder();
   let size = 0, text = "";
@@ -73,10 +77,12 @@ async function weight(body: Response["body"] | null, target: Target): Promise<UR
   const list = JSON.parse(text + decoder.decode());
   if (typeof list?.sha !== "string" || !/^[a-f0-9]{40}$/.test(list.sha) || (target.revision && list.sha !== target.revision) || !Array.isArray(list.siblings)) return null;
   let path: string | undefined, smallest = Infinity, known = false;
+  const files: HubFile[] = [];
   for (const file of list.siblings) {
     const name = file?.rfilename, bytes = file?.size ?? file?.lfs?.size;
     if (typeof name !== "string" || name.length > 1024 || /[\\:\x00-\x1f]/.test(name) ||
         name.split("/").some(s => !s || s === "." || s === "..") || !Number.isSafeInteger(bytes) || bytes <= 0) continue;
+    files.push({ path: name, bytes, ...(HEX(file.lfs?.sha256, 64) ? { sha256: file.lfs.sha256 } : !file.lfs && HEX(file.blobId, 40) && { git_blob: file.blobId }) });
     // Any other file that the Hub keeps as a large one comes from the same hosts. It stands in where no name says that it is a model file.
     const named = WEIGHTS.test(name);
     if (named ? known && bytes >= smallest : known || !file.lfs || bytes >= smallest) continue;
@@ -84,11 +90,12 @@ async function weight(body: Response["body"] | null, target: Target): Promise<UR
     path = name;
     smallest = bytes;
   }
+  sized?.({ revision: list.sha, files });
   return path ? new URL(`https://${HUB}/${target.model}/resolve/${list.sha}/${path.split("/").map(encodeURIComponent).join("/")}`) : null;
 }
 
 /** All hops and the two independent ways to get the same file share one deadline. */
-async function modelAddresses(a: Address, target: Target, ask: Ask, signal: AbortSignal, env: Looks["env"], failed: (host: string, e: unknown) => Blocked): Promise<Looked[]> {
+async function modelAddresses(a: Address, target: Target, ask: Ask, signal: AbortSignal, env: Looks["env"], failed: (host: string, e: unknown) => Blocked, sized?: Looks["sized"]): Promise<Looked[]> {
   const results = new Map<string, Looked>();
   let hops = 0, askedParts = false;
   const visit = async (url: URL, kind: "list" | "file" | "parts"): Promise<void> => {
@@ -104,7 +111,7 @@ async function modelAddresses(a: Address, target: Target, ask: Ask, signal: Abor
     const location = r.status >= 300 && r.status < 400 ? r.headers.get("location") : null;
     const blocked = location ? null : inItsPlace(r.status, r.headers, host, env);
     if (kind === "list" && !blocked && r.status === 200) {
-      const file = await weight(r.body ?? null, target).catch(() => null);
+      const file = await weight(r.body ?? null, target, sized).catch(() => null);
       if (signal.aborted) return record("no_answer");
       if (!file) return record(null, NO_FILE);
       record(null);
@@ -161,7 +168,7 @@ export async function lookAt(list: readonly Address[], o: Looks = {}): Promise<L
       return why === "dns" ? "not_found" : why === "tls" ? "certificate" : "no_answer";
     };
     const host = a.host;
-    if (host === HUB && o.target) return modelAddresses(a, o.target, ask, signal, o.env, failed);
+    if (host === HUB && o.target) return modelAddresses(a, o.target, ask, signal, o.env, failed, o.sized);
     if (host === HUB) a = { ...a, why: `${a.why}. ${FIRST_ONLY}` };
     try {
       const r = await ask(`https://${host}/`, { method: "HEAD", redirect: "manual", signal });

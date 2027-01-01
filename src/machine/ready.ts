@@ -11,7 +11,7 @@ import { VERSION } from "../core/version.ts";
 import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
 import { freeBytes, hfLocal, hfRoots, type HfLocal, type HfRootFrom, type StatFs } from "./hf.ts";
 import { hostFree } from "../own/road.ts";
-import { IN_WINDOWS, macToday, systemHere, WINDOWS_DRIVE, WSL_ROAD, WSL_UNREAD, WSL_USE } from "../own/able.ts";
+import { IN_WINDOWS, macToday, systemHere, WINDOWS_DRIVE, WSL_UNREAD, WSL_USE } from "../own/able.ts";
 import { DISK_GUIDE, DISK_RULE_GB, generalGpuAdvice, gpuNamed, hidesSays, onMacChip, type Check, type Report } from "./doctor.ts";
 
 /**
@@ -135,7 +135,7 @@ function localDisks(r: Report, d: ReadyDeps, w: HfLocal) {
   const env = d.env ?? process.env;
   const statfs = d.statfs ?? ((p: string) => statfsSync(p));
   const cacheFolder = hfRoots(env).find((x) => x.from === w.from)?.path ?? hfRoots(env)[0]!.path;
-  const inside = WSL_ROAD.open && !!systemHere(r.os, env).inWindows;
+  const inside = !!systemHere(r.os, env).inWindows;
   const host = inside ? hostFree(env) : undefined;
   const room = (path: string, exact = false) => {
     const bytes = freeBytes(path, statfs, exact);
@@ -187,7 +187,7 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
     fix_first: fix,
     say: gets && d.hf === null ? "The model files are missing or incomplete. The download command is not known."
       : fix === "weights_incomplete" && d.observed?.partial ? "Some model files could not be checked. Check the local snapshot and its index."
-      : fix === "no_gpu" && (d.observed || r.gpu_without_driver || r.gpu_driver || (r.gpu_tool && r.gpu_tool.state !== "no_answer") || (WSL_ROAD.open && systemHere(r.os, d.env).inWindows)) ? SEE_GPU : fix ? sayFor(fix, id, hf, d.revision) : null,
+      : fix === "no_gpu" && (d.observed || r.gpu_without_driver || r.gpu_driver || (r.gpu_tool && r.gpu_tool.state !== "no_answer") || systemHere(r.os, d.env).inWindows) ? SEE_GPU : fix ? sayFor(fix, id, hf, d.revision) : null,
     ...(gets && (d.hf === null ? { download_help: "The download command is not known." }
       : { download_line: hfLine(id, d.revision, hf.start), ...(hf.help !== null && { download_help: hf.help }) })),
     weights: { found: w.found, cache: w.from, revision: w.revision, config: w.config, safetensors: w.safetensors, missing_shards: w.missing_shards, dangling: w.dangling, incomplete: w.incomplete, gb: gb(w.bytes) ?? 0 },
@@ -443,6 +443,6 @@ export function doctorText(r: Report): string {
   const gpuCheck = r.checks.find(c => c.id === "gpu");
   const driver = (r.gpu_without_driver || r.gpu_driver || gpuCheck?.why.includes(WSL_UNREAD)) && gpuCheck;
   const caution = [...(r.gpu_notice ? [r.gpu_notice] : []), ...(gpuCheck?.why.includes(WSL_USE) ? [WSL_USE] : [])];
-  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(driver ? inLines(driver.why) : caution), ...(r.gpu_setting ? [hidesSays(r.gpu_setting, r.gpu?.count, !!r.own_run || r.gpu?.count === 1)] : []), ...(r.own_run ? inLines(r.own_run.says) : mac && macToday() ? [macToday()] : []), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
+  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(driver ? inLines(driver.why) : caution), ...(r.gpu_setting ? [hidesSays(r.gpu_setting, r.gpu?.count, !!r.own_run || r.gpu?.count === 1)] : []), ...(r.own_run ? inLines(r.own_run.says) : mac && macToday() ? [macToday()] : []), ...r.checks.filter(c => c.id === "compiler" && !r.own_run?.says.includes(c.why)).flatMap(c => inLines(c.why)), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
     `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
 }

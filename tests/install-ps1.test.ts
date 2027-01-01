@@ -1317,12 +1317,14 @@ exit $LASTEXITCODE`], {
 describe("options the installers can hand on to connect", () => {
 	const allowed = ["hours", "until", "between", "weekend", "model", "fetch-model", "revision", "disk-gb", "gpus", "ask-each"];
 	const refused = ["stop", "go", "not-now", "remove-python", "force", "agreed", "status", "watch", "show"];
+	/** Newer than both installers, which know no such name and refuse it. Whoever wants it types connect once the install is done. */
+	const newer = ["rightnow-python"];
 
 	it("classifies every connect option in the catalog and allows only --ask-each without a value", () => {
 		type Param = { name: string; type: string; positional: boolean };
 		const catalog = JSON.parse(readFileSync("docs/commands.json", "utf8")) as { commands: { name: string; params: Param[] }[] };
 		const options = catalog.commands.find((command) => command.name === "connect")!.params.filter((p) => !p.positional);
-		expect(options.map((p) => p.name).sort()).toEqual([...allowed, ...refused].sort());
+		expect(options.map((p) => p.name).sort()).toEqual([...allowed, ...refused, ...newer].sort());
 		expect(options.filter((p) => allowed.includes(p.name) && p.type === "boolean").map((p) => p.name)).toEqual(["ask-each"]);
 	});
 

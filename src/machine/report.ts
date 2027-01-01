@@ -1,10 +1,11 @@
-import { arch, cpus, freemem, release, totalmem } from "node:os";
+import { arch, cpus, release } from "node:os";
 import { ERRORS } from "../core/codes.ts";
 import { TARGETS } from "../core/platform-targets.ts";
 import { GB } from "../core/size.ts";
 import { rows } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import type { LastError } from "../last-errors.ts";
+import { freeMemory, wholeMemory } from "../own/able.ts";
 import { gpuList, totalMiB, typeAt, typeOf, type Gpu, type Report } from "./doctor.ts";
 import { deviceMemory } from "./setup-devices.ts";
 import { amount, checkedName, checkedSpace, diskGiB, memoryBytes, namesHere } from "./setup-read.ts";
@@ -118,7 +119,7 @@ function gpuRows(gpu: Gpu, r: Report & { setup?: Setup }, names: readonly string
 
 export function supportReport(r: Report & { setup?: Setup }, b: Beside): string {
   const env = b.env ?? process.env, names = [...namesHere(env), ...(b.names ?? []).map(n => n.toLowerCase())], now = b.now ?? new Date();
-  const c = b.computer ?? { arch: arch(), release: release(), processors: cpus().length, total: totalmem(), free: freemem() };
+  const c = b.computer ?? { arch: arch(), release: release(), processors: cpus().length, total: wholeMemory(), free: freeMemory() };
   const host = checkedSpace(c.total, c.free);
   if (r.setup) r = { ...r, setup: { ...r.setup, accelerators: deviceMemory(r.setup.accelerators),
     volumes: r.setup.volumes.map(v => ({ ...v, ...checkedSpace(v.total_bytes, v.free_bytes) })) } };

@@ -13,6 +13,11 @@ export function diskShort(v: unknown): DiskShort | null {
 }
 /** A whole number of bytes that a look needs, as the catalog names it for a card. Anything else is nothing said. */
 export const lookDisk = (v: unknown): number | undefined => (bytes(v, 1) ? v : undefined);
+/**
+ * The least that an offer has to allow, by RightNow's public list and by the catalog: `own_disk_least_bytes`, for any model.
+ * Each order still has its own number, which RightNow says at a check and before Start. Not there: `own_look_disk_bytes` stays the least.
+ */
+export const leastDiskWord = (list: unknown): number | undefined => lookDisk((list as { own_disk_least_bytes?: unknown } | null)?.own_disk_least_bytes);
 /** In GB: what is needed rounded up, what was given rounded down, so that nobody frees too little and the two never read the same. */
 export const needsGb = (d: Pick<DiskShort, "needs_bytes">): number => Math.ceil(d.needs_bytes / GB);
 /** Of a computer that somebody lent, as the reader has it: "your machine". */

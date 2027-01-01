@@ -8,6 +8,7 @@
  */
 import { realClock, shortTime } from "./core/clock.ts";
 import { utcWords } from "./one-job.ts";
+import { quietAfter, type UsualMinutes } from "./run-usual.ts";
 
 const SAID = {
   original_measured: "The original was measured.",
@@ -23,8 +24,11 @@ const SAID = {
 export type SaidWord = keyof typeof SAID;
 /** One of them. `n` grows with each: whoever was told that one has heard every one up to it. `says` is our own sentence, never RightNow's text. */
 export interface RunSaid { n: number; at: string; word: SaidWord; says: string }
-/** The last sign of life of a run that works. `still`: RightNow has not heard from it for too long, and looks at it. */
-export interface RunSign { last_at: string; still?: true }
+/**
+ * When RightNow's side last moved a run that works. `still`: it stands since then, by RightNow's own rows, and somebody looks at
+ * it. `free`: nothing is charged for that time.
+ */
+export interface RunSign { last_at: string; still?: true; free?: true }
 
 /** The most of them that one answer brings. */
 export const SAID_MOST = 5;
@@ -50,7 +54,9 @@ export const saidSince = (list: readonly RunSaid[] | undefined, heard: number): 
 /** Its sign, or null. A form that is not the one we know says nothing: nobody is told that a run is silent on a guess. */
 export function readSign(v: unknown): RunSign | null {
   const o = obj(v), last_at = timeOf(o?.last_at);
-  return o === null || last_at === null || (o.still !== undefined && o.still !== true) ? null : { last_at, ...(o.still === true && { still: true as const }) };
+  if (o === null || last_at === null || (o.still !== undefined && o.still !== true)) return null;
+  // That a time costs nothing is taken from the plain word alone, beside the word that the run stands.
+  return { last_at, ...(o.still === true && { still: true as const, ...(o.free === true && { free: true as const }) }) };
 }
 
 /** A timestamp alone never says that a run has fallen silent. Reject dates that Date.parse rolls into another day. */
@@ -74,12 +80,48 @@ const ago = (ms: number): string => {
   return hours > 0 ? `${hours} ${hours === 1 ? "hour" : "hours"} ago` : `${minutes} minutes ago`;
 };
 
-/** That we have not heard from the run, one entry a line, in the reader's own time or, for an agent's data, in UTC. None while we do. */
-export function silentLines(sign: RunSign | undefined, now: number, hour: "here" | "utc" = "here"): string[] {
-  return sign?.still ? [`We have not heard from this run since ${hour === "utc" ? utcWords(sign.last_at) : shortTime(Date.parse(sign.last_at), now)}.`, "We are looking at it. Nothing for you to do."] : [];
+/** What a run's answer says of the last time that something moved in it (run-live.ts RunLive). */
+export interface QuietView {
+  phase: string | null;
+  now: string | null;
+  started_at: string | null;
+  updated_at: string | null;
+  stop: { requested_at: string | null };
+  sign?: RunSign;
+  last_sign_at?: string;
+  usual_minutes?: UsualMinutes;
+  agent_work?: { state: string | null; kit?: unknown };
+}
+/** Since when nothing moved. `ours`: RightNow's own word that its side stands. `free`: nothing is charged for that time. */
+export interface Quiet { since: string; ours?: true; free?: true }
+
+/** The steps that end by themselves within minutes. A version that is written takes as long as it takes, so there RightNow's own sign alone is asked. */
+const SHORT_STEPS: readonly (string | null)[] = ["starting", "waiting_for_gpu", "preparing", "measuring", "measuring_stock"];
+
+/**
+ * THE ONE RULE for a run that stands: whoever says what a run does now asks here first. While it holds, no line says that the
+ * run goes on, what it does just then, or that nobody has to do anything. `heard`: the hours of what else came of it. That a
+ * time costs nothing is RightNow's own word alone (`free`): what of that run was still under way then, only it can see.
+ */
+export function quietOf(live: QuietView | null | undefined, heard: readonly (string | number | null | undefined)[], now: number): Quiet | null {
+  if (live?.phase !== "running" || live.stop.requested_at !== null) return null;
+  const sign = live.sign, work = live.agent_work;
+  if (sign?.still) return { since: sign.last_at, ours: true, ...(sign.free && { free: true as const }) };
+  const step = work ? work.state : live.now;
+  if (work?.kit || (!sign && !SHORT_STEPS.includes(step))) return null;
+  const at = Math.max(...[live.started_at, live.updated_at, sign?.last_at, live.last_sign_at, ...heard].map(x => (typeof x === "string" ? Date.parse(x) : x ?? NaN)).filter(Number.isFinite));
+  const usual = live.usual_minutes, takes = !SHORT_STEPS.includes(step) ? 0 : (step === "measuring" || step === "measuring_stock" ? usual?.measuring : Math.max(usual?.gpu ?? 0, usual?.preparing ?? 0)) ?? 0;
+  return Number.isFinite(at) && now - at > quietAfter(takes) * MINUTE ? { since: new Date(at).toISOString() } : null;
+}
+
+/** It in words, one entry a line, in the reader's own time or, for an agent's data, in UTC. None while the run moves. */
+export function quietLines(quiet: Quiet | null, now: number, hour: "here" | "utc" = "here"): string[] {
+  if (!quiet || !Number.isFinite(Date.parse(quiet.since))) return [];
+  const since = hour === "utc" ? utcWords(quiet.since) : shortTime(Date.parse(quiet.since), now);
+  return quiet.ours ? [`Nothing has moved since ${since}.`, `We look at it${quiet.free ? "; you pay nothing for this time" : ""}.`] : [`No news from this run since ${since}.`];
 }
 /** The same as one text, or null. */
-export const silentSays = (sign: RunSign | undefined, now: number, hour: "here" | "utc" = "here"): string | null => silentLines(sign, now, hour).join(" ") || null;
+export const quietSays = (quiet: Quiet | null, now: number, hour: "here" | "utc" = "here"): string | null => quietLines(quiet, now, hour).join(" ") || null;
 
 /** A fresh sign counts only while the last event is a try that has stood for five minutes. */
 export function workingSays(lastSign: string | undefined, last: RunSaid | undefined, now: number): string | null {

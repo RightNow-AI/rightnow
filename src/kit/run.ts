@@ -124,7 +124,7 @@ import { callWords, everyLength, givesWords, lengthsData, lengthWords, paperData
 import { foldSays } from "../original-settings.ts";
 import { noGainThere, shownMachine } from "./step-elsewhere.ts";
 import { slowestSays } from "./step-slowest.ts";
-import { AFTER_CHECK, AFTER_CHECK_THERE, BEFORE_USE, KIT_THERE, takesSizes, setWords, NO_ORIGINAL, useData, useLines, useText, askedWords, gainSays, GAIN_IN, gradeWords, judgedOf, measuredWords, partWords, rivalWords, underGain, type MeasuredOn, type UseIn } from "./step.ts";
+import { callsOf, AFTER_CHECK, AFTER_CHECK_THERE, BEFORE_USE, KIT_THERE, takesSizes, setWords, NO_ORIGINAL, useData, useLines, useText, askedWords, gainSays, GAIN_IN, gradeWords, judgedOf, measuredWords, partWords, rivalWords, underGain, type MeasuredOn, type UseIn } from "./step.ts";
 import { Plain, sweepPlaces } from "./plain.ts";
 import { longData, longWords } from "./step-long.ts";
 import { examplesOf, forgetOwn, keptOwn, lastExamples, ownData, ownResult, ownTime, requestsForm, requestsNext, runOwn, tablePlace, KINDS, OWN_STAYS, type OwnRun } from "./step-requests.ts";
@@ -147,11 +147,12 @@ import { modelLine, ownModel } from "./step-model.ts";
 import { askingOf, CODE, codeOf, usedUp } from "../core/asking.ts";
 import { BESIDE_ASKED, besideAsk, besideInput, BESIDE_LOOK, besideLimit, besideMost, besideNeeds, besideNext, besideOf, besideRoom, besideSays, besideWords, checkFile, needsCompiler } from "./beside.ts";
 import { gainsData, hereRows, NOT_SURE, settingsHere, settingsRows, sureRows, type Here } from "./step-gains.ts";
+import { folderOfCheck, keepFolder, withFolder, type CheckedFolder } from "./step-folder.ts";
 import { forgetPython, keepPython, madeData, madePython, madeSays, startText } from "./step-made.ts";
 import { agentAbove, agentMarks } from "../core/agent.ts";
 import { answeredWith, answeredYes } from "../core/yes.ts";
 import { sharedGpuFile } from "../own/able.ts";
-import { compilerLacks, headersHere, isOwnPython, ownPythonUsed, withOwnPython } from "../own/road.ts";
+import { compilerLacks, headersHere, holdOutside, isOwnPython, ownPythonUsed, programKit, programOf, withOwnPython } from "../own/road.ts";
 import { compilerStep, linuxInstall, systemWord } from "../own/able.ts";
 import { personHere } from "../profiles/profiles.ts";
 import { checkedIds, checkedGpus, checkSend, keepBeside, keepMachine, ranAsRoot, ranInOurs, machineAsRoot, machineAt, machineOfReport, reportOf, sendStepReport, sentVerdict, type StepReport } from "./step-report.ts";
@@ -1921,10 +1922,12 @@ function retryModel(kit: LocalKit, given: string | undefined, env: Env): string 
 
 const atDir = (dir: string) => ({ name: "dir", value: dir });
 const warmNext = (dir: string, model: string | null) => nextStep(["kit", "warm"], atDir(dir), { model: model ?? MODEL_ASK });
-const verifyNext = (dir: string, model: string | null, whole = false, sounds?: string, requests?: string, agreed?: string) => nextStep(["kit", "verify"], atDir(dir), { model: model ?? MODEL_ASK, whole: whole || undefined, sounds, requests, agreed });
+const verifyNext = (dir: string, model: string | null | undefined, whole = false, sounds?: string, requests?: string, agreed?: string) => nextStep(["kit", "verify"], atDir(dir), { model: model === null ? MODEL_ASK : model, whole: whole || undefined, sounds, requests, agreed });
 const NUMBERS_ONLY = "It takes the numbers of the model's words, not text";
+/** What a line names for a program of theirs: nothing where the copy lies that the command finds by itself. */
+const lineModel = (kit: StepKit, model: string | null): string | null | undefined => kit.step.model.theirs !== undefined && (model === null || model === kit.copy) ? undefined : model;
 /** The same for a step kit: where the model hears, the line has a place for the person's own recordings, and for a kit that was judged on their requests one for those. */
-const stepVerifyNext = (kit: StepKit, model: string | null, whole = false, sounds: string | null = null, rows: string | null = null, agreed?: string) => verifyNext(kit.dir, model, whole, kit.step.check.sounds ? sounds ?? SOUNDS_ASK : undefined, kit.step.check.rows ? rows ?? ROWS_ASK : undefined, agreed);
+const stepVerifyNext = (kit: StepKit, model: string | null, whole = false, sounds: string | null = null, rows: string | null = null, agreed?: string) => verifyNext(kit.dir, lineModel(kit, model), whole, kit.step.check.sounds ? sounds ?? SOUNDS_ASK : undefined, kit.step.check.rows ? rows ?? ROWS_ASK : undefined, agreed);
 
 export const VERIFY_CACHE_HELP = "Use the same cache in each shell. On Linux, use an absolute path for XDG_CACHE_HOME or the default ~/.cache. On Windows, check LOCALAPPDATA.";
 
@@ -2334,9 +2337,10 @@ function goBackElsewhere(kit: LocalKit, system?: StartSystem): Result {
 
 /** Out of the person's own program: the new lines choose the loader when the program starts. */
 function leaveCall(kit: StepKit): Result {
-  const steps = [BACK.call, "With older lines that do not read this setting, load your model as before, without the kit's lines.", ...(kit.manifest.files.some(f => f.path === PACKAGES) ? ["Packages that you added for the kit stay until you take them away."] : [])];
+  const program = programOf(kit);
+  const steps = program ? [program.WAY_BACK] : [BACK.call, "With older lines that do not read this setting, load your model as before, without the kit's lines.", ...(kit.manifest.files.some(f => f.path === PACKAGES) ? ["Packages that you added for the kit stay until you take them away."] : [])];
   return { command: "kit rollback", data: { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, ran: false, kit_used: false, stop_lines: [], next_step: steps.join("\n") },
-    text: ["This kit has no server: your own program calls the model with it.", ...steps].join("\n") };
+    text: [program?.NO_SERVER ?? "This kit has no server: your own program calls the model with it.", ...steps].join("\n") };
 }
 
 /** Out of the person's own engine: there is nothing to take away, only a word to leave out. What still holds the kernel is named and never stopped. */
@@ -2347,7 +2351,7 @@ function leaveEngine(kit: StepKit, e: StepEngine): Result {
   return { command: "kit rollback", data: { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, ran: false, kit_used: now.processes.length > 0, ...now, stop_lines: [], next_step: steps.join("\n") }, text: steps.join("\n") };
 }
 
-const noServer = (): CliError => new CliError("kit_not_ready", "This kit has no server: it is a faster way for your own code to call the model.", "refused", "Nothing was started. rightnow kit check says what it is.", { retry: false, data: { reason: "no_server" } });
+const noServer = (kit: StepKit): CliError => new CliError("kit_not_ready", programOf(kit)?.NO_SERVER ?? "This kit has no server: it is a faster way for your own code to call the model.", "refused", "Nothing was started. rightnow kit check says what it is.", { retry: false, data: { reason: "no_server" } });
 
 /**
  * `kit serve` and `kit rollback`. The engine runs here in the foreground only for a person: in a terminal, under systemd
@@ -2357,7 +2361,7 @@ const noServer = (): CliError => new CliError("kit_not_ready", "This kit has no 
 export async function serverKit(name: "serve" | "rollback", dir: string, o: { model?: string; second?: string; extra?: readonly string[]; io: Io; run?: boolean; resumeKit?: string; asRoot?: boolean; allowUnread?: boolean; agreed?: string }, d: KitDeps = {}): Promise<Result> {
   // An agent that always asks for JSON hears first that a kit is not as signed, and only then how a server is started.
   // The same for a kit that has no server at all: no way to ask leads to one.
-  if (o.run === true && o.io.json && name === "serve") await openAnyKit(dir, d.keys ?? KIT_KEYS).then(k => { if (k.step && !k.step.step.serve && !k.step.step.engine) throw noServer(); }, (e: unknown) => { if (e instanceof CliError && NOT_AS_SIGNED.includes(e.code)) throw e; });
+  if (o.run === true && o.io.json && name === "serve") await openAnyKit(dir, d.keys ?? KIT_KEYS).then(k => { if (k.step && !k.step.step.serve && !k.step.step.engine) throw noServer(k.step); }, (e: unknown) => { if (e instanceof CliError && NOT_AS_SIGNED.includes(e.code)) throw e; });
   if (o.run === true && o.io.json) throw usage("--run cannot start the engine in JSON mode.",
     "Coding agents use JSON automatically. Remove --run for a preview. Only start the engine in your own Linux terminal outside the coding agent, without --json.");
   const env = d.env ?? process.env;
@@ -2774,7 +2778,7 @@ export async function checkKit(dir: string, o: KitCheckOptions = {}, d: KitDeps 
   const opened = await openAnyKit(dir, d.keys ?? KIT_KEYS);
   const signed = opened.step ?? opened.kit;
   o.beforeModel?.({ kit_dir: signed.dir, run_id: signed.manifest.run_id, kit_id: signed.manifest.kit_id, order: signed.manifest.order });
-  if (opened.step) return checkStepKit(opened.step, o, d);
+  if (opened.step) return programOf(opened.step) ? checkProgram(opened.step, o, d) : checkStepKit(opened.step, o, d);
   const kit = opened.kit;
   const bom = readBom(kit);
   const env = d.env ?? process.env;
@@ -2896,6 +2900,41 @@ export async function checkKit(dir: string, o: KitCheckOptions = {}, d: KitDeps 
   };
 }
 
+/** What this computer is for a step kit. Another card of the same architecture runs the kit's files, and only a check on it says whether it gains there. */
+const cardSays = (kit: StepKit, system: boolean, gpu: State, m: Report): string => !system ? `cannot run: this kit runs only on ${systemWords(kit)}` : !m.gpu ? "no GPU read (check nvidia-smi, amd-smi or rocm-smi)"
+  : gpu === "true" ? "its GPU fits" : gpu === "false" ? `differs, here: ${m.gpu.count}x ${m.gpu.name}` : "GPU fit unconfirmed";
+
+/** What a check that compiles needs of this computer beside the GPUs. */
+const buildSays = (kit: StepKit, os: string): string => needsCompiler(kit) ? `It needs a C compiler that works here, and the header files of its Python. ${getCompiler(systemWord(os), "3").replace(/^On /, "Without them, on ")} ` : "";
+
+/** `kit check` for a kit whose parts go into the person's own program. What this computer is, and what its own check said here, is read here. Every other word of it stands in own/program-kit.ts. */
+async function checkProgram(signed: StepKit, o: KitCheckOptions, d: KitDeps): Promise<Result> {
+  const program = programOf(signed)!, base = d.env ?? process.env, kit = program.withCopy(signed, base), s = kit.step, order = kit.manifest.order;
+  const host = await kitMachine(kit, d), work = verifyWork(kit.manifest.kit_id, base), system = runsOn(kit, host.os, d), last = system ? keptAnswer(kit, base) : null;
+  // The GPUs of the check that stands here, as for every kit.
+  const prior = last !== null && (passedHere(last.verdict) || notMeasured(kit, last) !== null) ? currentNumbers(host, work, last, base) : null;
+  const its = itsGpus(kit, host, base, prior, last && checkedGpus(work, last.quick, !!last.beside, "scope")), env = its?.env ?? base, m = kitDevices(host, env), named = sharedGpuFile() ? null : its;
+  const gpu = system ? gpuFit(order, m, s.chip.target, null, false).state : "false", elsewhere = () => itsMachine(kit, system), there = gpu !== "false" ? null : o.online ? o.online(elsewhere) : elsewhere();
+  const machine = gpu === "true" && otherCard(kit, m.gpu!.name) ? `${m.gpu!.name}: the same architecture as the kit's GPU. The gain can be another one here` : cardSays(kit, system, gpu, m);
+  const fits = await program.programFit(s.model.theirs!, base, o.model, o.io?.signal);
+  const changed = !last || last.word === "different_answers" ? null : differentSelection(prior, its, host, env) ? "gpu_changed" : changedHere(kit, work, m);
+  const word = last === null ? null : changed ?? last.verdict, passed = !there && passedHere(word), open = changed === null && !there ? notMeasured(kit, last) : null, whole = changed === null && wholeNeeded(last);
+  const first = checkTime(s, true), test = s.check.full_s === null ? null : checkTime(s, false), next = there || !m.gpu || test === null ? null : stepVerifyNext(kit, fits.folder, whole);
+  const busy = next && !whole && !passed && s.check.chip_alone !== true && inUse(m, order.gpu_count, env, next, false), shared = busy ? roomBeside(kit, m, env)?.fits === true : false, taken = there ? null : takenNow(kit, m, env);
+  const step = next === null ? test === null ? NO_ORIGINAL : "No GPU was read on this computer, so the kit's own check can't start here. See that the driver of its GPU answers, then run this again."
+    : shared ? sharedLook(next)
+    : `Ask the person first: ${whole ? `${last?.fell === "passed_since" ? `${FELL_BEFORE}, so its` : "the kit was refused here, and its"} whole test decides. It` : "the kit's own check"} needs ${minimumGpus(order.gpu_count)} for about ${timeSays(s, whole ? test! : first)}. ${s.check.sounds ? `${SOUNDS_SAYS} ` : ""}${s.check.rows ? `${ROWS_SAYS} ` : ""}${buildSays(kit, m.os)}${taken ? `The GPU cannot hold it now, ${takenWords(taken)}. ` : ""}Start it in the Python environment that your program runs in.`;
+  const checked: Here | null = passed ? { answer: last!, now: false, ...(!last!.beside && !logOf(work, last!) && last!.file.started_epoch > 0 && { earlier: whenHere(last!.file.started_epoch * 1000) }) } : null, why = timeWhy(s, test === null ? [first] : [first, test]);
+  return program.programCheck(kit, { gpu, machine, there, fits, front: named ? `${named.line} ` : "", check: {
+    lines: open !== null ? "now" : program.linesAfter(word), open, next, step,
+    rows: [...(named ? [["uses here", named.name], ["", `In front of the line of your own program: ${named.line}`]] as Row[] : []), ...(checked ? [...hereRows(kit, checked), ...settingsRows(kit, checked)] : []),
+      ...(test === null ? [["check", NO_ORIGINAL]] as Row[] : [["check", `needs ${order.gpu_count} free GPU${order.gpu_count === 1 ? "" : "s"}, about ${timeWords(first)}`],
+        ...(s.check.memory_bytes ? [["", `with ${roomWords(s.check.memory_bytes)} of ${order.gpu_count === 1 ? "its memory" : "the memory of each"} free`]] as Row[] : []), ["", `with --whole about ${timeWords(test)}: then it also says how much faster for certain`], ...(why === null ? [] : [["", why]] as Row[])] as Row[])],
+    data: { ...timeData("verify", first), ...(test === null ? { verify_whole_s: null } : timeData("verify_whole", test)), ...(why !== null && { verify_why: why }), verify_gpus: order.gpu_count, checked_here: word, ...(open !== null && { not_measured: open }), ...(whole && test !== null && { whole_needed: true }),
+      ...gainsData(kit, checked), ...(named && { uses_gpus: programGpus(named.numbers, named.name, named.line) }), ...(s.check.sounds && { needs_sounds: true }), ...(s.check.rows && { needs_rows: true }), ...(needsCompiler(kit) && { needs_compiler: true }) },
+    machine: { ...(shared && { fits_beside: true }), ...(taken && { memory_taken: true, free_bytes_at_most: taken.free, check_needs_bytes: taken.needs, missing_bytes: taken.needs - taken.free }) } } });
+}
+
 /**
  * `kit check` for a step kit (kit/step.ts): the folder against its signed list, what it was made for and what the judge
  * measured. Runs nothing. Every word here is this CLI's own, over closed words and numbers of the kit. The runtime is a
@@ -2964,7 +3003,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
   const another = s.serve === null && !there && gpu === "true" && otherCard(kit, m.gpu!.name) ? { made_for: order.gpu_name, here: m.gpu!.name, says: `made for ${order.gpu_name}, and this is ${m.gpu!.name}: the gain can be another one here` } : null;
   const pull = s.check.full_s === null && last?.word === "different_answers";
   const step = pull ? PULL_AFTER_MISMATCH
-    : verify.length ? `Ask the person first: ${whole ? `${last?.fell === "passed_since" ? `${FELL_BEFORE}, so its` : "the kit was refused here, and its"} whole test decides. It` : "the kit's own check"} needs ${minimumGpus(order.gpu_count)} for about ${timeSays(s, (whole && test) || first)}. ${fills ? `${fills.join(" ")} ` : ""}${s.check.sounds ? `${SOUNDS_SAYS} ` : ""}${s.check.rows ? `${ROWS_SAYS} ` : ""}${needsCompiler(kit) ? `It needs a C compiler that works here, and the header files of its Python. ${getCompiler(systemWord(m.os), "3").replace(/^On /, "Without them, on ")} ` : ""}${twice ? `${twice} ` : ""}${taken ? `The GPU cannot hold it now, ${takenWords(taken)}. ` : ""}Start it where python3 has ${neededWords(kit)}.`
+    : verify.length ? `Ask the person first: ${whole ? `${last?.fell === "passed_since" ? `${FELL_BEFORE}, so its` : "the kit was refused here, and its"} whole test decides. It` : "the kit's own check"} needs ${minimumGpus(order.gpu_count)} for about ${timeSays(s, (whole && test) || first)}. ${fills ? `${fills.join(" ")} ` : ""}${s.check.sounds ? `${SOUNDS_SAYS} ` : ""}${s.check.rows ? `${ROWS_SAYS} ` : ""}${buildSays(kit, m.os)}${twice ? `${twice} ` : ""}${taken ? `The GPU cannot hold it now, ${takenWords(taken)}. ` : ""}Start it where python3 has ${neededWords(kit)}.`
     : open !== null ? open
     : e && !inside && system && gpu !== "false" ? engineStep(kit, e, fit!)
     : s.check.full_s === null && system && m.gpu && gpu !== "false" ? noOriginalSays(kit, folder, prefix)
@@ -2978,10 +3017,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
   const pairs: Row[] = [
     ["kit", original ? (s.kind === "server" ? "a server for this model" : "a way to compute this model") : s.kind === "server" ? "a faster server for this model" : "a faster way to compute this model"],
     ["made for", `${order.gpu_count}x ${order.gpu_name} (${s.chip.target}), ${order.engine} ${order.engine_version}`],
-    ["this machine", !system ? `cannot run: this kit runs only on ${systemWords(kit)}` : !m.gpu ? "no GPU read (check nvidia-smi, amd-smi or rocm-smi)"
-      // Another card of the same architecture runs the kit's files. Only a check on it says whether it gains there.
-      : gpu === "true" && otherCard(kit, m.gpu.name) ? `${m.gpu.name}: the same architecture as the kit's GPU. Only its own check says what it gains here`
-      : gpu === "true" ? "its GPU fits" : gpu === "false" ? `differs, here: ${m.gpu.count}x ${m.gpu.name}` : "GPU fit unconfirmed"],
+    ["this machine", system && m.gpu && gpu === "true" && otherCard(kit, m.gpu.name) ? `${m.gpu.name}: the same architecture as the kit's GPU. Only its own check says what it gains here` : cardSays(kit, system, gpu, m)],
     ...(another ? [["card", another.says]] as Row[] : []),
     ...(selectionNote ? [["", selectionNote]] as Row[] : []),
     ...(taken ? [["", takenWords(taken)]] as Row[] : []),
@@ -3036,7 +3072,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
   // Where the one that rightnow connect made has them all, there is nothing to install.
   // A kit that passed here and is called from a program has its lines for that program here too, with the Python they are for.
   const install = made !== null ? null : packageLines(kit, env), lines = s.inputs && system && last && (passedHere(here) || open !== null) ? useIn(kit, pythonFor(kit, env), work, last) : null;
-  confirmFiles(compared);
+  confirmFiles(compared, kit.step.model.theirs);
   return {
     command: "kit check",
     ...(notice && { cardNote: notice }),
@@ -3048,10 +3084,10 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
       model_folder: found?.folder ?? null, model_from: found?.from ?? null, model_matches: matches, ...(gets && { download_line: modelLine(s.model, hf.start), ...(hf.help !== null && { download_help: hf.help }) }), ...(s.second && { second: { repo: s.second.repo, revision: s.second.revision, ...(!there && Array.isArray(savedSecond(s.second, work)) && { saved: true }) } }),
       ...(its && !sharedGpuFile() && { uses_gpus: programGpus(its.numbers, its.name, its.line) }),
       this_machine: { gpu: system ? gpu : "false", engine: !e ? "unknown" : inside ? "true" : refuses(fit!) ? "false" : "unknown", ...(shared && { fits_beside: true }), ...(holds && { memory_taken: true, free_bytes_at_most: holds.free, check_needs_bytes: holds.needs, missing_bytes: holds.needs - holds.free }) }, runs_here: runs, ...(another && { other_card: another }), ...(e && { engine: { ...e, fit: fit!.word, version_found: fit!.version, says: fitWords(e, fit!), before_yes: twice } }),
-      ...timeData("verify", first), ...(test === null ? { verify_whole_s: null } : timeData("verify_whole", test)), ...(why !== null && { verify_why: why }), verify_gpus: order.gpu_count, checked_here: here, ...(open !== null && { not_measured: open }), ...(whole && test !== null && { whole_needed: true }), ...(fills && { fills_card: fills.join(" ") }), ...(byYes && { serve_by_yes: true }), ...(lines && useData(kit.dir, folder ?? MODEL_ASK, lines, s.papers.called)), ...(!lines && s.inputs && here === null && { after_check: there ? linesThere(kit) : { before_use: BEFORE_USE, use: useLines(kit.dir, folder ?? MODEL_ASK, {}, s.papers.called), says: AFTER_CHECK } }), ...(s.check.sounds && { needs_sounds: true }), ...(s.check.rows && { needs_rows: true }), ...(typeof takes !== "string" && { takes_requests: takes }), ...(needsCompiler(kit) && { needs_compiler: true }), serve: s.serve ? { asks: s.serve.asks, path: s.serve.path, ...(s.serve.recipe && { recipe: s.serve.recipe }), host: s.serve.host, ready_s: s.serve.ready_s, ...(s.serve.takes.length > 0 && { takes: s.serve.takes, does_not: NOT_DONE }), ...longData(s.serve), ...(s.serve.restart_s && { first_answer_s: s.serve.restart_s }) } : null,
+      ...timeData("verify", first), ...(test === null ? { verify_whole_s: null } : timeData("verify_whole", test)), ...(why !== null && { verify_why: why }), verify_gpus: order.gpu_count, checked_here: here, ...(open !== null && { not_measured: open }), ...(whole && test !== null && { whole_needed: true }), ...(fills && { fills_card: fills.join(" ") }), ...(byYes && { serve_by_yes: true }), ...(lines && useData(kit.dir, folder ?? MODEL_ASK, lines, callsOf(kit))), ...(!lines && s.inputs && here === null && { after_check: there ? linesThere(kit) : { before_use: BEFORE_USE, use: useLines(kit.dir, folder ?? MODEL_ASK, {}, callsOf(kit)), says: AFTER_CHECK } }), ...(s.check.sounds && { needs_sounds: true }), ...(s.check.rows && { needs_rows: true }), ...(typeof takes !== "string" && { takes_requests: takes }), ...(needsCompiler(kit) && { needs_compiler: true }), serve: s.serve ? { asks: s.serve.asks, path: s.serve.path, ...(s.serve.recipe && { recipe: s.serve.recipe }), host: s.serve.host, ready_s: s.serve.ready_s, ...(s.serve.takes.length > 0 && { takes: s.serve.takes, does_not: NOT_DONE }), ...longData(s.serve), ...(s.serve.restart_s && { first_answer_s: s.serve.restart_s }) } : null,
       next_step: (notice ? `${notice} ` : "") + (another ? `Tell the person first: this kit was ${another.says}. ` : "") + (shared ? sharedLook(shared) + (byServer && verify[1] ? ` The line, with that port in it: ${prefix}${nextLine(byServer)}. Without such a server, the check in next runs once the GPU is free.` : "") : step),
     },
-    text: [`${marks().done} Kit ${kit.manifest.kit_id} checked: ${fmt(kit.files)} files, all as signed, nothing added`, ...besideLine(kit), ...(notice ? [notice] : []), ...(converted_copy ? [converted_copy.says] : []), ...rows, ...(twice && verify.length ? [`Read this before you say yes to its check. ${twice}`] : []), ...(verify[0] ? [verifyLines(verify[0], verify[1], prefix)] : there ? there.lines : open !== null ? open.replaceAll(". ", ".\n").split("\n") : [step]), ...(lines ? useText(kit.dir, folder ?? MODEL_ASK, lines, s.papers.called, null) : []), ...(made !== null && !lines ? startText(kit, made) : []), ...(install ? [install.maybe, ...install.lines.map(l => `  ${l}`)] : [])].join("\n"),
+    text: [`${marks().done} Kit ${kit.manifest.kit_id} checked: ${fmt(kit.files)} files, all as signed, nothing added`, ...besideLine(kit), ...(notice ? [notice] : []), ...(converted_copy ? [converted_copy.says] : []), ...rows, ...(twice && verify.length ? [`Read this before you say yes to its check. ${twice}`] : []), ...(verify[0] ? [verifyLines(verify[0], verify[1], prefix)] : there ? there.lines : open !== null ? open.replaceAll(". ", ".\n").split("\n") : [step]), ...(lines ? useText(kit.dir, folder ?? MODEL_ASK, lines, callsOf(kit), null) : []), ...(made !== null && !lines ? startText(kit, made) : []), ...(install ? [install.maybe, ...install.lines.map(l => `  ${l}`)] : [])].join("\n"),
     ...((next => next.length ? { next } : {})(there ? there.next : verify.length || step !== noOriginalSays(kit, folder, prefix) || !besideOpen(kit) ? verify : [besideNext(kit.dir, folder)])),
   };
 }
@@ -3139,13 +3175,20 @@ function itsMachine(kit: StepKit, system: boolean): There {
   return onItsMachine(kit.manifest, kit.dir, system ? `a machine with ${o.gpu_count}x ${o.gpu_name}` : linux ? GPU_MACHINE : `a machine with ${systemWords(kit)}`, linux);
 }
 export type PulledThere = There & { after_check?: { before_use: string; use: string[]; says: string } };
-const linesThere = (kit: StepKit) => ({ before_use: BEFORE_USE, use: useLines(KIT_THERE, MODEL_ASK, {}, kit.step.papers.called), says: AFTER_CHECK_THERE });
+const linesThere = (kit: StepKit) => ({ before_use: BEFORE_USE, use: useLines(KIT_THERE, MODEL_ASK, {}, callsOf(kit)), says: AFTER_CHECK_THERE });
 /** The same right after a pull, for a computer whose system the kit does not name. Null where it may run here, and for a kit of the older form. */
 export async function pulledElsewhere(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS): Promise<PulledThere | null> {
   const kit = await openStep(dir, keys);
   if (!kit || runsOn(kit, process.platform, {})) return null;
   const there = itsMachine(kit, false);
   return kit.step.inputs ? { ...there, lines: [...there.lines, BEFORE_USE], after_check: linesThere(kit) } : there;
+}
+/** The same for a kit whose parts go into the person's own program, on every computer. Null for every other kit, and none is opened where that road is closed. */
+export async function pulledProgram(dir: string, elsewhere: boolean, keys: Readonly<Record<string, string>> = KIT_KEYS) {
+  const kit = programKit() && await openStep(dir, keys), program = kit && programOf(kit);
+  if (!kit || !program) return null;
+  const there = elsewhere && !runsOn(kit, process.platform, {}) ? itsMachine(kit, false) : null;
+  return { there, data: program.pulledData(kit, there), fits: program.pulledFits(kit), lines: program.pulledText(kit, there) };
 }
 /** The lines alone, for a computer whose system the kit names and that has no GPU of its own: its check says there that it needs one. Only Linux tells that by its device files. */
 export async function linesWithoutGpu(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, platform: string = process.platform): Promise<PulledThere["after_check"]> {
@@ -3211,6 +3254,18 @@ async function reportKept(kit: StepKit, work: string, env: Env, model: string | 
  * --detach, it runs in the background (detachStepVerify).
  */
 async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDeps): Promise<Result> {
+  const program = programOf(kit);
+  if (program) {
+    if (o.post || o.retryReport || o.reportSha256 !== undefined || o.reportWorkspace !== undefined) throw usage(program.STAYS_HERE, `Nothing was started or sent. Read its result with ${nextLine(lastVerifyNext(kit.dir, o.model), true)}`);
+    kit = program.withCopy(kit, d.env ?? process.env);
+    const fits = await program.programFit(kit.step.model.theirs!, d.env ?? process.env, o.model, io.signal, true).catch(e => { checkVerificationActive(io.signal); throw e; });
+    // A result that lies here can be read without the copy: nothing starts, and no folder is named with it.
+    if (fits.word !== "same" && !(o.last && (fits.word === "unknown" || (fits.word === "another" && o.model === undefined)))) throw program.notChecked(kit.dir, fits);
+    o = { ...o, model: fits.folder ?? undefined };
+  }
+  // Which folder is known here: for a program of theirs it is the copy alone, whatever the shell names for a model.
+  const known = (): string | null => program ? o.model ?? null : knownModel(o.model, env, model)?.folder ?? (kept?.state === "there" ? kept.folder : null);
+  let kept: CheckedFolder | null = null;
   if ((o.beside !== undefined || o.keyFrom !== undefined || o.yes || o.agreed !== undefined) && (o.last || o.post)) throw usage("--beside starts a look of its own, so it does not go with --last or --post.", "Nothing was started or sent. No figure of such a look is ever sent. Read it with --last alone.");
   // For a kit that was judged on the person's own requests a file with them is a part of its own check. A folder is a comparison of its own, as for every kit.
   const file = kit.step.check.rows && o.requests !== undefined && !(typeof requestsForm(kit) !== "string" && namesFolder(o.requests)), mine = o.requests !== undefined && !file;
@@ -3225,13 +3280,14 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   if (o.sounds !== undefined && (o.last || o.post)) throw usage("--sounds goes with a check that starts, not with --last or --post.", "Nothing was started or sent. Leave --sounds out.");
   checkVerificationActive(io.signal);
   // The person's own Python first, and then the one that rightnow connect may have made here. An engine of theirs is theirs alone.
-  let env = o.last || kit.step.engine ? d.env ?? process.env : pythonFor(kit, d.env ?? process.env, true);
+  let env = o.last || kit.step.engine || program ? d.env ?? process.env : o.post ? pythonFor(kit, d.env ?? process.env) : await pythonToStart(kit, d.env ?? process.env, io);
   const work = ensureVerifyWork(kit.manifest.kit_id, env), s = kit.step, order = kit.manifest.order, model = namedModel(kit);
   checkSend(o, o.post === true && !o.retryReport && await reportKept(kit, work, env, o.model, io));
   // Read a past measurement even where it no longer gives permission to use this kit.
   const usableNow = async (a: StepAnswer | null, folder: string | null, instructions = false) => {
     if (!a || (!passedHere(a.verdict) && !(instructions && notMeasured(kit, a))) || (o.model !== undefined && !folder)) return null;
-    if (folder) await holdModel(kit, folder, io, false, env);
+    // The folder of an earlier check was held whole then. Nobody named it now, so a saved result waits for no second reading of it.
+    if (folder && folder !== kept?.folder) await holdFor(kit, folder, io, false, env);
     const host = await kitMachine(kit, d).catch(() => null);
     if (!host?.gpu || !runsOn(kit, host.os, d)) return null;
     const prior = currentNumbers(host, work, a, env);
@@ -3255,17 +3311,19 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     const check = keptAnswer(kit, env);
     return ownResult(kit, r, { source, work, model: folder, check, checkPassed: !!await usableNow(check, folder), checkNext: stepVerifyNext(kit, folder), took: tookWords });
   };
-  if (o.last) {
+  const saved = async (): Promise<Result> => {
     const last = readDetached(kit, env);
     if (last && detachedAlive(last)) return runningResult(kit, work, last, o.model, env);
     if (verifyRunning(kit, env) || verifyClaimed(kit.manifest.kit_id, env)) throw checkRuns(kit, o.model);
+    // Where nobody names a folder now, the lines of this result name the one of its own check.
+    if (!program && !modelInput(o.model, env) && !knownModel(undefined, env, model)) kept = await folderOfCheck(work, folder => holdModel(kit, folder, io, true, env));
     // A look in the background that ended without a word is told as such, and never hidden behind an older answer.
     const wholeOnly = o.whole === true || o.post === true, r = last?.requests || last?.answers ? null : last, own = wholeOnly ? null : keptOwn(kit, work);
     if (last?.requests && !wholeOnly) {
       if (own === null) throw await noAnswer(kit, work, o.model, env, false, io, undefined, true);
-      return ownOf(own, "saved", knownModel(o.model, env, model)?.folder ?? null);
+      return ownOf(own, "saved", known());
     }
-    const alone = wholeOnly ? null : answersKept(kit, env), shownAlone = async () => answersResult(kit, alone!, { source: "saved", next: stepVerifyNext(kit, knownModel(o.model, env, model)?.folder ?? null), passed: !!await usableNow(keptAnswer(kit, env), knownModel(o.model, env, model)?.folder ?? null), log: null, took: tookWords });
+    const alone = wholeOnly ? null : answersKept(kit, env), shownAlone = async () => answersResult(kit, alone!, { source: "saved", next: stepVerifyNext(kit, known()), passed: !!await usableNow(keptAnswer(kit, env), known()), log: null, took: tookWords });
     if (!wholeOnly && (last?.answers || (!last && answersLast(work)))) {
       if (alone === null) throw await noAnswer(kit, work, o.model, env, false, io);
       return shownAlone();
@@ -3273,11 +3331,11 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     const theirs = wholeOnly ? null : besideKept(kit, env), a = r?.beside && !wholeOnly ? theirs : r && !r.look && !wholeKept(work) ? null : wholeOnly ? wholeAnswer(kit, env) : r?.look && !lookKept(work) ? null : lastAnswer(kit, env);
     if (a === null && r && !(wholeOnly && r.look)) throw await noAnswer(kit, work, o.model, env, !r.look, io, r.beside);
     // Nothing starts here, so a folder that is not there is only not named.
-    const folder = knownModel(o.model, env, model)?.folder ?? null, told = async (one: StepAnswer) => {
-      const now = s.engine ? env : pythonFor(kit, env), mend = await mendOf(kit, one, now, true), log = STOPPED.includes(one.word) ? logOf(work, one) : null;
+    const folder = known(), told = async (one: StepAnswer) => {
+      const now = s.engine || program ? env : pythonFor(kit, env), mend = await mendOf(kit, one, now, true), log = STOPPED.includes(one.word) ? logOf(work, one) : null;
       const stands = keptAnswer(kit, env), current = await usableNow(stands, folder, true);
       const confirmed = current?.confirmed && stands?.word === one.word && stands.file.started_epoch === one.file.started_epoch && !!stands.beside === !!one.beside;
-      return { source: "saved" as const, current: current !== null, confirmed, its: current?.its, system: systemWord(d.platform ?? process.platform), folder, log, tail: log === null || mend ? [] : saidBy(kit, log, env), person: !io.json, work, use: s.inputs ? useIn(kit, pythonFor(kit, env), work, one) : {}, stands, now, mend };
+      return { source: "saved" as const, current: current !== null, confirmed, its: current?.its, system: systemWord(d.platform ?? process.platform), folder, kept: kept !== null, log, tail: log === null || mend ? [] : saidBy(kit, log, env), person: !io.json, work, use: s.inputs && !program ? useIn(kit, pythonFor(kit, env), work, one) : {}, stands, now, mend };
     };
     if ((a === null || (fellBefore(a) && a.fell === "before")) && theirs) return stepResult(kit, theirs, await told(theirs));
     if (a === null && own !== null) return ownOf(own, "saved", folder);
@@ -3292,7 +3350,8 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     }
     const said = stepResult(kit, a, { ...await told(a), theirs });
     return own === null ? said : { ...said, data: { ...said.data as object, own_examples: ownData(kit, own) } };
-  }
+  };
+  if (o.last) return withFolder(await saved(), kept);
   const beside = besideOf(o.beside, o.keyFrom, o.whole === true, env), most = beside && besideMost(checkFile(kit));
   if (o.yes && !beside) throw usage("--yes goes with --beside.", "Nothing was started. Leave it out.");
   if (o.agreed !== undefined && !beside && (o.whole || mine || o.line !== undefined)) throw usage("--agreed goes with --beside, or with a first look alone.", "Nothing was started. Leave it out.");
@@ -3304,7 +3363,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
       `Nothing was started. With the person's yes, run in a terminal: ${nextLine(stepVerifyNext(kit, o.model ?? null, o.whole))}`, { retry: false });
   }
   // Their folder and the table's place are looked at before the machine is: neither needs a GPU.
-  const examples = mine ? examplesOf(kit, o.requests!, requestsNext(kit.dir, knownModel(o.model, env, model)?.folder ?? null)) : null;
+  const examples = mine ? examplesOf(kit, o.requests!, requestsNext(kit.dir, known())) : null;
   const table = o.table === undefined ? null : tablePlace(o.table, [kit.dir, examples!.folder, verifyRoot(env)]);
   const host = await kitMachine(kit, d), its = itsGpus(kit, host, env, d.stepGpus);
   if (d.stepGpus && !its) throw new CliError("gpu_unread", "The selected GPUs changed during preparation.", "machine", "Nothing was started. Check the GPU selection and try again.");
@@ -3328,7 +3387,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   };
   if (s.check.full_s === null && !beside) {
     if (keptAnswer(kit, env)?.word === "different_answers") throw new CliError("kit_not_ready", PULL_AFTER_MISMATCH, "refused", "Nothing was started.");
-    throw noOriginal(kit, knownModel(o.model, env, model)?.folder ?? null, prefix);
+    throw noOriginal(kit, known(), prefix);
   }
   // Beside a server of theirs the original is not started, so nothing is built.
   const system = systemWord(m.os), arch = d.arch ?? process.arch;
@@ -3344,7 +3403,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     if (fit.word !== "fits") throw new CliError("kit_does_not_fit", refuses(fit) ? `This kit ${fitWords(e, fit)}.` : `This kit's check needs your own engine: ${fitWords(e, fit)}.`, "machine", `Nothing was started. ${engineStep(kit, e, fit)}`, { data: { fit: fit.word, version_found: fit.version } });
   }
   const line = o.line === undefined ? null : readLine(o.line, e!);
-  const asks = stepVerifyNext(kit, knownModel(o.model, env, model)?.folder ?? null, o.whole), sounds = examples ? null : soundsOf(kit, o.sounds, asks), rows = examples ? null : rowsOf(kit, o.requests, asks);
+  const asks = stepVerifyNext(kit, known(), o.whole), sounds = examples ? null : soundsOf(kit, o.sounds, asks), rows = examples ? null : rowsOf(kit, o.requests, asks);
   const folder = resolveModel(o.model, env, model, model === null).folder;
   // Its folder is looked at before anything starts. In the background the whole look is the worker's, for a tool call cannot wait for it.
   // Their own server is asked nothing before their yes. A coding agent brings the question to them, and their yes back as the
@@ -3403,14 +3462,15 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   const again = examples ? requestsNext(kit.dir, folder) : beside ? besideNext(kit.dir, folder, { url: o.beside, key_from: beside.key_from }) : stepVerifyNext(kit, folder, o.whole, sounds, rows), look = o.whole !== true;
   gpuGuard(freed, order.gpu_count, env, again, o.allowUnread, beside !== null || answers);
   const compared = new Map<string, string>();
-  const held = await holdModel(kit, folder, io, false, env, compared), second = await secondOf(kit, o.second, work, io, env);
+  const held = await holdFor(kit, folder, io, false, env, compared), second = await secondOf(kit, o.second, work, io, env);
+  if (!program) keepFolder(work, folder);
   checkVerificationActive(io.signal);
   const asRoot = isRoot() && o.asRoot === true, plain = asRoot ? null : await Plain.of(held, folder, pythonOf(env), env, second?.map(f => f.from!), examples ? filesOf(examples) : [...(sounds === null ? [] : soundFiles(sounds)), ...(rows === null ? [] : [rows])], examples ? "requests" : rows !== null ? "rows" : "sounds"), given = line && (plain?.put(OWN_LINE, line.text) ?? join(work, OWN_LINE));
   const measure = async () => {
     const now = await read();
     checkVerificationActive(io.signal);
     gpuGuard(now, order.gpu_count, env, again, o.allowUnread, beside !== null || answers);
-    confirmFiles(compared);
+    confirmFiles(compared, kit.step.model.theirs);
     // What runs there can have taken more while the files were prepared, and the yes was to a look that fits beside it.
     if (answers) requireAnswerRoom(kit, now, env);
     const on = machineOfReport(now);
@@ -3422,7 +3482,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     } else if (!io.json && answers) io.err(answersStart(kit));
     else if (!io.json) io.err(`${look ? "A first look at the kit" : "Measuring the kit"} beside ${beside ? `your server on port ${beside.port}` : s.judged.beside === "library" ? "the original" : "a tuned engine"} on this machine. About ${timeSays(s, beside ? checkTime(s, look) : timeHere(kit, look, env, still))}. Nothing is sent.`);
     if (e && !io.json) io.err(line === null ? startsTwice(e, { model: folder, second: join(work, SECOND) }) : `Your own ${e.name} is started twice: once as it is, and once with the kernel. By your own line.${line.named.length ? ` Named without a value, so not set here: ${line.named.join(", ")}.` : ""} ${INSIDE_SAYS}`);
-    const used = ourPython(env);
+    const used = program ? null : ourPython(env);
     if (used !== null) {
       keepPython(kit, env, used);
       if (!io.json) io.err(ownPythonUsed());
@@ -3458,14 +3518,26 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   if (used === null && passedHere(ran.answer.verdict)) forgetPython(kit, env);
   const answer = ran.answer;
   const mend = await mendOf(kit, answer, env);
-  if (passedHere(answer.verdict) || notMeasured(kit, answer) !== null) confirmFiles(compared);
-  return stepResult(kit, answer, { source: "fresh", its, system, folder, log: ran.log, tail: mend || beside || !STOPPED.includes(answer.word) ? [] : saidBy(kit, ran.log, env), person: !io.json, work, asRoot, env, use: useIn(kit, env), stands: keptAnswer(kit, env), mend,
+  if (passedHere(answer.verdict) || notMeasured(kit, answer) !== null) confirmFiles(compared, kit.step.model.theirs);
+  return stepResult(kit, answer, { source: "fresh", its, system, folder, log: ran.log, tail: mend || beside || !STOPPED.includes(answer.word) ? [] : saidBy(kit, ran.log, env), person: !io.json, work, asRoot, env, use: program ? {} : useIn(kit, env), stands: keptAnswer(kit, env), mend,
     // What a check in the background answers lies in a file, and where the recordings or the requests are is written nowhere.
     sounds: inBackground ? null : sounds, rows: inBackground ? null : rows });
+}
+/** Every file that the check starts the original from: the model's, or those of the copy of their own program. */
+async function holdFor(kit: StepKit, folder: string, io: Io, sizes: boolean, env: Env, compared = new Map<string, string>()): Promise<StepKit> {
+  const program = programOf(kit);
+  if (!program) return holdModel(kit, folder, io, sizes, env, compared);
+  try { return await program.holdProgram(kit, folder, io, sizes, compared); } catch (e) { checkVerificationActive(io.signal); throw e; }
 }
 /** What the user that runs the kit's check has to be able to open: their folder, and each file in it. */
 const filesOf = (x: { folder: string; files: readonly { name: string }[] }): string[] => [x.folder, ...x.files.map(f => join(x.folder, f.name))];
 const pythonFor = <E extends Env>(kit: StepKit, env: E, starts = false): E => withOwnPython(env, kit.step.runtime, pythonOf(env), starts);
+/** The same for a kit that starts now. */
+async function pythonToStart<E extends Env>(kit: StepKit, given: E, io: Io): Promise<E> {
+  const env = pythonFor(kit, given, true);
+  await holdOutside(env, pythonOf(env), io);
+  return env;
+}
 /** The Python of this surrounding where it is ours, and null where it is theirs. */
 const ourPython = (env: Env): string | null => { const found = pythonOf(env); return found !== null && isOwnPython(found, env) ? found : null; };
 const onOurs = (env: Env): boolean => ourPython(env) !== null;
@@ -3479,7 +3551,7 @@ function useIn(kit: StepKit, env: Env, work?: string, a?: StepAnswer): UseIn {
 const OWN_LINE = "step-line.json";
 
 const checkRuns = (kit: StepKit, model: string | undefined): CliError => {
-  const last = lastVerifyNext(kit.dir, model);
+  const last = lastVerifyNext(kit.dir, lineModel(kit, model ?? null) ?? undefined);
   return new CliError("kit_busy", "A check of this kit is running already.", "refused", `Nothing new was started. Read it with: ${nextLine(last, true)}`, { next: [last] });
 };
 
@@ -3489,8 +3561,8 @@ const checkRuns = (kit: StepKit, model: string | undefined): CliError => {
  * the inside of the model's files: to read those can take longer than a tool call may wait.
  */
 async function detachStepVerify(kit: StepKit, model: string, o: KitVerifyOptions & { answers?: boolean }, io: Io, d: KitDeps, read: () => Promise<Report>, own: { files: string[]; n: number; about: CheckTime; limitS: number } | null = null): Promise<Result> {
-  const env = d.env ?? process.env, id = kit.manifest.kit_id, work = ensureVerifyWork(id, env), last = lastVerifyNext(kit.dir, model), asRoot = isRoot() && o.asRoot === true, look = o.whole !== true, port = besideOf(o.beside, o.keyFrom, !look, env)?.port;
-  const held = await holdModel(kit, model, io, true, env);
+  const env = d.env ?? process.env, id = kit.manifest.kit_id, work = ensureVerifyWork(id, env), named = lineModel(kit, model) ?? undefined, last = lastVerifyNext(kit.dir, named), asRoot = isRoot() && o.asRoot === true, look = o.whole !== true, port = besideOf(o.beside, o.keyFrom, !look, env)?.port;
+  const held = await holdFor(kit, model, io, true, env);
   if (o.second === undefined || kit.step.second === null) await secondOf(kit, o.second, work, io, env);
   if (pythonOf(env) === null) throw noPython(kit);
   // What the kit's own user cannot read here is said now. The check makes that user's folder anew, and takes it away.
@@ -3499,7 +3571,7 @@ async function detachStepVerify(kit: StepKit, model: string, o: KitVerifyOptions
     const machine = await read();
     checkVerificationActive(io.signal);
     if (liveDetached(id, env) || verifyRunning(kit, env)) throw checkRuns(kit, model);
-    gpuGuard(machine, kit.manifest.order.gpu_count, env, own ? requestsNext(kit.dir, model) : nextStep(["kit", "verify"], atDir(kit.dir), { model, detach: true, whole: !look || undefined, sounds: o.sounds, requests: o.requests, [AS_ROOT_PARAM.name]: asRoot || undefined }), o.allowUnread, port !== undefined || o.answers === true);
+    gpuGuard(machine, kit.manifest.order.gpu_count, env, own ? requestsNext(kit.dir, model) : nextStep(["kit", "verify"], atDir(kit.dir), { model: named, detach: true, whole: !look || undefined, sounds: o.sounds, requests: o.requests, [AS_ROOT_PARAM.name]: asRoot || undefined }), o.allowUnread, port !== undefined || o.answers === true);
     if (o.answers) requireAnswerRoom(kit, machine, env);
     const release = holdGpus(), out = join(work, DETACH_OUT), limit_s = own?.limitS ?? checkLimitS(kit.step, look), still = stillHere(kit, work, machine), about = own?.about ?? (port !== undefined || o.answers ? checkTime(kit.step, look) : timeHere(kit, look, env, still));
     try {
@@ -3536,7 +3608,7 @@ async function noAnswer(kit: StepKit, work: string, model: string | undefined, e
   // Of one that somebody stopped it holds no reason, and of one with their own examples nothing of a log is ever said.
   const end = detachedEnd(kit, env), log = checkLog(work), tail = own || port !== undefined || end?.code === "call_cancelled" ? [] : saidBy(kit, log, env), lines = tail.length === 0 ? {} : { log, log_tail: tail };
   if (!io.json) for (const l of quoted(tail)) io.err(l);
-  const error = end && endedError(end, join(work, DETACH_OUT), own ? null : log, end.code === "model_revision_differs" ? ` ${getModel(kit, await hfStart(env))}` : "", lines);
+  const error = end && endedError(end, join(work, DETACH_OUT), own ? null : log, end.code === "model_revision_differs" ? ` ${programOf(kit)?.COPY_STEP ?? getModel(kit, await hfStart(env))}` : "", lines);
   if (error) return error;
   if (own) return new CliError("verify_not_run", "The last check with your own examples did not finish, so no result of it counts.", "not_found", `Nothing was sent. Run it again on a free GPU: ${nextLine(requestsNext(kit.dir, model ?? null))}`, { next: [requestsNext(kit.dir, model ?? null)], data: { reason: "unfinished" } });
   const next = [port === undefined ? stepVerifyNext(kit, model ?? null, whole) : besideNext(kit.dir, model ?? null, { url: `http://127.0.0.1:${port}` })];
@@ -3551,9 +3623,9 @@ async function noAnswer(kit: StepKit, work: string, model: string | undefined, e
  */
 async function serveStepKit(kit: StepKit, o: { model?: string; second?: string; extra?: readonly string[]; io: Io; run?: boolean; asRoot?: boolean; allowUnread?: boolean; agreed?: string }, d: KitDeps): Promise<Result> {
   const asRoot = isRoot() && o.asRoot === true;
-  let env = kit.step.serve ? pythonFor(kit, d.env ?? process.env, true) : d.env ?? process.env;
+  let env = kit.step.serve ? await pythonToStart(kit, d.env ?? process.env, o.io) : d.env ?? process.env;
   const s = kit.step, serve = s.serve, io = o.io, order = kit.manifest.order, model = namedModel(kit);
-  if (!serve && !s.engine) throw noServer();
+  if (!serve && !s.engine) throw noServer(kit);
   if (s.engine && (o.run || o.extra?.length)) throw usage("This kit starts nothing. Your own engine does, by your own line.", "Nothing was started. Leave out --run and what stands behind --. This command gives the word that goes in front of your line.");
   if (s.engine && o.agreed !== undefined) throw notForThis();
   const above = d.above ?? agentAbove;
@@ -3693,11 +3765,11 @@ const STEP_HEAD: Record<StepAnswer["verdict"], string> = { verified: "verified o
  * One answer, and what may be done with the kit. The second follows what stands here (lastAnswer), which can be the other
  * test: a look that passed lifts no refusal of the whole test, and a look that failed takes its pass away.
  */
-function stepResult(kit: StepKit, a: StepAnswer, from: { current?: boolean; confirmed?: boolean; its?: ReturnType<typeof itsGpus>; source: "fresh" | "saved"; system: string; folder: string | null; log: string | null; work: string; asRoot?: boolean; /** The surrounding in which it was measured. */ env?: Env; /** The one of now, for a result that is only read. */ now?: Env; /** The last lines of its log, where it did not run through. The program's own words: they go out under a name that says so, and in a terminal quoted. */ tail?: string[]; person?: boolean; /** Which Python the lines for the person's own program are for. */ use: UseIn; stands: StepAnswer | null; /** What this Python lacks for the kit, where the check ended without a word for it. */ mend: Mend | null; /** The last look beside the person's own server, where another result is told. */ theirs?: StepAnswer | null; /** The folder of recordings and the file of requests that this check was given, for the next line alone. */ sounds?: string | null; rows?: string | null }): Result {
-  const by = a.beside ?? null, alone = kit.step.check.full_s === null;
-  const report = reportOf(kit, a, from.work), sent = sentVerdict(from.work, report);
+function stepResult(kit: StepKit, a: StepAnswer, from: { /** Nobody named the folder now: it is the one of the earlier check. */ kept?: boolean; current?: boolean; confirmed?: boolean; its?: ReturnType<typeof itsGpus>; source: "fresh" | "saved"; system: string; folder: string | null; log: string | null; work: string; asRoot?: boolean; /** The surrounding in which it was measured. */ env?: Env; /** The one of now, for a result that is only read. */ now?: Env; /** The last lines of its log, where it did not run through. The program's own words: they go out under a name that says so, and in a terminal quoted. */ tail?: string[]; person?: boolean; /** Which Python the lines for the person's own program are for. */ use: UseIn; stands: StepAnswer | null; /** What this Python lacks for the kit, where the check ended without a word for it. */ mend: Mend | null; /** The last look beside the person's own server, where another result is told. */ theirs?: StepAnswer | null; /** The folder of recordings and the file of requests that this check was given, for the next line alone. */ sounds?: string | null; rows?: string | null }): Result {
+  const by = a.beside ?? null, alone = kit.step.check.full_s === null, program = programOf(kit);
+  const report = program ? null : reportOf(kit, a, from.work), sent = sentVerdict(from.work, report);
   // A local read knows the folders and report, not which workspace the person approved.
-  const share = report && sent === null && from.folder ? nextStep(["kit", "verify"], atDir(kit.dir), {
+  const share = report && sent === null && from.folder && !from.kept ? nextStep(["kit", "verify"], atDir(kit.dir), {
     model: from.folder, workspace: "SLUG", "workspace-id": "WORKSPACE_ID", last: true, post: true, "report-sha256": report.sha256,
   }) : null;
   // A look beside the person's own server counts by itself only for a kit that has no other. Else what stands beside the original counts.
@@ -3719,7 +3791,7 @@ function stepResult(kit: StepKit, a: StepAnswer, from: { current?: boolean; conf
     + (unread ? ". " + SPEED_WARNING : look ? ", " + NOT_SURE : "");
   const sizes = sizeData(s.papers), fast = good && (s.inputs || s.papers.sizes === null) ? takesSizes(sizes, s.inputs) : null;
   const pairs: Row[] = [
-    ["result", locked ? "this check did not clear the earlier wrong answer" : past ? "the answers held in that check" : (by && besideSays(a.word, by.port)) ?? (from.mend?.framework ? "the Python here has another version of the kit's library" : answerWords(a))],
+    ["result", locked ? "this check did not clear the earlier wrong answer" : past ? "the answers held in that check" : (by && besideSays(a.word, by.port)) ?? (from.mend?.framework ? "the Python here has another version of the kit's library" : program && a.word === "no_runtime" ? program.LACKS : answerWords(a))],
     ...(a.replayed ? [["", REPLAYED]] as Row[] : []),
     ...(by ? [["beside", `your server on port ${by.port}, ${whenHere(by.started_ms)}`]] as Row[] : []),
     // What holds for sure, what this check found and what settings alone give: each says what it stands beside, so that nobody takes one kit's gain for three results.
@@ -3737,6 +3809,8 @@ function stepResult(kit: StepKit, a: StepAnswer, from: { current?: boolean; conf
   const rows = fast && sizes.sizes_say ? stepRows(pairs, fast.lines) : styleRows(pairs);
   const needs = by && besideNeeds(kit, besideRoom(checkFile(kit)), " on it");
   const open = from.current !== false && other === null && !from.mend ? notMeasured(kit, a) : null;
+  // The lines of a kit that goes into their own program: after a pass here, and after a refusal the way back alone.
+  const putIn = good || open !== null ? "now" : program?.linesAfter(a.verdict) === "no" ? "no" : null;
   const gpu = (good || open !== null) && from.its && !sharedGpuFile() ? programGpus(from.its.numbers, from.its.name, from.its.line) : null;
   const step = alone && (a.word === "different_answers" || from.stands?.word === "different_answers") ? PULL_AFTER_MISMATCH
     : from.mend ? from.mend.says : open !== null ? open : a.word === "no_runtime" ? withRuntime(kit, from.env) : by && a.word === "no_memory" ? `Start your server with a smaller share of the GPU for this look, or come back when there is more room.${needs === null ? "" : ` ${needs}.`}`
@@ -3761,10 +3835,10 @@ function stepResult(kit: StepKit, a: StepAnswer, from: { current?: boolean; conf
     data: { kit_dir: kit.dir, kit_kind: "step", run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id, verification_source: from.source, model_folder: from.folder,
       ...(a.replayed && { replayed: true }),
       verdict: a.verdict, reason: a.word, ...(from.tail?.length && { log_tail: from.tail }), verified_here: good && a.verdict === "verified", usable_here: good, ...(fast && s.inputs && { inputs: s.inputs, fast_for: fast.fast_for }), ...((good || open !== null) && sizes), ...(by && { beside_server: { port: by.port, measured_utc: new Date(by.started_ms).toISOString() } }), ...(from.theirs && from.theirs !== a && { beside_look: { ...(from.theirs.measured?.speed_warning === "gpu_unread" && { speed_warning: "gpu_unread" }), port: from.theirs.beside!.port, measured_utc: new Date(from.theirs.beside!.started_ms).toISOString(), verdict: from.theirs.verdict, reason: from.theirs.word, ...answerFigures(from.theirs, other ?? a), load: s.judged.load } }), ...(other && { stands: { test: other.quick ? "look" : "whole", verdict: other.verdict, reason: other.word } }), ...((from.asRoot ?? (by ? machineAsRoot(from.work, BESIDE_ON) : ranAsRoot(from.work, a.quick))) && { as_root: true }), made_on: made, measured_on: on, posted: sent !== null, ...(sent !== null && { server_verdict: sent }), ...(from.env && onOurs(from.env) && { python_from: "rightnow" }), quick: a.quick, seconds: a.seconds,
-      here: { beside: by ? "your_server" : s.judged.beside, ...(s.judged.by && { gain_in: GAIN_IN[s.judged.by] }), ...(told && { says: speed }), ...answerFigures(a, other), load: s.judged.load, asked: a.asked, outside: a.outside }, judged: judgedOf(s.judged, s.kind), ...(told && gainsData(kit, told)), ...(from.log !== null && { log: from.log }), ...((after !== null || broke !== null) && { next_step: [broke, after === null ? null : after + hears].filter(w => w !== null).join(" ") }), ...(from.mend && { ...(from.mend.framework && { framework: from.mend.framework }), missing: from.mend.missing, ...(from.mend.imported.length > 0 && { missing_as_imported: from.mend.imported }), ...(from.mend.install.length > 0 && { install: from.mend.install }) }), ...(open !== null && { not_measured: open }), ...(gpu && { uses_gpus: gpu }), ...((good || open !== null) && s.inputs && { ...useData(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called), ...lengthsData(s.papers) }),
+      here: { beside: by ? "your_server" : s.judged.beside, ...(s.judged.by && { gain_in: GAIN_IN[s.judged.by] }), ...(told && { says: speed }), ...answerFigures(a, other), load: s.judged.load, asked: a.asked, outside: a.outside }, judged: judgedOf(s.judged, s.kind), ...(told && gainsData(kit, told)), ...(from.log !== null && { log: from.log }), ...((after !== null || broke !== null) && { next_step: [broke, after === null ? null : after + hears].filter(w => w !== null).join(" ") }), ...(from.mend && { ...(from.mend.framework && { framework: from.mend.framework }), missing: from.mend.missing, ...(from.mend.imported.length > 0 && { missing_as_imported: from.mend.imported }), ...(from.mend.install.length > 0 && { install: from.mend.install }) }), ...(open !== null && { not_measured: open }), ...(gpu && { uses_gpus: gpu }), ...(program && putIn !== null && program.linesData(kit.dir, putIn)), ...((good || open !== null) && s.inputs && !program && { ...useData(kit.dir, from.folder ?? MODEL_ASK, from.use, callsOf(kit)), ...lengthsData(s.papers) }),
       ...(report && { sha256: report.sha256, body: report.body }),
       ...(share && { share: `Only after the person saw data.body in full and said yes to it, run ${nextLine(nextStep(["whoami"], null), true)}. Require data.kit_key null and the original workspace or stop. Replace SLUG and WORKSPACE_ID with its data.workspace.slug and data.workspace.id. ${nextLine(share, true)}` }) },
-    text: [`${!past && (good || (by && !other)) && passedHere(a.verdict) ? marks().done : a.verdict === "failed" ? marks().failed : marks().going} Kit ${kit.manifest.kit_id}: ${heading}`, ...rows, ...(broke !== null ? [broke] : []), ...(step !== null ? [step] : []), ...(from.person && from.tail ? quoted(from.tail) : []), ...(wholeNext !== null && by ? [`${own}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : wholeNext !== null ? [`${since ? `${refusedHere(other ?? a).slice(0, -1)}, so the whole test decides` : other ? `The ${name} refused the kit here. Do not use it. A new whole test decides` : look ? "How much for certain" : "This was a first look. The whole test decides"}, ${wholeFor}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : []), ...(gpu ? [gpu.says] : []), ...((good || open !== null) && s.inputs ? [...useText(kit.dir, from.folder ?? MODEL_ASK, from.use, s.papers.called, fast && sizes.sizes_say ? null : sizes), ...everyLength(s.papers.lengths), ...callWords(paperData(s.papers))] : [])].join("\n"),
+    text: [`${!past && (good || (by && !other)) && passedHere(a.verdict) ? marks().done : a.verdict === "failed" ? marks().failed : marks().going} Kit ${kit.manifest.kit_id}: ${heading}`, ...rows, ...(broke !== null ? [broke] : []), ...(step !== null ? [step] : []), ...(from.person && from.tail ? quoted(from.tail) : []), ...(wholeNext !== null && by ? [`${own}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : wholeNext !== null ? [`${since ? `${refusedHere(other ?? a).slice(0, -1)}, so the whole test decides` : other ? `The ${name} refused the kit here. Do not use it. A new whole test decides` : look ? "How much for certain" : "This was a first look. The whole test decides"}, ${wholeFor}: ${gpu ? gpu.in_front + " " : ""}${nextLine(wholeNext)}`] : []), ...(gpu ? [gpu.says] : []), ...(program ? putIn === null ? [] : program.linesText(kit.dir, putIn) : (good || open !== null) && s.inputs ? [...useText(kit.dir, from.folder ?? MODEL_ASK, from.use, callsOf(kit), fast && sizes.sizes_say ? null : sizes), ...everyLength(s.papers.lengths), ...callWords(paperData(s.papers))] : [])].join("\n"),
     // A verified server can be started by the person: next names its preview, which starts nothing.
     ...((next => next.length ? { next } : {})([...(good && (s.serve || e) ? [nextStep(["kit", "serve"], atDir(kit.dir), { model: from.folder ?? MODEL_ASK })] : [])])),
     // The whole test is asked for first (after), so its step waits for the yes.
@@ -3930,7 +4004,7 @@ export function reportingChoice(post?: boolean): string {
 function runningResult(kit: LocalKit | StepKit, work: string, r: Detached, model: string | undefined, env: Env = process.env): Result {
   const seconds = r.started_ms > 0 ? Math.max(0, Math.round((Date.now() - r.started_ms) / 1000)) : undefined;
   const phase = detachedPhase(kit, env);
-  const next = [lastVerifyNext(kit.dir, model)];
+  const next = [lastVerifyNext(kit.dir, "step" in kit ? lineModel(kit, model ?? null) ?? undefined : model)];
   // The kit's own length of its test, where it names one. The limit is this CLI's, and no word about how long it takes.
   const time = "step" in kit && !r.requests ? checkTime(kit.step, r.look === true) : null, longer = time !== null && seconds !== undefined && longerThanTold(seconds, time);
   const choice = r.kit_dir === kit.dir && !r.post_unrecorded ? r.post : undefined;

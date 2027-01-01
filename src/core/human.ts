@@ -403,7 +403,8 @@ function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, 
     return new CliError(e.code, locked.message, e.exit, locked.hint, { retry: false, data: { ...e.data, ...locked.data } });
   }
   if (words[0] === "optimize" && !e.data?.order_id) {
-    const advice = actionAdvice(e);
+    // A no that this command gave itself, before anything was sent: it holds its own step, and no other version changes it.
+    const advice = e.code === "refused" && e.data?.sent === false ? undefined : actionAdvice(e);
     if (advice) return new CliError(e.code, e.message, e.exit,
       advice + " Confirm the workspace and review the original request before deciding whether to submit it again. Never resubmit automatically.",
       { data: e.data, retry: false });

@@ -1,5 +1,5 @@
 import { systemHere } from "../src/own/able.ts";
-import { OWN_ROAD, ownRunsOpen } from "../src/own/ship.ts";
+import { ANY_MAKER, OWN_ROAD, ownRunsOpen } from "../src/own/ship.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -714,10 +714,13 @@ describe("doctor's rows on rightnow itself", () => {
     const why = "Your model's fastest settings need a C compiler, and none works on this computer. On Ubuntu: sudo apt update && sudo apt install build-essential.";
     const compiler = graded({ id: "compiler", state: "false", value: "missing", why });
     const os = graded({ id: "os", state: "true", value: "linux", why: "Linux." });
-    const text = doctorText({ os: "linux", gpu: null, engine: null, free_gpus: null, checks: [os, compiler], own_run: { open: false, reason: "no_compiler", says: why } });
-    expect(text).toContain(`${marks().wait} compiler`);
-    expect(text.split("sudo apt update && sudo apt install build-essential.")).toHaveLength(2);
-    expect(text).toEndWith("1 pass, 1 warn, 0 fail");
+    // The same line where it refuses nothing, and where a reason that ends a run says it already.
+    for (const own_run of [undefined, { open: false as const, reason: "no_compiler", says: why }]) {
+      const text = doctorText({ os: "linux", gpu: null, engine: null, free_gpus: null, checks: [os, compiler], ...(own_run && { own_run }) });
+      expect(text).toContain(`${marks().wait} compiler`);
+      expect(text.split("sudo apt update && sudo apt install build-essential.")).toHaveLength(2);
+      expect(text).toEndWith("1 pass, 1 warn, 0 fail");
+    }
   });
 
   test("a skill an older rightnow wrote warns and names setup agent; this version's passes; none, or the person's own, has no row", () => {
@@ -867,7 +870,8 @@ describe("a Mac", () => {
     return { ok: said !== null, out: said ?? "" };
   };
   const fallback = "Check this computer's GPU with rightnow check ORG/NAME --gpu here.";
-  const elsewhere = "On Linux with an NVIDIA GPU, run rightnow prepare ORG/NAME --gpu here.";
+  // Where a trial on the GPU decides, no maker is named.
+  const elsewhere = `On Linux with ${ANY_MAKER.open ? "a" : "an NVIDIA"} GPU, run rightnow prepare ORG/NAME --gpu here.`;
   const today = ownRunsOpen() ? `This computer runs macOS, and no run starts on it yet. ${elsewhere}` : fallback;
   const read = (run: Run) => doctor(run, () => false, undefined, "darwin");
   const gpuOf = (r: Report) => r.checks.find(c => c.id === "gpu")!;
@@ -939,7 +943,9 @@ describe("a Mac", () => {
           expect([r.own_run?.open, gpuOf(r).why]).toEqual([false, `32 GB shared with the computer. ${r.own_run!.says}`]);
           expect(says.join(" ")).toContain(r.own_run!.says.split(". ")[0]!);
         }
-        expect((await at(others)).says).toContain(on ? elsewhere : elsewhere.replace("prepare", "check"));
+        // This release has no row for a trial, so its one maker is named, whatever the switch says.
+        const named = elsewhere.replace("with a GPU", "with an NVIDIA GPU");
+        expect((await at(others)).says).toContain(on ? named : named.replace("prepare", "check"));
         // A release that holds no list says what it said before.
         const none = await at(undefined);
         expect([none.r.own_run, gpuOf(none.r).why, none.says.includes(fallback)]).toEqual([undefined, `32 GB shared with the computer. ${fallback}`, true]);
@@ -968,7 +974,13 @@ describe("a Mac", () => {
       for (const no of [...(ownRunsOpen() ? [] : [today]), "nvidia-smi", "Intel", "Run this"]) expect(text + JSON.stringify(r), no).not.toContain(no);
     }
     // Another system has its own words, whatever a program of that name says there.
-    expect(gpuOf(await doctor(mac(), () => false, undefined, "linux")).why).toContain("nvidia-smi, amd-smi or rocm-smi");
+    const was = ANY_MAKER.open;
+    try {
+      for (const [any, tool] of [[false, "nvidia-smi, amd-smi or rocm-smi"], [true, "its maker's own tool"]] as const) {
+        ANY_MAKER.open = any;
+        expect(gpuOf(await doctor(mac(), () => false, undefined, "linux")).why).toContain(tool);
+      }
+    } finally { ANY_MAKER.open = was; }
   });
 
   test("fits no kit made for another maker's chip, and fits one made for its own by the chip's name", async () => {

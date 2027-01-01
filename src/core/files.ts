@@ -33,10 +33,14 @@ export function serializeTrace(t: Trace): string {
   return `${top},\n  "rows": [\n${lines.join(",\n")}\n  ]\n}\n`;
 }
 
-export function positional(p: Parsed, words: number, what: string): string {
+/** Said where several models were named to a command that reads one. */
+export const ONE_MODEL = "Give one model, by its name on Hugging Face. Nothing was sent.";
+
+/** `more`: what else helps someone who named several. */
+export function positional(p: Parsed, words: number, what: string, more = ""): string {
   const v = p.words[words];
   if (v === undefined) throw usage(`Name the ${what}.`);
-  if (p.words.length > words + 1) throw usage(`Only one ${what} is read.`);
+  if (p.words.length > words + 1) throw usage(`Only one ${what} is read.`, what === "model" ? [more, ONE_MODEL].filter(Boolean).join(" ") : undefined);
   return v;
 }
 

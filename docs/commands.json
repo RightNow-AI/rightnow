@@ -6,7 +6,7 @@
     "pypi": "rightnow-cli"
   },
   "bin": "rightnow",
-  "version": "2.6.44",
+  "version": "2.6.47",
   "install": {
     "binary": "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh",
     "powershell": "irm https://www.rightnowai.co/cli/install.ps1 | iex",
@@ -17,50 +17,50 @@
   "downloads": {
     "installer": "https://www.rightnowai.co/cli/install.sh",
     "installer_powershell": "https://www.rightnowai.co/cli/install.ps1",
-    "base": "https://releases.rightnowai.co/rightnow-cli/2.6.44/",
-    "sums": "https://releases.rightnowai.co/rightnow-cli/2.6.44/SHA256SUMS",
-    "signature": "https://releases.rightnowai.co/rightnow-cli/2.6.44/SHA256SUMS.sig",
+    "base": "https://releases.rightnowai.co/rightnow-cli/2.6.47/",
+    "sums": "https://releases.rightnowai.co/rightnow-cli/2.6.47/SHA256SUMS",
+    "signature": "https://releases.rightnowai.co/rightnow-cli/2.6.47/SHA256SUMS.sig",
     "platforms": [
       {
         "platform": "linux-x64",
         "file": "rightnow-linux-x64",
-        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.44/rightnow-linux-x64",
+        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.47/rightnow-linux-x64",
         "kit_steps": true
       },
       {
         "platform": "linux-arm64",
         "file": "rightnow-linux-arm64",
-        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.44/rightnow-linux-arm64",
+        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.47/rightnow-linux-arm64",
         "kit_steps": true
       },
       {
         "platform": "linux-x64-musl",
         "file": "rightnow-linux-x64-musl",
-        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.44/rightnow-linux-x64-musl",
+        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.47/rightnow-linux-x64-musl",
         "kit_steps": true
       },
       {
         "platform": "linux-arm64-musl",
         "file": "rightnow-linux-arm64-musl",
-        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.44/rightnow-linux-arm64-musl",
+        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.47/rightnow-linux-arm64-musl",
         "kit_steps": true
       },
       {
         "platform": "darwin-arm64",
         "file": "rightnow-darwin-arm64",
-        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.44/rightnow-darwin-arm64",
+        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.47/rightnow-darwin-arm64",
         "kit_steps": false
       },
       {
         "platform": "darwin-x64",
         "file": "rightnow-darwin-x64",
-        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.44/rightnow-darwin-x64",
+        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.47/rightnow-darwin-x64",
         "kit_steps": false
       },
       {
         "platform": "windows-x64",
         "file": "rightnow-windows-x64.exe",
-        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.44/rightnow-windows-x64.exe",
+        "url": "https://releases.rightnowai.co/rightnow-cli/2.6.47/rightnow-windows-x64.exe",
         "kit_steps": false
       }
     ]
@@ -700,6 +700,76 @@
               "const": "RIGHTNOW_PROFILE"
             }
           }
+        },
+        "missing": {
+          "type": "object",
+          "required": [
+            "what",
+            "for",
+            "without",
+            "install",
+            "from"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "what": {
+              "type": "string",
+              "enum": [
+                "compiler_host"
+              ]
+            },
+            "for": {
+              "type": "string",
+              "enum": [
+                "settings"
+              ]
+            },
+            "without": {
+              "type": "string",
+              "enum": [
+                "goes_on"
+              ]
+            },
+            "install": {
+              "type": "string"
+            },
+            "from": {
+              "type": "string"
+            }
+          },
+          "description": "With a question about something that this computer lacks. The run works without it. install is the person's own step, and RightNow never runs it."
+        },
+        "if_no": {
+          "type": "object",
+          "required": [
+            "tool",
+            "arguments"
+          ],
+          "properties": {
+            "argv": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "tool": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "arguments": {
+              "type": "object"
+            },
+            "run_on": {
+              "type": "string"
+            }
+          },
+          "description": "Only beside missing: the line after the person's no. Use it only after that answer."
+        },
+        "ask": {
+          "type": "string",
+          "description": "Beside missing: the same words as data.question."
         },
         "recover_until_utc": {
           "type": "string",
@@ -4013,8 +4083,75 @@
           },
           "description": "A converted copy in the same repository. When ask offers this pair, show it and use if_yes only after the person's yes. A changed commit needs a new yes."
         },
+        "missing": {
+          "type": "object",
+          "required": [
+            "what",
+            "for",
+            "without",
+            "install",
+            "from"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "what": {
+              "type": "string",
+              "enum": [
+                "compiler_host"
+              ]
+            },
+            "for": {
+              "type": "string",
+              "enum": [
+                "settings"
+              ]
+            },
+            "without": {
+              "type": "string",
+              "enum": [
+                "goes_on"
+              ]
+            },
+            "install": {
+              "type": "string"
+            },
+            "from": {
+              "type": "string"
+            }
+          },
+          "description": "With a question about something that this computer lacks. The run works without it. install is the person's own step, and RightNow never runs it."
+        },
+        "if_no": {
+          "type": "object",
+          "required": [
+            "tool",
+            "arguments"
+          ],
+          "properties": {
+            "argv": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "tool": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "arguments": {
+              "type": "object"
+            },
+            "run_on": {
+              "type": "string"
+            }
+          },
+          "description": "Only beside missing: the line after the person's no. Use it only after that answer."
+        },
         "ask": {
-          "const": "This model has only older files. Hugging Face holds a converted copy that its author has not confirmed. Use it?"
+          "type": "string",
+          "description": "The question for the person, word for word. Beside missing it equals data.question."
         },
         "places": {
           "type": "array",
@@ -5592,6 +5729,7 @@
                 "inputs_not_offered",
                 "runner_withdrawn",
                 "no_twin",
+                "broke_off",
                 "stopped",
                 "finished",
                 "gain_too_large",
@@ -6948,6 +7086,10 @@
         "requests": {
           "type": "object",
           "description": "Only with examples of the person's own: how many there are, were compared, held the kit's rule (inside) and did not (outside), and the numbers of the first ones that did not, counted in the order of their names. handed_on: how many the kit does not take itself, so that the original answers them in its place. A pass is not for those. different: how many of the compared ones differ from each other as the model gets them. judges: how many of those a pass needs. With fewer the verdict is too_few, which is no failure: says is what so many show, and next_step how many to add. rule: what the answers together are held to. speed: for these examples alone, with a pass."
+        },
+        "model_note": {
+          "type": "string",
+          "description": "With --last, only where the model's folder of that check is gone or holds other files now: where it was, and that --model names the one it has now. Say it."
         },
         "own_examples": {
           "description": "With --last: the counts of the last check with examples of the person's own, beside the kit's own check. For a check in the background: how many examples it has, or true."
@@ -11001,7 +11143,7 @@
           "required": false,
           "positional": false,
           "enum": null,
-          "description": "The GPU type whose kit to pull, one kit per GPU type (default: the run's best fit)."
+          "description": "The GPU type whose kit to pull, or here for this computer's GPU (default: the run's best fit)."
         },
         {
           "name": "expect-kit",
@@ -12306,7 +12448,7 @@
           "required": false,
           "positional": false,
           "enum": null,
-          "description": "The most room on this disk that a run may take. The finished kit can start here once more at the end, and that needs most of it. Default: half of what is free, up to 100000 GB."
+          "description": "The most room on this disk that a run may take. Default: half of what is free, or the least that a run needs where that is more. Up to 100000 GB."
         },
         {
           "name": "gpus",
@@ -12371,6 +12513,14 @@
           "positional": false,
           "enum": null,
           "description": "Only read what the question before a lend says: what runs, what leaves, what stays and what a test version could still see. Offline, on any computer, without a sign-in. It asks nothing and agrees to nothing."
+        },
+        {
+          "name": "rightnow-python",
+          "type": "boolean",
+          "required": false,
+          "positional": false,
+          "enum": null,
+          "description": "Use RightNow's own Python for this run, so that each new version starts on a GPU of RightNow first where it has one. It asks before it makes that Python. The kit is made for its framework."
         },
         {
           "name": "remove-python",

@@ -14,7 +14,7 @@ import { engineOf } from "./step-engine-form.ts";
 import { jsonProblem, theirSettings } from "./step-how.ts";
 import { LONG, longOf, type StepLong } from "./step-long.ts";
 import { modelOf, ownModel, type StepModel } from "./step-model.ts";
-import { useFromOwnPython, useLikeOwnPython } from "../own/road.ts";
+import { programKit, useFromOwnPython, useLikeOwnPython } from "../own/road.ts";
 import { callOf, foldSizes, inputsOf, MOST_GAIN, needsNewer, padsAway, PAPERS, papersOf, restartOf, sameInCertificate, saysMore, type Called, type JudgedIn, type Restart, type SizeData, type StepPapers } from "./step-papers.ts";
 import { needsRows } from "./step-rows.ts";
 import { needsSounds } from "./step-sounds.ts";
@@ -56,13 +56,15 @@ const BUILT = STEP_DIR + "/built/";
  * the engine that it goes into (kit/step-engine.ts). `needs`: files without which it is no such kit. `programs`: where a
  * file may be a program, or null for nowhere. `made`: a part of it may be made from a model's weights. `given`: where the
  * judge gave the kit and the original their inputs, or null where that is no question. No manifest names another place
- * yet. One that does has a member that this version does not know, so it is refused and never told this one.
+ * yet. One that does has a member that this version does not know, so it is refused and never told this one. `program`: its
+ * parts go into a program that only the person has, and its papers have a form of their own (own/road.ts programKit).
  */
 const FORMS = {
-  call: { beside: "library", inputs: true, serve: false, inside: false, needs: [STEP_USE], programs: null, made: true, given: "host_memory" },
-  server: { beside: "engine", inputs: false, serve: true, inside: false, needs: [], programs: BUILT, made: true, given: null },
-  engine: { beside: "engine", inputs: false, serve: false, inside: true, needs: [], programs: null, made: false, given: null },
-} as const satisfies Record<string, { beside: "library" | "engine"; inputs: boolean; serve: boolean; inside: boolean; needs: readonly string[]; programs: string | null; made: boolean; given: "host_memory" | null }>;
+  call: { beside: "library", inputs: true, serve: false, inside: false, needs: [STEP_USE], programs: null, made: true, given: "host_memory", program: false },
+  server: { beside: "engine", inputs: false, serve: true, inside: false, needs: [], programs: BUILT, made: true, given: null, program: false },
+  engine: { beside: "engine", inputs: false, serve: false, inside: true, needs: [], programs: null, made: false, given: null, program: false },
+  pieces: { beside: "library", inputs: true, serve: false, inside: false, needs: [STEP_USE], programs: null, made: false, given: "host_memory", program: true },
+} as const satisfies Record<string, { beside: "library" | "engine"; inputs: boolean; serve: boolean; inside: boolean; needs: readonly string[]; programs: string | null; made: boolean; given: "host_memory" | null; program: boolean }>;
 type Form = keyof typeof FORMS;
 export const KINDS = Object.keys(FORMS) as Form[];
 /** What the answers are held to: the same, together as close to the exact ones as the original's are, or text as good as its own. */
@@ -129,6 +131,8 @@ export interface StepManifest {
   engine: StepEngine | null;
   /** What it says beyond that (kit/step-papers.ts). */
   papers: StepPapers;
+  /** Which part goes where in a program of the person's own. Not there: another kind of kit. */
+  pieces?: Pieces;
 }
 
 /**
@@ -147,6 +151,9 @@ export interface StepServe extends StepWay, StepLong {
 
 /** The sizes it was judged with, side by side. A side may be empty at its least, never at its most. */
 export interface StepInput extends JudgedIn { name: string; dtype: string; least: number[]; most: number[] }
+
+/** What a kit of pieces says of its parts: how the loaded model is built, and which part goes where in it, by number alone. */
+export interface Pieces { program: string; places: { at: number; piece: string }[]; setting: number | null; under: Record<string, unknown> | null }
 
 /**
  * What the judge's machine did with fixed pieces of work: one core with the digest of 100 million bytes, in milliseconds,
@@ -274,7 +281,10 @@ function read(dir: string, manifest: StepList): StepManifest {
   if (schema !== STEP_SCHEMA) throw laterForm(schema, STEP_SCHEMA) ? newer("schema") : bad("schema");
   const kind = one((v as Row).kind, "kind", KINDS), form = FORMS[kind];
   if (form.inside && !ENGINE_KITS.open) throw notOpen();
-  const m = obj(v, "manifest", ["schema", "kind", "model", "chip", "runtime", "systems", "needs", "made_from", "inputs", "answers", "judged", "check", "serve", ...(form.inside ? ["engine"] : [])], ["guesser", "second", "machine", "number", "cli_from", "converted_copy", ...ELSEWHERE, ...PAPERS], ["inputs_in", "engine"]);
+  const program = programKit(), theirs = form.program ? program : null;
+  if (form.program && theirs === null) throw newer("kind");
+  if (!form.program) program?.notTheirs(v);
+  const m = theirs ? theirs.membersOf(v) : obj(v, "manifest", ["schema", "kind", "model", "chip", "runtime", "systems", "needs", "made_from", "inputs", "answers", "judged", "check", "serve", ...(form.inside ? ["engine"] : [])], ["guesser", "second", "machine", "number", "cli_from", "converted_copy", ...ELSEWHERE, ...PAPERS], ["inputs_in", "engine"]);
   const chip = obj(m.chip, "chip", ["maker", "name", "target", "count"]);
   const runtime = obj(m.runtime, "runtime", ["name", "version", "image", "packages"]), answers = obj(m.answers, "answers", ["grade"], ["sets"]);
   const seen = seenName(Object(m.judged)), judged = obj(m.judged, "judged", ["word", "beside", "gain_at_least", seen, "settings_gain", "asked", "outside", "load", "measured"], ["rival", "by", "stock_is", "stock_without", "slowest"], ["inputs_in", "gain_seen", "gain_middle"]), check = obj(m.check, "check", ["full_s", "quick_s", "chip_alone"], ["memory_bytes", "takes"]);
@@ -287,7 +297,7 @@ function read(dir: string, manifest: StepList): StepManifest {
   const out: StepManifest = {
     ...(converted_copy && { converted_copy }),
     kind,
-    model: modelOf(m.model, manifest.files),
+    model: theirs ? theirs.modelOfProgram(m.model) : modelOf(m.model, manifest.files),
     chip: { maker: text(chip.maker, "chip.maker", NAME), name: text(chip.name, "chip.name", CHIP), target: text(chip.target, "chip.target", TARGET), count: whole(chip.count, "chip.count", 1, 64) },
     runtime: { name: text(runtime.name, "runtime.name", NAME), version: text(runtime.version, "runtime.version", VERSION), image: runtime.image === null ? null : text(runtime.image, "runtime.image", IMAGE),
       packages: list(runtime.packages, "runtime.packages", 0, 64).map(p => {
@@ -322,12 +332,13 @@ function read(dir: string, manifest: StepList): StepManifest {
   // The same answer bit for bit has its rows in the same places.
   if (out.answers.sets !== undefined && out.answers.grade !== "as_accurate") throw bad("answers.sets");
   if (out.judged.gain_middle < out.judged.gain_at_least || out.judged.outside > (out.answers.grade === "identical" ? 0 : out.judged.asked)) throw bad("judged");
-  if (out.check.full_s !== null && out.check.quick_s > out.check.full_s) throw bad("check");
+  // A kit of pieces may name a longer time for the first look than for the whole test.
+  if (!theirs && out.check.full_s !== null && out.check.quick_s > out.check.full_s) throw bad("check");
   // Numbers made from a model's weights lie in a kit only beside what they were made from and under which licence.
   if (!form.made && out.made_from !== null) throw bad("made_from");
   if ((out.made_from !== null) !== manifest.files.some(f => GUESSER.test(f.path))) throw bad("made_from");
   if (m.guesser !== undefined && m.guesser !== (out.made_from !== null)) throw bad("guesser");
-  for (const need of form.needs) if (!manifest.files.some(f => f.path === need)) throw bad(`the kit has no ${need}`);
+  for (const need of [...form.needs, ...(theirs?.NEEDS ?? [])]) if (!manifest.files.some(f => f.path === need)) throw bad(`the kit has no ${need}`);
   const no = jsonProblem(dir, manifest.files, out.check.full_s !== null);
   if (no !== null) throw bad(no);
   out.check.sounds = needsSounds(dir, manifest.files);
@@ -341,6 +352,7 @@ function read(dir: string, manifest: StepList): StepManifest {
   }
   out.tied = heldToJudge(dir, manifest.files, m, out.judged.measured);
   takeElsewhere(out, m);
+  if (theirs) out.pieces = theirs.piecesOf(dir, manifest.files, m, out);
   return out;
 }
 
@@ -398,10 +410,18 @@ export const loadLines = (dir: string, name = kitName(dir)): string[] => [
   "        sys.modules.pop(key, None)",
   "        raise",
   `    return ${name}_use`];
+/** How a kit is called: by the inputs of a recorded call, by whatever theirs takes (undefined), or as the library's own model writes text. */
+export type Calls = readonly Called[] | "writes" | undefined;
+/** The file that a kit which writes text has, and no other. */
+export const DECODES = "recipe/decode.py";
+export const callsOf = (kit: { manifest: { files: readonly { path: string }[] }; step: { papers: Pick<StepPapers, "called"> } }): Calls => kit.manifest.files.some(f => f.path === DECODES) ? "writes" : kit.step.papers.called;
+/** A folder or a package in a comment of these lines. What could end the comment or hide in it is quoted, so it stays one line of a comment whatever the name holds. */
+const inComment = (name: string): string => /[\p{C}\p{Zl}\p{Zp}]/u.test(name)
+  ? JSON.stringify(name).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, sign => sign.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join("")) : name;
 /** Keep every input intact, including positional arguments and names used by the loader itself. */
-export function useLines(dir: string, model: string, at: UseIn = {}, called?: readonly Called[]): string[] {
-  const name = kitName(dir, called), original = called?.some(c => c.name === "load_original") ? name + "_original" : "load_original";
-  return [...(at.use_python !== undefined ? [`# in this Python: ${at.use_python}`] : at.use_needs !== undefined ? [`# in a Python that has ${at.use_needs}`] : []),
+export function useLines(dir: string, model: string, at: UseIn = {}, calls?: Calls): string[] {
+  const called = calls === "writes" ? undefined : calls, name = kitName(dir, called), original = called?.some(c => c.name === "load_original") ? name + "_original" : "load_original";
+  return [...(at.use_python !== undefined ? [`# in this Python: ${inComment(at.use_python)}`] : at.use_needs !== undefined ? [`# in a Python that has ${inComment(at.use_needs)}`] : []),
     "# Use these lines even if the kit page says import use.",
     `import os as ${name}_os`,
     ...loadLines(dir, name),
@@ -409,9 +429,11 @@ export function useLines(dir: string, model: string, at: UseIn = {}, called?: re
     `    ${name} = ${original}()  # Keep your existing model loader here`,
     "else:",
     `    ${name} = ${name}_module().load(${JSON.stringify(model)})`,
-    "# The kit returns a plain tuple even when the original gives named fields.",
-    `# Its first value is ${name}_out[0].`,
-    `${name}_out = ${name}(${callOf(called)})`];
+    ...(calls === "writes" ? [`# This kit writes text. Call ${name}.generate(...) exactly as ${inComment(`${dir}/README.md`)} shows it.`,
+      "# It gives one tensor, as the library's own generate does."]
+      : ["# The kit returns a plain tuple even when the original gives named fields.",
+        `# Its first value is ${name}_out[0].`,
+        `${name}_out = ${name}(${callOf(called)})`])];
 }
 export const useHead = (at: UseIn): string => at.use_python !== undefined ? useFromOwnPython() : at.use_needs !== undefined ? useLikeOwnPython() : "Use it from your own program, in the Python that its check ran in:";
 export const OTHER_SIZES = "Any other type or size goes to the original: right, no faster.";
@@ -429,7 +451,7 @@ export const BEFORE_USE = "The kit uses the weights of the model files it was ma
 const CHECK_WEIGHTS = "Before proposing a change, look in the program for changes to the weights in memory. Ask the person where you can't tell.";
 
 /** The same for a person, and the way back with it. The kit's check ran in one Python: another one may lack what it needs. */
-export const useText = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[], sizes: SizeData | null = {}): string[] =>
+export const useText = (dir: string, model: string, at: UseIn = {}, called?: Calls, sizes: SizeData | null = {}): string[] =>
   [BEFORE_USE, useHead(at), ...useLines(dir, model, at, called).map(l => `  ${l}`), ...(sizes ? takesSizes(sizes).lines : []), BACK.call];
 
 /** Beside the same lines before the kit's own check passed here: whoever plans the change can read them, and nobody makes it yet. */
@@ -445,7 +467,7 @@ export const AFTER_CHECK_THERE = `These are the lines for the person's own progr
  */
 export const USE_STEP = `${CHECK_WEIGHTS} Show them data.before_use and keep those calls on their own model. Where data.uses_gpus is present, put data.uses_gpus.in_front before the program's start line. Show the person data.use as an ordinary change in their own program, as a diff, with data.way_back beside it. Keep their existing model loader in the off branch. With their yes, make the change and run the same ten calls again that were timed before the run, or their own test where there were none. Say both times and how many answers agree. Whether it stays is their decision. For this, start or stop no server, move no traffic and change nothing in their Python.`;
 /** The same for a program: the lines, the Python they are for, what to do with them and the way back. */
-export const useData = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[]) => ({ before_use: BEFORE_USE, use: useLines(dir, model, at, called), ...at, use_step: USE_STEP, way_back: BACK.call });
+export const useData = (dir: string, model: string, at: UseIn = {}, called?: Calls) => ({ before_use: BEFORE_USE, use: useLines(dir, model, at, called), ...at, use_step: USE_STEP, way_back: BACK.call });
 
 /** A gain in percent, cut down and never rounded up: 1.544 on top is 154.4 percent. For a program alone: a person reads so many times as fast (core/times.ts). */
 export const pctOf = (g: number): number => Math.floor(Number((g * 1000).toFixed(6))) / 10;

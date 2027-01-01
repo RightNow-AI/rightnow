@@ -18,9 +18,9 @@ import { missingLine, OWN_NO_RESULT, OWN_NO_RESULT_SAID, readEndMissing, readMis
 export const OWN_RUN_STATES = ["waiting", "working", "idle", "checking", "resting", "away", "ended"] as const;
 /** Our own side could not begin with the call that the person recorded: before any version of ours, so everything is back. */
 export const OWN_CALL_FAULTS = ["call_unread", "call_older_form", "call_unknown", "call_too_large", "call_only_noise", "call_type", "call_beside", "call_not_built"] as const;
-/** Why the work on that machine is over. Of these, runner_withdrawn and no_twin are ours. stopped and finished are said by the order's own end. */
+/** Why the work on that machine is over. Of these, runner_withdrawn, no_twin and broke_off are ours. stopped and finished are said by the order's own end. */
 export const OWN_RUN_ENDS = ["stopped_on_machine", "machine_away", "machine_lost", "restarted", "time_over", "rested_out", "check_too_long", "work_refused", "wrong_model",
-  "model_never_came", "machine_paused", "machine_slept", "machine_taken", "machine_busy", "machine_unfit", "line_too_slow", ...OWN_NO_RESULT, "runner_withdrawn", "no_twin", "stopped", "finished", "gain_too_large", "ended_unexplained", "no_longer_started",
+  "model_never_came", "machine_paused", "machine_slept", "machine_taken", "machine_busy", "machine_unfit", "line_too_slow", ...OWN_NO_RESULT, "runner_withdrawn", "no_twin", "broke_off", "stopped", "finished", "gain_too_large", "ended_unexplained", "no_longer_started",
   "call_fails", "call_other", "not_repeatable", "call_not_here", "call_late", "call_not_shown", ...OWN_CALL_FAULTS] as const;
 export interface OwnRun {
   /** "unknown": a word of a newer RightNow. Nothing is said for it. */
@@ -187,6 +187,8 @@ const ENDS: Readonly<Record<(typeof OWN_RUN_ENDS)[number], End | null>> = {
   runner_withdrawn: { line: "We ended the run: we took back the program that measures on your machine. No later one was ready. The fault is ours.",
     next: "You can start the same run again once our program is back." },
   no_twin: same("We ended the run: no GPU of ours like yours was to be had, and each version starts on one of ours first. The fault is ours."),
+  // Nothing was charged. Whether that place takes a new run at once is what the free check says, so nobody is told to start again.
+  broke_off: { line: "The run broke off on RightNow's side before it was finished. The fault is ours.", next: "Check again before a new run, it is free." },
   gain_too_large: { line: "The gain measured on your machine is too large to be believed, so there is no kit.", next: OTHER_RUN },
   // No next step: that computer may have to wait before its next Start, so none is promised.
   ended_unexplained: { line: "The run ended without a result, and our records don't show why. It costs what it used.", next: null },
@@ -212,8 +214,8 @@ const ENDS: Readonly<Record<(typeof OWN_RUN_ENDS)[number], End | null>> = {
 /** RightNow named a reason that came after this version. Never silence, and never a guess at it. */
 const unnamed = (run: string): End => ({ line: endOnPage(run), next: null });
 
-/** Our own doing: a program we took back, a GPU like theirs that we did not get, and a recorded call that we could not begin with. */
-const OURS: readonly OwnRun["end_why"][] = ["runner_withdrawn", "no_twin", ...OWN_CALL_FAULTS];
+/** Our own doing: a program we took back, a GPU like theirs that we did not get, a run that broke off on our side, and a recorded call that we could not begin with. */
+const OURS: readonly OwnRun["end_why"][] = ["runner_withdrawn", "no_twin", "broke_off", ...OWN_CALL_FAULTS];
 /** Why a run that its machine ended is over, or null. An order that failed on our side blames no machine: only what was our own doing is a reason then, or a word that this version cannot read. */
 export function ownEnd(own: OwnRun | undefined, orderState: string, run: string): End | null {
   if (own?.end_why === undefined || (orderState !== "no_gain" && orderState !== "failed")) return null;

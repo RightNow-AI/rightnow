@@ -187,7 +187,7 @@ export function setupText(look: LocalSetup, intro = "", counts = "", next = setu
   if (check("user")?.value === "root") lines.push(ROOT_CHECK);
   for (const c of machine.checks) {
     if (["agent_skill", "tools_entry", "bun_env"].includes(c.id) && c.result !== "pass") details.push(c.value + ": " + checkNote(c, machine));
-    if (c.id === "own_python") lines.push(c.why);
+    if (c.id === "own_python" || (c.id === "compiler" && !machine.own_run?.says.includes(c.why))) lines.push(c.why);
   }
   if (machine.checks.length) {
     const count = (result: string) => machine.checks.filter(c => shownAs(c, machine) === result).length;

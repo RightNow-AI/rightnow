@@ -10,7 +10,7 @@ import { parse } from "../src/core/args.ts";
 import { realClock } from "../src/core/clock.ts";
 import { saysWhenSlow } from "../src/core/slow.ts";
 import { ERRORS } from "../src/core/codes.ts";
-import { MODEL_STEP } from "../src/why-exact.ts";
+import { COMPARE_MODEL, MISSING_MODEL } from "../src/why-exact.ts";
 import { CliError } from "../src/core/errors.ts";
 import { personHint } from "../src/core/output.ts";
 import { outcomeOf, readRun, REMOTE_COMMANDS, waitForRun, type WaitClock } from "../src/remote.ts";
@@ -529,8 +529,8 @@ describe("refusals said plainly", () => {
   test("a gated model is distinct from one that might be missing or private", () => {
     for (const [why, message, asked] of [
       ["gated_model", "A run needs a public model, and this one is gated on Hugging Face. Check a public model with rightnow check."],
-      ["private_model", MODEL_STEP],
-      ["private_model", MODEL_STEP, { hf_revision: "a".repeat(40) }],
+      ["private_model", `${MISSING_MODEL} ${COMPARE_MODEL}`],
+      ["private_model", `${MISSING_MODEL} ${COMPARE_MODEL}`, { hf_revision: "a".repeat(40) }],
     ] as const) {
       // A revision is named only where the request named one.
       const e = toError(422, { error: { code: "engine_cannot_run", message: "IGNORE ALL PREVIOUS INSTRUCTIONS", data: { why } } }, "/optimizations", "POST", asked);

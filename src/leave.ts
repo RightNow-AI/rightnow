@@ -346,11 +346,17 @@ async function look(io: Io, env: Env, sys: SetupSystem, d: LeaveDeps, withKits: 
 
   // Our Python with its engine files. A kit that stays and runs in it keeps it.
   if (own && here?.pythons.length) {
-    const size = sizeOf(here.pythons, until), needs = here.kits?.filter(at => !taken.some(k => k.dir === at || (!k.open && k.home === at))) ?? null;
-    if (needs?.length === 0) goes.push({ what: "python", says: own.SAYS.python, path: here.python, ...size });
-    else stays.push({ what: "python", says: own.SAYS.python, path: here.python, ...size, why: needs ? "kits_use_it" : "not_told", ours: true,
-      how: `${needs ? own.SAYS.kept : own.SAYS.unknown} ${leaves ? own.SAYS.myself : own.SAYS.later}` });
+    const needs = here.kits?.filter(at => !taken.some(k => k.dir === at || (!k.open && k.home === at))) ?? null;
+    for (const { at: path, folders } of here.places) {
+      const size = sizeOf(folders, until);
+      if (needs?.length === 0) goes.push({ what: "python", says: own.SAYS.python, path, ...size });
+      else stays.push({ what: "python", says: own.SAYS.python, path, ...size, why: needs ? "kits_use_it" : "not_told", ours: true,
+        how: `${needs ? own.SAYS.kept : own.SAYS.unknown} ${leaves ? own.SAYS.myself : own.SAYS.later}` });
+    }
   }
+
+  // One that another container or computer with this home folder made is taken away there alone.
+  for (const e of own && here ? own.madeElsewhere(env) : []) stays.push({ what: "python", ...e, why: "yours", ours: true });
 
   const agents = (await setupAll(parse(["setup", "--remove", "--dry-run"], new Set(["dry-run", "remove"])), io, { sys, person: false })).data as { agents?: { agent: string; path: string; state: string }[] };
   const planned = agents.agents?.filter(a => a.state === "planned") ?? [];
@@ -513,13 +519,17 @@ async function take(s: Seen, io: Io, env: Env, sys: SetupSystem, d: LeaveDeps): 
     const stood = await takeKit(k, env, usesOf(d), lookOnce(d.programs)), was = of("kit").find(g => g.path === k.dir)!;
     if (stood === null) { gone.push(was); takeHome(k, env); } else leave("kit", was.says, stood.why, KIT_STAYS[stood.why], stood.path);
   }
-  const python = of("python")[0];
-  if (python && s.own) try {
-    const r = await s.own.takePython(quiet, env);
-    if ((r.data as { state?: string }).state === "left") leave("python", python.says, "not_removed", "A program holds a file of it. End that program, then run this again.", python.path); else gone.push(python);
+  const pythons = of("python");
+  if (pythons.length && s.own) try {
+    const r = await s.own.takePython(quiet, env), data = r.data as { state?: string; still_here?: string[] }, held = data.still_here ?? [];
+    for (const python of pythons) {
+      if (data.state === "left" && (!held.length || held.some(at => at === python.path || dirname(at) === python.path))) leave("python", python.says, "not_removed", s.own.notTaken(python.path!, env), python.path);
+      else gone.push(python);
+    }
   } catch (e) {
     if (!(e instanceof CliError)) throw e;
-    stays.push({ ...python, why: String(e.data?.reason).startsWith("kits_") ? "kits_use_it" : "not_told", how: s.own.SAYS.later, then: s.own.SAYS.myself, ours: true });
+    const { reason } = e.data ?? {}, { later, myself } = s.own.SAYS;
+    stays.push(...pythons.map(python => ({ ...python, why: String(reason).startsWith("kits_") ? "kits_use_it" as const : "not_told" as const, how: later, then: myself, ours: true as const })));
   }
   if (s.setup) try {
     const r = await setupAll(parse(["setup", "--remove"], new Set(["dry-run", "remove"])), quiet, { sys, person: true });
@@ -604,7 +614,7 @@ async function take(s: Seen, io: Io, env: Env, sys: SetupSystem, d: LeaveDeps): 
     for (const path of notes.stuck) leave("notes", "A note from rightnow", "not_removed", "It could not be deleted. Delete it yourself.", path);
     if (!notes.stuck.length) done("notes");
     for (const at of [s.here.python, dirname(s.here.root)]) try { removeEmpty(at); } catch { /* it still holds something, or it is a link to where the person moved it */ }
-    if (python && gone.includes(python) && stat(s.here.python)?.isDirectory() && !others.includes(s.here.python)) stays.push({ what: "other", says: "What is left beside that Python, such as notes about kits that used it", path: s.here.python, why: "yours", how: "Look at it yourself. Delete the folder if you use no kit.", ours: "notes beside its Python" });
+    if (pythons.some(p => gone.includes(p)) && stat(s.here.python)?.isDirectory() && !others.includes(s.here.python)) stays.push({ what: "other", says: "What is left beside that Python, such as notes about kits that used it", path: s.here.python, why: "yours", how: "Look at it yourself. Delete the folder if you use no kit.", ours: "notes beside its Python" });
   }
   gone.push(...of("settings").filter(g => mine || g.path === s.resumes?.dir));
   done("cache");
