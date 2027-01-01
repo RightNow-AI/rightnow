@@ -109,6 +109,14 @@ const MEANINGS: readonly Meaning[] = [
     lines: [{ says: "Follow a run again", run: "run RUN_ID --watch", agent: "run RUN_ID --wait --until done" }, ...lent("go")], next: { words: ["run"], run: true } },
   { words: ["lend", "rent"], lines: lent("lend"), command: "connect" },
   { words: ["share"], lines: [{ says: "A run's page, for the people of your workspace", run: "run RUN_ID --open", agent: "run RUN_ID" }, ...lent("lend")], next: LIST },
+  // A computer that is given for a time: where the commands run, and that the job outlasts the run.
+  { words: ["slurm", "sbatch", "srun", "salloc", "pbs", "qsub", "cluster", "hpc", "scheduler"],
+    none: "A run stays inside one job on the computer with the GPU, not on a login node.",
+    lines: [{ says: "In a job with the GPU and internet access, see whether a run can start", run: "check ORG/NAME --gpu here" },
+      ...(lendingLines() ? [{ says: "Lend the GPU in that job, for no more hours than it still has", run: "connect", lends: true as const }] : [])],
+    last: "The job has to last longer than the run.\nA run that needs longer ends without a kit, and what it used is charged.",
+    hint: `Run every command for the GPU inside one job on the computer that has it, with internet access, never on the login node. \`rightnow check ORG/NAME --gpu here\` says whether a run can start, and data.card_hours.longest how many hours it can take. The job has to last longer than that.${lendingLines() ? ` Lend it with \`rightnow ${lendingLines()!.lend.run} --until TIME\`, where TIME is the job's end.` : ""} A run that needs longer ends without a kit, and what it used is charged.`,
+    next: { words: ["doctor"] } },
   // Near in spelling to the command that lends this computer, and they want the end of that.
   { words: ["disconnect", "unlend", "unshare", "release"], lines: lent("end") },
 
@@ -154,6 +162,16 @@ export interface OtherWord {
 /** The widest line that emitError prints two spaces in. */
 const WIDE = 78;
 
+const modelIn = (given: string | undefined): string | undefined => given === undefined ? undefined : isModelId(given) ? given : modelOfLink(given)?.model;
+/** A file behind a word for an order: optimize takes a model's name, so it is not what they mean. */
+const behind = (named: Pick<Meaning, "command" | "lines">, given: string | undefined): boolean =>
+  given !== undefined && modelIn(given) === undefined && (named.command === "optimize" || named.lines === PARTS) && (modelPath(given, false) !== null || namesFile(given));
+/** Whether the answer to these words can name the road of a person's own program. Then RightNow's word for it is asked first (main.ts). */
+export function namesYours(word: string, given: string | undefined): boolean {
+  const named = ["optimize", "check", "prepare"].includes(word) ? { command: "optimize" } : MEANINGS.find(m => m.words.includes(word));
+  return named !== undefined && (behind(named, given) || ("lines" in named && !!named.lines?.some(l => l.yours)));
+}
+
 /**
  * What a word means here, or undefined where the table has nothing for it. `given` is the word behind it: a run's ID or a
  * model that was typed already stands in the line, and where it reads as neither, no other run is named in its place. `own` says that a person sits at their own terminal, where the newest run
@@ -161,14 +179,12 @@ const WIDE = 78;
  */
 export function otherWord(word: string, given: string | undefined, own: boolean, show: (line: string) => string): OtherWord | undefined {
   if (word === "self-update") {
-    return { person: `How to update this copy of the program:\n${show("rightnow version --human")}\nrightnow update takes a newer kit.`,
-      hint: "`rightnow version --human` says how to update this copy of the program. `rightnow update` takes a newer kit." };
+    return { command: "upgrade", person: `Update this copy of the program:\n${show("rightnow upgrade")}\nrightnow update takes a newer kit.`,
+      hint: "It updates this copy of the program. `rightnow update` takes a newer kit." };
   }
   const named = MEANINGS.find(m => m.words.includes(word));
   if (!named) return undefined;
-  const model = given === undefined ? undefined : isModelId(given) ? given : modelOfLink(given)?.model;
-  // A file behind a word for an order: optimize takes a model's name, so it is not what they mean.
-  const file = given !== undefined && model === undefined && (named.command === "optimize" || named.lines === PARTS) && (modelPath(given, false) || namesFile(given)) ? noModelThere(given) : null;
+  const model = modelIn(given), file = behind(named, given) ? noModelThere(given!) : null;
   const found: Meaning = file === null ? named : { words: named.words, none: [...(named.none && named.none !== TAKES ? [named.none] : []), file, TAKES].join("\n"), lines: PARTS };
   const lines = (found.lines ?? []).filter(l => (l.lends !== true || endLending() !== null) && (l.yours !== true || programRoad() !== null));
   // A release that cannot lend a computer has nothing for a word that means just that.

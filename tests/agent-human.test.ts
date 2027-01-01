@@ -235,7 +235,7 @@ describe("the human block's shape", () => {
         nextStep(["login"], null, { request: request || undefined, "no-browser": manual || undefined }), SOON).say;
       for (const text of [approveTerminal(pending, wait).say, approveTerminal(pending, wait, "rightnow login").say,
         browser(false), browser(true)]) {
-        expect(text).toContain("Only the workspace owner can authorize this terminal.");
+        expect(text).toContain("An owner of the workspace can authorize this terminal.");
         expect(text).not.toMatch(/RIGHTNOW_TOKEN|server key/);
         expect(text).not.toMatch(/ask .* for a key|send .*code|their own terminal|paste .*key/i);
         expect(scanText(text)).toEqual([]);
@@ -390,7 +390,7 @@ describe("sign-in through the binary", () => {
 
   test("a code sign-in that waited and was not approved says so, never as a refusal, and the block above names who authorizes it", async () => {
     const r = await cli(freshConfig(), ["login", "--wait", "1"]);
-    expect(r.code).toBe(0);
+    expect(r.code).toBe(7); // Nobody is signed in, so a script stops here.
     expect(r.out.trimEnd().split("\n")).toEqual([`${marks().going} Still waiting for Authorize on the same code.`, "Then run: rightnow login --device --wait 90"]);
     expect(r.out).not.toContain("Not approved");
     // The block went to stderr before the wait, who authorizes with it, and the wait last.

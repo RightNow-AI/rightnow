@@ -1,5 +1,5 @@
 {
-  "version": "2.6.47",
+  "version": "2.6.50",
   "default_list": [
     "rightnow_version",
     "rightnow_doctor",
@@ -707,7 +707,7 @@
     },
     {
       "name": "rightnow_optimize",
-      "description": "Use rightnow_prepare first. Ask first, and again if At most or the fit changed. Use rightnow_check's exact step once. Only the workspace owner presses Start. If cancelled, there may be a recorded run even without a reply. Never resubmit or reopen Start. Confirm the original workspace and exact run ID with the person. With permission use rightnow_run once with status-only true and the original checks. Stop there.",
+      "description": "Use rightnow_prepare first. Ask first, and again if At most or the fit changed. Use rightnow_check's exact step once. Only the owner who pays presses Start. If cancelled, there may be a recorded run even without a reply. Never resubmit or reopen Start. Confirm the original workspace and exact run ID with the person. With permission use rightnow_run once with status-only true and the original checks. Stop there.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1022,7 +1022,7 @@
           },
           "made_from": {
             "type": "string",
-            "description": "For model=DIR on their GPUs, give its public parent ORG/NAME. Preview checks workspace online."
+            "description": "For model=DIR or a private ORG/NAME on their GPUs, give its public parent ORG/NAME. Preview checks workspace online."
           },
           "files-sha256": {
             "type": "string",
@@ -1042,7 +1042,7 @@
           },
           "between": {
             "type": "string",
-            "description": "Local hours, e.g. 20:00-06:00. Not sent with the check."
+            "description": "Local hours (20:00-06:00). Not sent in a check."
           },
           "ours": {
             "type": "boolean"

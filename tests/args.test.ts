@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "../src/core/args.ts";
+import type { CliError } from "../src/core/errors.ts";
 import { candidatesOf, oneJobAsk } from "../src/one-job.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
@@ -221,6 +222,17 @@ describe("--gpu kind:N", () => {
     expect(() => candidatesOf("b200:2:64", undefined)).toThrow("kind:N");
     expect(() => candidatesOf("b200:2", 8)).toThrow("not both");
     expect(() => candidatesOf("b200,h200:2", 8)).toThrow("not both");
+  });
+
+  test("a refused --gpu names no GPU that the person did not type, and says where the names stand", () => {
+    for (const [typed, count] of [["sample gpu!", undefined], ["a".repeat(40), 1], ["sample:1:2", undefined], ["sample:2", 8], ["sample,other", undefined], ["a,b,c,d,e,f,g,h,i,j", 1]] as const) {
+      let no: CliError | undefined;
+      try { candidatesOf(typed, count); } catch (e) { no = e as CliError; }
+      const says = `${no?.message} ${no?.hint ?? ""}`;
+      // A GPU's name is letters with a number of two digits or more. None stands in a sentence of ours.
+      expect(says, typed).not.toMatch(/\b[a-z]+_?\d{2,}/i);
+      expect(says, typed).toMatch(/rightnow catalog|KIND/);
+    }
   });
 
   test("--today-gpu keeps its own kind:N beside --count, which is --gpu's: check's next line runs as it reads", () => {

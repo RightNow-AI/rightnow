@@ -10,6 +10,7 @@ import { AUTHORIZE_ORIGIN, AUTH_CODE, browserHere, browserLines, makePkce, opene
 import { store, type BrowserPending } from "../src/auth/store.ts";
 import { marks } from "../src/core/style.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
+import { endKeepers } from "./keepers-ended.ts";
 import { personWait } from "./person-wait.ts";
 
 /**
@@ -61,6 +62,7 @@ beforeAll(() => {
   api = fakeApi();
 });
 afterAll(() => {
+  endKeepers(dir);
   api.stop();
   try {
     rmSync(dir, { recursive: true, force: true });
@@ -272,6 +274,22 @@ describe("the loopback listener", () => {
     store.clearPending(BROWSER_ENV(join(dir, "config-deny")));
     store.clearPending(BROWSER_ENV(join(dir, "config-deny2")));
   });
+
+  // The page's own no to somebody who may not approve it: two words for the same, and any other word stays as it was.
+  for (const word of ["owner_only", "forbidden", "owner", "OWNER_ONLY"]) test(`a page that answers ${word} ends the wait at once${/^(?:owner_only|forbidden)$/.test(word) ? " and says who can approve it" : " as a sign-in that failed"}`, async () => {
+    const env = BROWSER_ENV(join(dir, "config-no-" + word)), known = word === "owner_only" || word === "forbidden";
+    const wait = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    const ended = wait.wait().then(() => null, (e: { outcome?: string }) => ({ outcome: e.outcome, at: Date.now() }));
+    const sent = Date.now();
+    const back = await fetch(`${wait.redirect_uri}?error=${word}&error_description=Ask+Ada&state=${wait.state}`, { redirect: "manual" });
+    const shown = await (await fetch(new URL(back.headers.get("location")!, wait.redirect_uri))).text();
+    const end = await ended;
+    expect(end?.outcome).toBe(known ? "owner_only" : "failed");
+    expect(end!.at - sent).toBeLessThan(2_500);
+    expect(shown.includes("An owner of the workspace can approve this sign-in.")).toBe(known);
+    expect(shown).not.toContain("Ada");
+    store.clearPending(env);
+  }, 20_000);
 
   test("a second callback after one taken gets ALREADY, and the first result stands", async () => {
     const env = BROWSER_ENV(join(dir, "config-again"));
@@ -661,7 +679,7 @@ describe("the whole flow, through the binary", () => {
     const expires = new Date(Date.now() + 300_000).toISOString().replace(/\.\d{3}Z$/, "Z");
     store.writePending({ method: "browser", api: api.url, scope: "optimizations", link, port: 1, pid: process.pid, started_utc: now, expires_utc: expires }, { RIGHTNOW_CONFIG_DIR: config });
     const r = await cli({}, config, "login", "--wait", "1");
-    expect(r.code).toBe(0);
+    expect(r.code).toBe(7); // Nobody is signed in, so a script stops here.
     const m = marks();
     expect(r.out.trimEnd().split("\n")).toEqual([`${m.going} Still waiting for Authorize on the same page.`, "Then run: rightnow login --wait 90"]);
     expect(r.out).not.toContain("Not allowed");
@@ -682,7 +700,7 @@ describe("the whole flow, through the binary", () => {
     expect(denied.code).toBe(4);
     expect(denied.doc.error.code).toBe("access_denied");
     // An expired one reads code_expired, to the call that watches it (--wait). A start without --wait begins a new
-    // sign-in instead (login-browser-first.test.ts, "an earlier page that ended with nobody watching").
+    // sign-in instead (login-browser-page.test.ts, "an earlier page that ended with nobody watching").
     store.writePending({ method: "browser", api: api.url, scope: "optimizations", link: `${AUTHORIZE_ORIGIN}/cli/authorize#${"b".repeat(43)}`, port: 1, pid: process.pid + 100_000, started_utc: expires, expires_utc: expires, outcome: "expired" }, { RIGHTNOW_CONFIG_DIR: config });
     const expired = await cli({}, config, "login", "--json", "--wait", "2");
     expect(expired.code).toBe(4);

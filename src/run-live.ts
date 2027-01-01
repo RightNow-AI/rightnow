@@ -223,6 +223,10 @@ const mostKept = (live: RunLive | null | undefined): string[] => (live && live.p
 const oursFails = (live: RunLive | null | undefined): string[] => (live && live.phase !== "ended" && live.stop.can && live.stop.if_ours_fails ? [IF_OURS_FAILS[live.stop.if_ours_fails]] : []);
 /** Our own side is silent and nothing was charged: a person who stops now pays nothing, and that is all there is to say. */
 const OURS_SILENT = "Our side stopped answering. If the run ends now, you pay nothing.";
+/** Whether the run's page shows Stop run now, as its live view says. */
+export const stopHere = (live: RunLive | null | undefined): boolean => !!live && live.phase !== "ended" && live.stop.can;
+/** Where a run is stopped: on its page, by its person alone. The page's link stands above these lines. */
+const STOP_THERE = "To stop it, press Stop run on its page.";
 /** All of it for an agent to say word for word before the person presses Stop. Null where RightNow said nothing of it. */
 export function stopNote(live: RunLive | null | undefined): string | null {
   const says = stopSays(live);
@@ -562,6 +566,8 @@ export interface LiveSay {
   ownPaused?: boolean;
   /** A followed log reads this view once, then streams only the events. */
   snapshot?: boolean;
+  /** A Stop was asked for already, or the run is over by its own word, whatever this view still says. */
+  pastStop?: boolean;
   /** The run's word while no work goes on: it is on hold, or its machine is awaited, rests, is away or is told to stop. */
   still?: string | null;
   /** The matching order explicitly says it is settling, even when financial details are hidden. */
@@ -816,6 +822,7 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ...(stopNow !== null ? [stopNow] : []),
     ...mostKept(live),
     ...oursFails(live),
+    ...(stopHere(live) && !said.snapshot && !said.pastStop ? [STOP_THERE] : []),
     ...(pending ? ["The run has ended. The final amounts are still pending."] : []),
     ...(said.specificFailure ? [] : refused ? [`Our engine could not run this model, so nothing was charged. ${m!.balance_withheld_cents === undefined ? "Everything you paid for this run is back on your balance." : whole}`]
       : said.agentEnd?.face ? []

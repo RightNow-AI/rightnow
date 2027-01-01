@@ -143,16 +143,27 @@ export function readCall(file: string, base: string) {
 
 /** Only a private terminal names the destination. The code still covers the full plan and both files. */
 export async function approveCall(io: Io, agreed: string | undefined, request: ReturnType<typeof readCall>,
-  again: (code: string) => Next, plan: { base: string; loads: number[]; maxCalls: number; perLoadMs: number; automatic: boolean; keyEnv?: string; out?: string; force: boolean }): Promise<Result | null> {
+  again: (code: string) => Next, plan: { base: string; loads: number[]; maxCalls: number; perLoadMs: number; automatic: boolean; keyEnv?: string; out?: string; save?: string; force: boolean }): Promise<Result | null> {
   const seconds = Math.ceil(plan.perLoadMs * plan.loads.length / 1000);
   const count = plan.maxCalls === 1 ? "1 request" : `${plan.maxCalls} requests`;
   const here = personHere(io, process.env);
   const { origin, pathname } = new URL(request.call.url);
   const server = here ? `your engine at ${origin}` : "the server you named";
   const target = here ? `${request.call.method} ${pathname}` : `a ${request.call.method} request`;
-  const write = plan.out === undefined ? "" : plan.force ? " This can replace the output file you named." : " This saves a new output file.";
+  const write = (plan.out === undefined ? "" : plan.force ? " This can replace the output file you named." : " This saves a new output file.") + savesIn(plan.save, plan.force);
   const ask = `May I measure ${server}? ${REPLAY_WARNING} It is ${target}. Loads ${plan.loads.join(", ")}. At most ${count} in all, including warmup. No request starts after ${seconds} seconds.${write}`;
-  if (here) {
+  const { inputs, descriptor, body } = request;
+  return approve(io, agreed, ask, { plan, inputs, descriptor, body }, again);
+}
+
+export const savesIn = (folder: string | undefined, force: boolean): string => folder === undefined ? "" : ` This ${force ? "can replace" : "saves"} summary.json and results.jsonl in the folder you named.`;
+
+/** The tool takes no --save and no --traffic, so the line of a yes that has one is for the terminal it was typed in. */
+export const inTerminal = (step: Next): Next => ({ ...step, tool: null });
+
+/** A yes to exactly this question, once. A person types it. An agent gets the question and a code that only the same call can use. */
+export async function approve(io: Io, agreed: string | undefined, ask: string, about: object, again: (code: string) => Next): Promise<Result | null> {
+  if (personHere(io, process.env)) {
     io.err(ask);
     let closed = false;
     const ready = await emptied(() => { closed = true; }, io.signal);
@@ -162,8 +173,7 @@ export async function approveCall(io: Io, agreed: string | undefined, request: R
   try {
     const folder = join(cacheRoot(), "rightnow-bench"), file = join(folder, "asked");
     mkdirSync(folder, { recursive: true, mode: 0o700 });
-    const { inputs, descriptor, body } = request;
-    const code = codeOf(askingOf(file), JSON.stringify({ ask, plan, inputs, descriptor, body }));
+    const code = codeOf(askingOf(file), JSON.stringify({ ask, ...about }));
     if (agreed === code) {
       // Only one caller can remove this question. A second attempt needs a fresh yes.
       unlinkSync(file);
@@ -191,7 +201,8 @@ export function callOutput(out: string | undefined, force: boolean, inputs: stri
   } catch (e) { return refuse(e); }
 }
 
-export type CallAnswer = { kind: "ok"; e2e_ms: number; ttfb_ms: number; bytes: number };
+/** `pieces`: when each part arrived, only of an answer that the server streams as events. */
+export type CallAnswer = { kind: "ok"; e2e_ms: number; ttfb_ms: number; bytes: number; pieces?: number[] };
 
 /** Count bytes as they arrive, including the last chunk. Only a complete transfer with data has a time. */
 export async function oneCall(call: Call, signal: AbortSignal, idleMs: number, send = fetch): Promise<
@@ -223,12 +234,15 @@ export async function oneCall(call: Call, signal: AbortSignal, idleMs: number, s
       return { kind: "error", word: "too_large" };
     }
     let first: number | undefined, size = 0;
+    const pieces: number[] | undefined = /^\s*text\/event-stream\b/i.test(res.headers.get("content-type") ?? "") ? [] : undefined;
     while (reader) {
       const chunk = await reader.read();
       if (ac.signal.aborted) return interrupted();
       if (chunk.done) break;
       if (!chunk.value.byteLength) continue;
-      first ??= performance.now();
+      const now = performance.now();
+      first ??= now;
+      pieces?.push(now - start);
       size += chunk.value.byteLength;
       if (size > 256 * MB) {
         stop();
@@ -242,7 +256,7 @@ export async function oneCall(call: Call, signal: AbortSignal, idleMs: number, s
       return { kind: "error", word: "stream_cut" };
     }
     if (first === undefined) return { kind: "error", word: "no_answer" };
-    return { kind: "ok", bytes: size, ttfb_ms: first - start, e2e_ms: performance.now() - start };
+    return { kind: "ok", bytes: size, ttfb_ms: first - start, e2e_ms: performance.now() - start, ...(pieces && { pieces }) };
   } catch {
     return ac.signal.aborted ? interrupted() : { kind: "error", word: reader ? "stream_cut" : "network" };
   } finally {

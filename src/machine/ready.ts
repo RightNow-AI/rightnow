@@ -11,7 +11,7 @@ import { VERSION } from "../core/version.ts";
 import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
 import { freeBytes, hfLocal, hfRoots, type HfLocal, type HfRootFrom, type StatFs } from "./hf.ts";
 import { hostFree } from "../own/road.ts";
-import { IN_WINDOWS, macToday, systemHere, WINDOWS_DRIVE, WSL_UNREAD, WSL_USE } from "../own/able.ts";
+import { IN_WINDOWS, insideHere, macToday, systemHere, WINDOWS_DRIVE, WSL_UNREAD, WSL_USE } from "../own/able.ts";
 import { DISK_GUIDE, DISK_RULE_GB, generalGpuAdvice, gpuNamed, hidesSays, onMacChip, type Check, type Report } from "./doctor.ts";
 
 /**
@@ -135,7 +135,7 @@ function localDisks(r: Report, d: ReadyDeps, w: HfLocal) {
   const env = d.env ?? process.env;
   const statfs = d.statfs ?? ((p: string) => statfsSync(p));
   const cacheFolder = hfRoots(env).find((x) => x.from === w.from)?.path ?? hfRoots(env)[0]!.path;
-  const inside = !!systemHere(r.os, env).inWindows;
+  const inside = insideHere(systemHere(r.os, env));
   const host = inside ? hostFree(env) : undefined;
   const room = (path: string, exact = false) => {
     const bytes = freeBytes(path, statfs, exact);
@@ -187,7 +187,7 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
     fix_first: fix,
     say: gets && d.hf === null ? "The model files are missing or incomplete. The download command is not known."
       : fix === "weights_incomplete" && d.observed?.partial ? "Some model files could not be checked. Check the local snapshot and its index."
-      : fix === "no_gpu" && (d.observed || r.gpu_without_driver || r.gpu_driver || (r.gpu_tool && r.gpu_tool.state !== "no_answer") || systemHere(r.os, d.env).inWindows) ? SEE_GPU : fix ? sayFor(fix, id, hf, d.revision) : null,
+      : fix === "no_gpu" && (d.observed || r.gpu_without_driver || r.gpu_driver || (r.gpu_tool && r.gpu_tool.state !== "no_answer") || insideHere(systemHere(r.os, d.env))) ? SEE_GPU : fix ? sayFor(fix, id, hf, d.revision) : null,
     ...(gets && (d.hf === null ? { download_help: "The download command is not known." }
       : { download_line: hfLine(id, d.revision, hf.start), ...(hf.help !== null && { download_help: hf.help }) })),
     weights: { found: w.found, cache: w.from, revision: w.revision, config: w.config, safetensors: w.safetensors, missing_shards: w.missing_shards, dangling: w.dangling, incomplete: w.incomplete, gb: gb(w.bytes) ?? 0 },

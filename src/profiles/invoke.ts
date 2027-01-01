@@ -3,6 +3,7 @@ import type { Parsed } from "../core/args.ts";
 import { CliError } from "../core/errors.ts";
 import { withProfilePathChecks } from "../auth/store.ts";
 import { localPreview, typedProfile, withProfile, type ProfileContext, type WorkspaceChoice } from "./context.ts";
+import { typedSlug } from "../core/workspace-words.ts";
 
 function workspaceChoice(profile: ProfileContext | undefined, p?: Parsed): WorkspaceChoice | undefined {
   if (!p || p.flags.has("agent-config") || localPreview(p.words[0]!, name => p.flags.has(name))) return;
@@ -17,7 +18,7 @@ function workspaceChoice(profile: ProfileContext | undefined, p?: Parsed): Works
 
 const choiceLine = (c: WorkspaceChoice) => {
   const from = { flag: "command line", saved: "saved sign-in", resume: "saved run", RIGHTNOW_PROFILE: "RIGHTNOW_PROFILE", RIGHTNOW_TOKEN: "RIGHTNOW_TOKEN" };
-  return `Workspace ${[c.slug, c.id].filter(Boolean).join(" / ")} from ${from[c.source]}${c.overrides ? " over RIGHTNOW_PROFILE" : ""}.`;
+  return `Workspace ${[c.id ? typedSlug(c.slug) : c.slug, c.id].filter(Boolean).join(" / ")} from ${from[c.source]}${c.overrides ? " over RIGHTNOW_PROFILE" : ""}.`;
 };
 
 // Prepare saves its answer for later calls, including tools. Put a typed name

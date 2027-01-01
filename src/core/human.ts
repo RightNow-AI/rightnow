@@ -5,6 +5,7 @@ import { type KitLastStart, lastStartWords } from "./last-start.ts";
 import { KIT_IN_PRICE, NO_KIT_BUILD, type KitPayment } from "./money.ts";
 import { LENT_AT, LENT_CONNECT, LENT_ELSE, LENT_GET } from "./packages.ts";
 import { checkedWorkspaceId } from "./read-workspace.ts";
+import { typedSlug } from "./workspace-words.ts";
 import { blockedHere, CliError, isBlockedHere, runPage, signedOut, writeLast } from "./errors.ts";
 import { namesSeveral } from "../models/road.ts";
 import { beforeStart, CHECK_KIT_HEAD, CODE_PRESSES, DASHBOARD_FUNDS, FUNDS_ELSEWHERE, fundsSayHead, KIT_SAY_HEAD, LOCK_SAY_HEAD, OWN_CHARGED, startSayHead, nextLine, nextStep, waitFor, type Human, type Next } from "./output.ts";
@@ -64,11 +65,28 @@ export function barePage(link: string, code: string): boolean {
   }
 }
 
+/** What an admin's sign-in does, in one text for `login` and `whoami`. Said only where the server named the role. */
+export const ADMIN_MAY = "an admin: it reads this workspace's runs and downloads its paid kits";
+
 /**
  * The owner authorizes this terminal's code on the page the server named: then the same login call finishes it. The
  * page is checked here once more (auth/login.ts checked it on the way in), so no path hands an agent a page off the site.
  */
-const OWNER_STEP = "Only the workspace owner can authorize this terminal.";
+const OWNER_STEP = "An owner of the workspace can authorize this terminal.";
+/** Who opened it is not known here, and who can approve stands on the page, for the person who is signed in there. */
+export const OTHER_OPENED = "Somebody opened the sign-in page but cannot approve it. An owner of the workspace can.";
+/**
+ * After a minute without an approval. Whoever may not approve it presses nothing, and the page does not end by itself, since
+ * an owner can still press there. Nobody here knows who sees the page, so nothing is said of them.
+ */
+export const NOBODY_YET = "Nobody has approved this sign-in yet.";
+export const NOBODY_YET_LINES = [`${NOBODY_YET} An owner of the workspace can.`, "Press Ctrl-C to stop."] as const;
+export const NOBODY_AFTER_MS = 60_000;
+/** The same for an agent's next look: in front of the words for its person, once. `since`: when the page or the code was made. */
+export const stillNobody = <H extends { say: string }>(human: H, since: string | undefined, other = false, now = Date.now()): H => {
+  const head = other ? OTHER_OPENED : now - Date.parse(since ?? "") >= NOBODY_AFTER_MS ? NOBODY_YET : null;
+  return head === null ? human : { ...human, say: `${head} ${human.say}` };
+};
 
 /**
  * How long a sign-in page or code still works, from the time the server gave it: a person who comes back later knows why
@@ -160,7 +178,7 @@ export const ownBill = (fixed: boolean | null): string => `You never pay more th
  * comes first, because the page asks which computer it is. `get`: the line that gets the model onto it, which a run there waits
  * for. `fewer`: what to add to it on a computer with more GPUs than the run takes. Everything else is for the agent, in `aboutStart`.
  */
-export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** The agent has tools alone and cannot speak by itself: the person has to come back. */ back = false, /** Whether this run has a fixed part. Null: nobody said. */ fixed: boolean | null = null, machineCode?: string, /** The finished kit starts for the last time on their own GPU: said right before the link. */ last?: KitLastStart, agentLends = false): string => [
+export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** Nothing reads this page back and the agent has tools alone: the person has to come back. */ back = false, /** Whether this run has a fixed part. Null: nobody said. */ fixed: boolean | null = null, machineCode?: string, /** The finished kit starts for the last time on their own GPU: said right before the link. */ last?: KitLastStart, agentLends = false): string => [
   ...(machineCode ? [`Choose "Your GPUs" and match this computer’s code ${machineCode}.`] : connect === null ? [] :
     agentLends ? [`Your agent asks you before it lends this computer. Choose "Your GPUs" and match this computer's code on Start. If you mean another computer, tell your agent. It gives you the line for that one. ${fewer}`.trim()] :
     [`${lendFirst(connect)} It shows a code, and the Start page asks for that computer. If one is lent already, only choose it there. ${fewer && `${fewer} `}If rightnow is not on it, ${installToLend(connect)}`]),
@@ -430,7 +448,7 @@ function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, 
       here ? "Only with approval, have the owner authorize this sign-in."
         : "Leave this shell unchanged. Only with approval, use a separate terminal without RIGHTNOW_TOKEN.",
       nextLine(login),
-      `Confirm workspace ${pin}${id ? " and ID " + id : ""}.`,
+      `Confirm ${typedSlug(pin) ? `workspace ${pin}${id ? " and ID " + id : ""}` : id ? "workspace ID " + id : "your workspace"}.`,
       nextLine(nextStep(["whoami"], null), true),
       "Review a fresh rightnow check before preparing a new run. A person orders on the Start page. Never replay the old submission.",
     ].join("\n") });
@@ -468,7 +486,7 @@ function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, 
       : words[0] === "runs" ? "Keep the original lookup. Ask before listing runs and confirm the exact run ID."
       : words[0] === "logs" ? "Keep the original run ID and log cursor." : "Keep the original run ID.";
     const check = `After sign-in, continue only if data.workspace.id in its answer is ${original}. ${keep}`;
-    const named = pin ? `${pin} (API ID ${original})` : original;
+    const named = typedSlug(pin) ? `${pin} (API ID ${original})` : original;
     const person = [
       // The command keeps both workspace checks, so the CLI compares the workspace itself. Only a Start is never repeated.
       `Sign in to workspace ${named} first:`, "  " + login,

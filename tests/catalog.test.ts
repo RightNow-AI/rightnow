@@ -603,7 +603,7 @@ describe("what the contract, the catalog and the guide say alike", () => {
 
   test("the one wait line of a pay block is said once in the contract, and the --json sentence says where it stands", () => {
     expect(contract.split("rightnow run <id> --wait --until done --json").length - 1).toBe(1);
-    expect(catalog.json_flag).toContain("The answer offers no wait, except the watch of a start_run in a shell: show_first has you start it in the background before the message. It only reads. Only once they say that it is done, run human.after_they_pressed: its command, or its tool and arguments over MCP.");
+    expect(catalog.json_flag).toContain("The answer offers no wait, except the watch of a start_run in a shell: show_first has you start it in the background before the message. It only reads. Over MCP next is the short read of that same page: call it right after the message. A shell without background tasks runs human.after_they_pressed there. Else, only once they say that it is done, run human.after_they_pressed: its command, or its tool and arguments over MCP.");
   });
 
   test("guide --step and the MCP run wait of up to 600 s are kept, and named in the contract, the catalog and the guide", () => {

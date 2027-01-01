@@ -8,7 +8,7 @@ import { SlippedFlag, wordShown, type Parsed } from "./args.ts";
 import { CliError } from "./errors.ts";
 import { carriesYes, helpExample, nextStep, type Next } from "./output.ts";
 
-interface Slips { words: readonly string[]; readOnly: boolean; booleans?: readonly string[]; params: readonly { name: string; positional?: boolean }[] }
+interface Slips { words: readonly string[]; readOnly: boolean; ends?: boolean; booleans?: readonly string[]; params: readonly { name: string; positional?: boolean }[] }
 
 /** What a line may say back: a model's name, a revision, or a short plain word. A key pasted in the wrong place is longer or begins like one. */
 const sayable = (v: string): boolean => !/^(?:hf_|sk-|ghp_|github_pat_|xox[abp]-|AKIA|eyJ)/i.test(v) &&
@@ -18,7 +18,8 @@ const sayable = (v: string): boolean => !/^(?:hf_|sk-|ghp_|github_pat_|xox[abp]-
 function mended(e: SlippedFlag, cmd: Slips, typed: Parsed): Next | null {
   const name = cmd.words.join(" ");
   // A check orders nothing. Its yes, where one was typed, is never carried on (carriesYes).
-  if (!(cmd.readOnly || name === "check") || typed.rest.length || typed.flags.has(e.meant)) return null;
+  // Whoever asks for the end of a run gets no line to run, also where this command only reads.
+  if (cmd.ends || !(cmd.readOnly || name === "check") || typed.rest.length || typed.flags.has(e.meant)) return null;
   const words = typed.words.slice(cmd.words.length), flags: Record<string, string | true> = {}, place = cmd.params.find(p => p.positional);
   for (const [flag, value] of typed.flags) {
     if (flag !== e.typed) { flags[flag] = value; continue; }

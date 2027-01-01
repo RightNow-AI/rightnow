@@ -11,6 +11,7 @@ import { diskShort, diskShortSay, type DiskShort } from "./disk.ts";
 import { whenHere } from "./core/clock.ts";
 import { factsWords, halfNamed, sized, typedKind, type ListedGpu } from "./gpu-spelling.ts";
 import { countWords, insteadFor, insteadWords, readInstead } from "./offer.ts";
+import { readHardware, type HardwareRoom } from "./hardware-room.ts";
 import { GATED } from "./signature.ts";
 import { clauseOf, exactFact, exactStep, modelStep, type WhyExact } from "./why-exact.ts";
 
@@ -71,24 +72,24 @@ export function longGpuChoices(arg: string): { parts: string[]; names: string[] 
 export function candidatesOf(gpuArg: string, count: number | undefined): Candidate[] {
   const parts = gpuParts(gpuArg);
   if (parts.includes("")) throw usage("Empty GPU choice.", "Fill in the missing GPU type or remove the extra comma.");
-  if (parts.length > MAX_REQUEST_CHOICES) throw usage(`--gpu takes one to ${MAX_REQUEST_CHOICES} GPU types, comma separated, such as b200,h200.`);
+  if (parts.length > MAX_REQUEST_CHOICES) throw usage(`--gpu takes one to ${MAX_REQUEST_CHOICES} GPU types, comma separated.`, "Such as --gpu KIND,KIND --count 1. With a sign-in, rightnow catalog lists each kind.");
   if (count !== undefined && parts.some((x) => x.includes(":"))) {
-    throw usage("Give each count as --count or as kind:N in --gpu, not both.", "Such as --gpu b200,h200 --count 1, or --gpu b200:1,h200:2.");
+    throw usage("Give each count as --count or as kind:N in --gpu, not both.", "Such as --gpu KIND --count 1, or --gpu KIND:1.");
   }
   const half = parts.map((x) => x.split(":")[0]!).filter(halfNamed);
   if (half.length) throw unnamedGpu(half);
   const out: Candidate[] = [];
   for (const part of parts) {
     const fields = part.split(":");
-    if (fields.length > 2) throw usage("--gpu takes each GPU type as kind or kind:N, such as b200 or b200:2.");
+    if (fields.length > 2) throw usage("--gpu takes each GPU type as kind or kind:N, where N is its count.", "Such as --gpu KIND --count 1, or --gpu KIND:1.");
     const [kind, c] = fields;
     // A computer's own whole name for its GPU can be longer than any type. Nothing of it is dropped here: a word behind a number can be another card.
     if (kind && longLabel(kind)) throw usage("RightNow has a shorter name for that GPU, and --gpu takes that one.",
       "rightnow catalog lists each one. On the computer that has the GPU, --gpu here reads it by itself.");
-    if (!kind || !GPU_KIND.test(kind)) throw usage("--gpu takes GPU types as RightNow names them, such as b200, or b200:2 with its count.",
+    if (!kind || !GPU_KIND.test(kind)) throw usage("--gpu takes GPU types as RightNow names them, each alone or as kind:N with its count.",
       "Use a short name without spaces. With a sign-in, rightnow catalog lists each one. In PowerShell, quote a comma list.");
     const n = c === undefined ? count : COUNT_DIGITS.test(c) ? Number(c) : undefined;
-    if (c === undefined && count === undefined) throw usage("Each GPU type needs a count: --count N, or kind:N in --gpu.", "Such as --gpu b200,h200 --count 1, or --gpu b200:1,h200:2.");
+    if (c === undefined && count === undefined) throw usage("Each GPU type needs a count: --count N, or kind:N in --gpu.", "Such as --gpu KIND,KIND --count 1, or --gpu KIND:1,KIND:2.");
     if (n === undefined || !Number.isInteger(n) || n < 1 || n > MAX_GPUS) {
       throw usage(`The GPU count in ${c === undefined ? "--count" : "kind:N"} must be a whole number from 1 to ${MAX_GPUS}.`, RANGE_ONLY);
     }
@@ -96,6 +97,19 @@ export function candidatesOf(gpuArg: string, count: number | undefined): Candida
     out.push({ gpu_kind: kind, gpu_count: n });
   }
   return out;
+}
+
+declare const OWN_ROAD_LEFT_OUT: true | undefined;
+/** GPUs by their numbers, as rightnow connect takes them: "0", "0,1", "all". Any other word behind --gpus is a mistyped --gpu. */
+const GPU_NUMBERS = /^(?:all|\d{1,2}(?:,\d{1,2})*)$/;
+/** An option of another command, typed at an order, its check or its preparation: what does it here. */
+export function optionThere(command: string | undefined, name: string, value: unknown): string | undefined {
+  if (!["check", "optimize", "prepare"].includes(command ?? "")) return;
+  if (name === "gpus" && (value === true || GPU_NUMBERS.test(String(value).trim())))
+    return "Leave --gpus out. --gpu here reads this computer's GPUs, and --count says how many. Where they differ, it gives one line for each kind." + (typeof OWN_ROAD_LEFT_OUT === "undefined" ? " GPU numbers are for rightnow connect." : "");
+  if (name !== "dry-run") return;
+  return command === "optimize" ? "rightnow check takes --dry-run with the same settings. It sends nothing."
+    : command === "prepare" ? "prepare needs no --dry-run. It shows what it would send and asks first." : undefined;
 }
 
 /**
@@ -106,11 +120,13 @@ export function candidatesOf(gpuArg: string, count: number | undefined): Candida
 export function unnamedGpu(half: readonly string[], near: readonly ListedGpu[] = [], next?: Next[]): CliError {
   const said = [...new Set(half)].join(" and "), one = new Set(half).size === 1;
   const ask = `What is the whole name of ${one ? "your GPU" : "each GPU"}, as ${one ? "your" : "its"} computer shows it? I need the letters in front of ${said}, any letters or words behind it, and whether it is in a laptop. The same number can stand on different cards.`;
+  // One digit is hardly a part of a name: it is how their computer counts.
+  const here = half.every(name => /^\d$/.test(name)) ? `If ${said} ${one ? "is the number of a GPU on its computer" : "are numbers of GPUs on their computer"}, run the line there with --gpu here.` : "";
   const listed = near.length ? `RightNow's list has ${near.map(sized).join(", ")}.` : "";
   return Object.assign(new CliError("usage", `${said} ${one ? "is not the whole name of a GPU" : "are not whole names of GPUs"}. Nothing was sent.`, "usage",
-    `Ask the person error.data.ask word for word and wait. Never add the letters yourself.${listed && ` ${listed} Show them these names with the question. Another word in a name can be another card.`} Then run the same line with the whole name in quotes after --gpu. On the computer with the GPU, rightnow doctor --json reads the name and sends nothing: ask before you run it. Once signed in, --gpu here reads the card itself.`,
+    `${here ? `${here} Else ask` : "Ask"} the person error.data.ask word for word and wait. Never add the letters yourself.${listed && ` ${listed} Show them these names with the question. Another word in a name can be another card.`} Then run the same line with the whole name in quotes after --gpu. On the computer with the GPU, rightnow doctor --json reads the name and sends nothing: ask before you run it. Once signed in, --gpu here reads the card itself.`,
     { data: { sent: false, gpu_unnamed: half, ...(near.length && { gpu_near: near.map(g => g.kind) }), ask }, ...(next?.length && { next }) }),
-  { person: `Type the whole name in quotes after --gpu, as the computer shows it: the letters in front of the number and every word behind it.${listed && ` ${listed}`}\nOn the computer with the GPU, rightnow doctor reads the name.` });
+  { person: `${here && `${here}\n`}Type the whole name in quotes after --gpu, as the computer shows it: the letters in front of the number and every word behind it.${listed && ` ${listed}`}\nOn the computer with the GPU, rightnow doctor reads the name.` });
 }
 
 /** Beside a refused count or load: what this command can write is no word about what RightNow takes. */
@@ -221,7 +237,7 @@ export function yoursTodayOf(file: string, today: Candidate, engine: string | un
   // They are flags of their own, never the order's engine: the kit's engine is only the one the person names.
   if (engine === undefined || engineVersion === undefined || !ENGINE_VERSION.test(engineVersion)) {
     refuseLocalBench(file);
-    throw usage("--yours-today needs the engine it was measured on: --today-engine and --today-engine-version, as rightnow detect reads them.",
+    throw usage("--yours-today needs the engine it was measured on: --today-engine and --today-engine-version.",
       "Read both with rightnow detect --url ENGINE --json: data.engine and data.engine_version.");
   }
   const doc = comparisonFile(file);
@@ -345,6 +361,8 @@ export interface CandidateAnswer {
   places?: Place[];
   /** What RightNow says of the target that was asked, where it has something to say. */
   target_said?: TargetSaid;
+  /** The least time these GPUs allow this model, once RightNow says it. */
+  hardware?: HardwareRoom;
   /** For a not_yet candidate: RightNow's closed reason, as a word. */
   not_yet: string | null;
 }
@@ -407,7 +425,8 @@ export function readCandidates(v: unknown): CandidateAnswer[] | null {
     const count = typeof o.gpu_count === "number" && Number.isInteger(o.gpu_count) && o.gpu_count > 0 && o.gpu_count <= MAX_GPUS ? o.gpu_count : null;
     const notYet = typeof o.not_yet === "string" && WORD.test(o.not_yet) ? o.not_yet : null;
     const verdict = pick(f.verdict, FIT_VERDICTS), room = readRoom(o.room, verdict), places = readPlaces(o.places), target_said = readTargetSaid(o.target_said);
-    return { gpu_kind: kind, gpu_count: count, level: pick(o.level, LEVELS), fit: { verdict, why: f.why === undefined || f.why === null ? null : pick(f.why, FIT_WHY) }, ...(room ? { room } : {}), ...(places ? { places } : {}), ...(target_said && { target_said }), not_yet: notYet };
+    const hardware = kind && count && verdict !== "does_not_fit" ? readHardware(o.hardware, candidateWords([{ gpu_kind: kind, gpu_count: count }])) : null;
+    return { gpu_kind: kind, gpu_count: count, level: pick(o.level, LEVELS), fit: { verdict, why: f.why === undefined || f.why === null ? null : pick(f.why, FIT_WHY) }, ...(room ? { room } : {}), ...(places ? { places } : {}), ...(target_said && { target_said }), ...(hardware && { hardware }), not_yet: notYet };
   });
 }
 

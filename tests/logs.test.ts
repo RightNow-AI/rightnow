@@ -779,6 +779,7 @@ test("a person reads the run as its page shows it first, from one read of its de
       "  target         10 ms per token with 8 requests at once, met",
       "  at most        USD 175.50",
       "  held           USD 175.50",
+      "  To stop it, press Stop run on its page.",
       "  2 tries, 1 kept",
       "    try 1   kept, 20.00% faster than stock",
       "    try 2   not faster",
@@ -823,6 +824,7 @@ test("the log of a run on the person's own machine opens with where that machine
   for (const [order, said, not] of [
     [{ runs_on: "theirs", own_run: { state: "away" } }, /^  snapshot +Machine away$/m, /Getting a GPU|starting|This takes/],
     [{ runs_on: "theirs", own_run: { state: "working" } }, /^  snapshot +Your machine is loading the model\.$/m, /A machine is starting/],
+    [{ runs_on: "theirs", state: "waiting", own_run: { state: "idle", waits_for_place: true } }, /^  snapshot +Waiting for a place$/m, /Getting a GPU|Your machine is loading|for your machine|This takes/],
     [{ runs_on: "ours", own_run: { state: "away" } }, /^  snapshot +A machine is starting and loading the model\.$/m, /away|Your machine/],
   ] as const) {
     const api = eventsApi({ "": page([ev(1, { stage: "preparing", status: "started" })], { more_expected: false }) }, { id: RUN, live }, { id: RUN, state: "measuring", kit_state: "locked", result: null, ...order });

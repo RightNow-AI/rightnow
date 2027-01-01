@@ -11,7 +11,7 @@ import { DETACH_OUT, DETACH_RECORD, detachedAlive, gpuProgram, gpuStep, lockAt, 
 import { STEP_MARK, stepMark, StepProcesses } from "./started.ts";
 import type { Plain } from "./plain.ts";
 import { replaceKitFile } from "./record.ts";
-import { isOwnPython } from "../own/road.ts";
+import { isOwnPython, programOf } from "../own/road.ts";
 import { nameOf, systemWord } from "../own/able.ts";
 import { personalTerminal } from "../profiles/profiles.ts";
 import { confirmFiles, digest, layOut, namesHere, type Piece } from "./step-lay.ts";
@@ -586,8 +586,9 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
   const pending = plain || theirs ? name : "pending-" + name, file = join(at, pending);
   const discard = () => { for (const f of [file, file + ".part"]) rmSync(f, { force: true }); };
   const itsLog = theirs ? "" : `Its log: ${log}.`;
-  const python = o.python ?? pythonOf(env);
-  if (!python) throw noPython(kit);
+  const python = o.python ?? kitPython(kit, env);
+  if (!python) throw noPython(kit, env);
+  holdPython(kit, env);
   return lockAt(join(work, LOCK), () => gpuStep(async () => {
     if (io.signal?.aborted) throw cancelled();
     // One that was ended by force could not take its own away.
@@ -759,16 +760,27 @@ export function packageLines(kit: StepKit, env: Env): { say: string; maybe: stri
     : { say: "These lines add the packages in an environment of their own, which sees the framework you have and leaves your Python as it is:", maybe: "Only if packages are missing here, these lines add them in an environment\nof their own, which leaves your Python as it is:", then: `${NO_ENSUREPIP}\n${frameToo(kit.step)}`,
       lines: inNewEnv(env, install) };
 }
+/** The Python that this kit's check runs in: the shell's, unless the copy of a program names its own (own/program-kit.ts). */
+export function kitPython(kit: StepKit, env: Env): string | null {
+  const its = programOf(kit)?.itsPython(kit, env);
+  return its === undefined ? pythonOf(env) : its;
+}
+/** Before that Python is started: as root only one that nobody else can change. */
+export function holdPython(kit: StepKit, env: Env): void {
+  const open = programOf(kit)?.pythonOpen(kit, env);
+  if (open) throw open;
+}
 /** What to do where one of them is not in the Python that was found. */
 export function withRuntime(kit: StepKit, env: Env = process.env): string {
   // Its papers name no package: what the program needs, the person's own Python has.
-  if (kit.step.model.theirs !== undefined) return "Activate the Python environment that your program runs in, then run the same check again.";
+  const program = programOf(kit);
+  if (program) return program.withPython(kit, env);
   const p = packageLines(kit, env);
   return p === null ? `Activate the Python environment that has ${neededWords(kit)}, then run the same check again.`
     : `The kit needs ${neededWords(kit)}. ${p.say}\n${p.lines.map(l => `  ${l}`).join("\n")}\nThen run the same check again in that shell. ${p.then}`;
 }
 
-export const noPython = (kit: StepKit): CliError => new CliError("kit_step_failed", "No Python was found on this machine's PATH, so the kit's check was not started.", "machine", `Nothing ran. ${withRuntime(kit)}`);
+export const noPython = (kit: StepKit, env: Env = process.env): CliError => new CliError("kit_step_failed", `${programOf(kit)?.itsPython(kit, env) === null ? "The Python that the copy of your program was made with is not there any more" : "No Python was found on this machine's PATH"}, so the kit's check was not started.`, "machine", `Nothing ran. ${withRuntime(kit, env)}`);
 
 /** Whether the last whole test left an answer. */
 export const wholeKept = (work: string): boolean => existsSync(keptPath(work, RESULT));

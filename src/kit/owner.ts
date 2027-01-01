@@ -1,5 +1,6 @@
 import { lstatSync, readlinkSync, type Stats } from "node:fs";
 import { dirname } from "node:path";
+import { containerFacts } from "../core/container.ts";
 import { CliError } from "../core/errors.ts";
 import { hasAccessList, othersInGroup } from "./own-group.ts";
 
@@ -27,6 +28,8 @@ export interface Owner {
   /** Is another account in this group, and does the folder have an access list (own-group.ts)? Left out: this machine cannot say. */
   othersInGroup?: (gid: number) => boolean | null;
   hasAccessList?: (path: string) => boolean | null;
+  /** Does this process run inside a container? Left out: nobody looked. */
+  inContainer?: () => boolean;
 }
 
 const posix = process.platform !== "win32";
@@ -40,6 +43,7 @@ export const SELF: Owner = {
   lstat: (path) => lstatSync(path),
   othersInGroup: (gid) => (uid === null ? null : othersInGroup(gid, uid)),
   hasAccessList,
+  inContainer: () => containerFacts(),
 };
 
 /**
@@ -165,14 +169,18 @@ export function workUnsafe(work: string): CliError {
   );
 }
 
-/** `what` is the one thing in the kit folder that is not this user's alone, by its name, and `file` its place there. Without them, it is the folder itself. */
-export function kitFolderUnsafe(what?: string, file?: string): CliError {
+/** Root inside a container, on a folder that another user alone owns: that user's folder was mounted, and a container that runs as its owner may read and check it. */
+export const asOwner = (top: Entry, owner: Owner): string | null => owner.uid === 0 && top.uid !== 0 && (top.mode & 0o022) === 0 && owner.inContainer?.() === true
+  ? `This container runs as root, and the folder is another user's. Start the container as that user, with Docker by adding --user ${top.uid}:${top.gid} to docker run. Then run this again.` : null;
+
+/** `what` is the one thing in the kit folder that is not this user's alone, by its name, and `file` its place there. Without them, it is the folder itself, and `way` may say how its owner opens it. */
+export function kitFolderUnsafe(what?: string, file?: string, way?: string | null): CliError {
   return new CliError(
     "kit_folder_unsafe",
     what ? `In the kit folder, ${what} belongs to another user or other users can change it, so nothing was run.`
       : "The kit folder belongs to another user or other users can change it, so nothing was run.",
     "refused",
-    "Pull the kit again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send` into a folder only you can write to.",
+    way ?? "Pull the kit again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send` into a folder only you can write to.",
     file === undefined ? undefined : { data: { reason: "files_differ", differ: [{ file, what: "not_yours_alone" }] } },
   );
 }

@@ -77,8 +77,8 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
     },
   },
   prepare: {
-    says: `Prepare Start without ordering or paying. Each approval command waits for a person's yes.\nOnly the workspace owner authorizes, agrees, presses Start and pays.\nThe check sends your model ID and settings, for an unlisted GPU also its ${UNLISTED}.\nUse your GPUs by default. Use --revision for a full commit. Pair --target-ms with --at-load for concurrent requests.\nFor a recorded call use rightnow check.`,
-    agent: `Prepare Start without ordering or paying. Follow next. Use data.resume after their step. A line in data.if_yes waits for the person's yes. Only the workspace owner authorizes, agrees, presses Start and pays. The check sends the model ID and settings, for an unlisted GPU also its ${UNLISTED}. For a recorded call use rightnow check.`,
+    says: `Prepare Start without ordering or paying. Each approval command waits for a person's yes.\nOnly a workspace owner authorizes. Only the owner who pays agrees and presses Start.\nThe check sends your model ID and settings, for an unlisted GPU also its ${UNLISTED}.\nUse your GPUs by default. Use --revision for a full commit. Pair --target-ms with --at-load for concurrent requests.\nFor a recorded call use rightnow check.`,
+    agent: `Prepare Start without ordering or paying. Follow next. Use data.resume after their step. A line in data.if_yes waits for the person's yes. Only a workspace owner authorizes. Only the owner who pays agrees and presses Start. The check sends the model ID and settings, for an unlisted GPU also its ${UNLISTED}. For a recorded call use rightnow check.`,
     asked: ASKED,
     options: {
       gpu: HERE, count: "Defaults to one for a named type.", own: "Your GPUs for production (default).", ours: OURS_HELP, personal: "For personal use.",
@@ -97,8 +97,8 @@ export const SHORT_HELP: Readonly<Record<string, ShortHelp>> = {
     },
   },
   optimize: {
-    says: `Prepare a run.\nStart with rightnow check. It shows At most and creates no order. It sends your model ID and settings, for an unlisted GPU also its ${UNLISTED}.\nUse its next line once, with every flag. Adding --wait yourself can submit a request.\nOnly the workspace owner presses Start and pays.`,
-    agent: `Start with rightnow prepare. Ask first. rightnow check shows At most, creates no order. It sends model ID and settings, for an unlisted GPU its ${UNLISTED}. Use its next line once, unchanged. Adding --wait yourself can submit a request. Only the workspace owner presses Start and pays.`,
+    says: `Prepare a run.\nStart with rightnow check. It shows At most and creates no order. It sends your model ID and settings, for an unlisted GPU also its ${UNLISTED}.\nUse its next line once, with every flag. Adding --wait yourself can submit a request.\nOnly the owner who pays presses Start.`,
+    agent: `Start with rightnow prepare. Ask first. rightnow check shows At most, creates no order. It sends model ID and settings, for an unlisted GPU its ${UNLISTED}. Use its next line once, unchanged. Adding --wait yourself can submit a request. Only the owner who pays presses Start.`,
     asked: ASKED,
     options: { gpu: "Type, or here.", own: "Your GPUs for production (default).", ours: OURS_HELP, personal: "For personal use.", "yours-today": YOURS_TODAY, "body-sha256": "Approved preview." },
     page: { own: "", ours: OURS_HELP, personal: "", "yours-today": "", "no-lend": "Show Start without lending this computer." },

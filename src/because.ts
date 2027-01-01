@@ -7,7 +7,7 @@
  * can open or add a line without a release of this command, and no list of models stands in it.
  */
 import { modelStep } from "./why-exact.ts";
-import { privateStep } from "./their-files.ts";
+import { gatedStep, privateStep } from "./their-files.ts";
 import { OLD_GPU } from "./core/codes.ts";
 import { checkWhere, hereLine } from "./own/able.ts";
 import { type No, noSays, readFace, updateFirst, updateLine } from "./one-face.ts";
@@ -53,7 +53,7 @@ const SAYS = {
   pickle: "The model's weights are in the older .bin form, which can run code when it is opened. RightNow reads safetensors. Name a model that has them.",
   own_code: ["This model brings a program of its own, and RightNow runs no model's own program.", "Check a version of it in the Hugging Face library's own form."],
   private: ["This model is private.", () => privateStep()],
-  gated: "This model asks for an approval on its own page, and RightNow cannot bring yours yet. Check one that is open to everybody.",
+  gated: () => gatedStep() ? `This model asks for an approval on its own page. ${gatedStep()}` : "This model asks for an approval on its own page, and RightNow cannot bring yours yet. Check one that is open to everybody.",
   fewer_bits: "This model's weights are already kept in fewer bits. Name the original model.",
   // What this very model is, never a list of kinds: RightNow decides which model a line is true of.
   written_text: ["RightNow is still checking the kits of models like this one.", "If you serve this model already, rightnow bench measures its speed."],
@@ -120,12 +120,17 @@ export function withCheck(because: Because, tooSmall = false): Because {
 /** The same for a coding agent, which has to say it to its person. A reason that ends with a line to run ends there: the next sentence never reads as a part of it. */
 export const becauseStep = (because: Because): string => `Tell the person why nothing starts: ${because.says}${/[.?!]$/.test(because.says) ? "" : "\n"}`;
 
+/** The name is a stranger's word about another model, so it never takes the place of the checked one by itself. */
+const ORIGINAL_STEP = "The page of the checked model names it in data.original. It is another model: its answers can differ, and training that came after it is not in it. Tell the person the name and ask. Only with their yes run data.if_yes.";
+
 /** Only a local step selects an action. A check uses the original arguments without an earlier yes. */
 export function noAction(no: No, options: {
   record?: { next: Next; step: string };
   /** A change of place always gets a fresh local preview. */
   check?: (previewOwn: boolean) => Next;
   change?: Next;
+  /** A fresh local preview of another model, without what was said of the checked one alone. */
+  original?: (model: string) => Next;
 } = {}): { next?: Next[]; ifYes?: Next; resume?: Next; next_step: string } {
   const update = updateFirst(no);
   if (update) {
@@ -138,6 +143,9 @@ export function noAction(no: No, options: {
   const actions = new Set([no, ...(no.also ?? [])].map(f => f.step));
   if (actions.has("other_place") && options.check) {
     return { ifYes: options.check(true), next_step: `${noSays(no)} Ask whether they want to check on their own GPUs. Only with their yes run data.if_yes for a fresh preview. Show it and ask before sending the check.` };
+  }
+  if (no.original && options.original) {
+    return { ifYes: options.original(no.original), next_step: `${noSays(no)} ${ORIGINAL_STEP}` };
   }
   for (const step of actions) {
     if (step === "record" && options.record) {

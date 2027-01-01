@@ -32,7 +32,10 @@ export const hfSeen: typeof hfHere = async o => isSystemProgram(o.python, { env:
 const hfLineOf = (python: string): string => commandLine([python, "-I", "-m", "huggingface_hub.cli.hf"]);
 
 /** Where the hf command comes from, for a computer that has none yet. */
-export const HF_FROM = `If hf is not here yet: ${process.platform === "win32" ? "py" : "python3"} -m pip install huggingface_hub`;
+const PIP = `${process.platform === "win32" ? "py" : "python3"} -m pip install`;
+export const HF_FROM = `If hf is not here yet: ${PIP} huggingface_hub`;
+/** For one that is here and too old. */
+export const HF_UPDATE = `Update Hugging Face's tool: ${PIP} -U huggingface_hub`;
 
 /** How a line starts Hugging Face's command, and the one sentence that stands beside it where nobody knows that it is there. */
 export interface HfStart { start: string; help: string | null }

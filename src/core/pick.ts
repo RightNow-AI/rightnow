@@ -29,8 +29,10 @@ export interface PickList {
   open?: true;
   /** The lines right above the title, always as many while the list stands. `ends`: it is over, and what comes back now stays on the screen. */
   above?: (ends: boolean) => readonly string[];
-  /** Once it is over, however it ends, the lines above are drawn again. */
-  late?: Promise<unknown>;
+  /** Once each of these is over, however it ends, the lines above are drawn again. */
+  late?: Promise<unknown> | readonly Promise<unknown>[];
+  /** The entries as they are by then, where what came late changes them. Whoever gives this goes by the same ones from that moment on. The entry with the sign keeps it. */
+  renewed?: () => readonly Entry[];
   signal?: AbortSignal | undefined;
   env?: Record<string, string | undefined>; input?: NodeJS.ReadableStream; term?: LiveTerminal;
   /** Where the keys wait for the screen (afterQuestion): a question that is shown again is waited for again. */
@@ -58,14 +60,16 @@ export const lineFor = (argv: readonly string[]): string => commandLine([typedBi
  * still asks its own question after it.
  *
  * Beside each entry stands the line that does the same, so whoever types no keys here has those lines before the first key is
- * read. No entry changes its place while the list stands. Only the lines above it change, for what is known later.
+ * read. No entry changes its place while the list stands, except where `renewed` says so. Else only the lines above it change, for what is known later.
  */
 export async function pick(io: Io, o: PickList): Promise<Picked> {
   const env = o.env ?? process.env, term = o.term ?? STDERR, input: NodeJS.ReadableStream = o.input ?? process.stdin, on = colourOn(io.tty?.err === true, env);
   const width = (): number => term.columns() || Infinity, above = o.above ?? (() => []), say = (...lines: string[]): void => { if (lines.length > 0) io.err(lines.join("\n") + "\n"); };
-  const rows = o.entries.map(e => ({ label: e.label, line: e.part ?? (e.argv ? lineFor(e.argv) : "") }));
+  const rowsOf = (entries: readonly Entry[]) => entries.map(e => ({ label: e.label, line: e.part ?? (e.argv ? lineFor(e.argv) : "") }));
+  let rows = rowsOf(o.entries);
   const note = o.note ? [o.note] : [], title = [boldLine(o.title, on), ...note];
-  const column = Math.max(0, ...rows.map(r => (r.line ? r.label.length : 0))) + 2, many = rows.length > NUMBERED;
+  const columnOf = (): number => Math.max(0, ...rows.map(r => (r.line ? r.label.length : 0))) + 2, many = rows.length > NUMBERED;
+  let column = columnOf();
   // A line stands beside its entry only where it fits whole. Half of a line to type is another line, so a longer one gets a row of its own.
   type Row = (typeof rows)[number];
   const beside = (r: Row): boolean => r.line === "" || 2 + column + Bun.stringWidth(r.line) < width();
@@ -150,7 +154,18 @@ export async function pick(io: Io, o: PickList): Promise<Picked> {
   rl.on("SIGTSTP", () => { keys(false); term.write("\n"); process.kill(process.pid, "SIGTSTP"); drawn = []; keys(true); draw(); });
   process.once("exit", erase);
   draw();
-  void o.late?.then(draw, draw);
+  const came = (): void => {
+    if (!over && o.renewed) {
+      const chosen = rows[open()[at]!]?.label, before = new Set(rows.map(r => r.line));
+      rows = rowsOf(o.renewed());
+      column = columnOf();
+      at = Math.max(o.open ? -1 : 0, open().findIndex(i => rows[i]!.label === chosen));
+      const long = rows.filter(r => !beside(r) && !before.has(r.line));
+      if (long.length > 0) { erase(); say("", ...long.flatMap(r => whole(r)), ""); }
+    }
+    draw();
+  };
+  for (const one of o.late instanceof Promise ? [o.late] : o.late ?? []) void one.then(came, came);
   try {
     const p = await picked.promise;
     erase();

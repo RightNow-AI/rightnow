@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { FULL, mayHaveReached, repeatKey, startStop, utcTime } from "./api/client.ts";
+import { FULL, mayHaveReached, repeatKey, utcTime } from "./api/client.ts";
 import { authed, current, isKitKey, type Session } from "./auth/session.ts";
 import type { Command } from "./commands.ts";
 import { bool, only, str, type Parsed } from "./core/args.ts";
@@ -17,6 +17,7 @@ import { readStartsNow, startsNowSay } from "./open-cards.ts";
 import { ownRoadHere } from "./place.ts";
 import { personHere } from "./profiles/profiles.ts";
 import { modelWorkspace, sendUnlessStopped, untilUtc } from "./remote.ts";
+import { opensNow, readShopNow, shutNow, TAKEN } from "./shop-now.ts";
 
 /**
  * The line for a free place, for whoever finds every place for a run on their own GPUs taken. RightNow keeps the line and
@@ -59,7 +60,6 @@ const readOrStop = (v: unknown): PlaceLine => {
     { person: `Update it with its installer, then look again:\n  ${ownLine("place")}` });
 };
 
-const TAKEN = { full: "Every place is taken.", day_full: "Today's number of runs is used up." } as const;
 const SHUT = `${ERRORS.shop_closed.meaning} ${ERRORS.shop_closed.say}`;
 const taken = (l: PlaceLine): l is PlaceLine & { place: "full" | "day_full" } => l.place === "full" || l.place === "day_full";
 /** The hour that RightNow named, while it is still to come. Beside a wish that waits it would read as their turn, so it is not said there. */
@@ -96,17 +96,14 @@ async function shopInstead(e: unknown, session: Session, io: Io, change?: "open"
   if (!(e instanceof CliError && e.code === "not_available_yet" && "placeMissing" in e && e.placeMissing)) throw e;
   const shop = await lookList(session.base, io.signal);
   if (!shop) throw e;
-  const today = readStartsNow(shop), stop = shop.start_open === false ? startStop(shop.start_stop, shop) : undefined;
-  const full = stop && FULL.has(stop.start_stop) ? stop : undefined;
-  const hour = full?.retry_at && Date.parse(full.retry_at) > Date.now() ? full.retry_at : undefined;
-  const fact = stop?.start_stop === "shop_closed" ? SHUT : full ? full.start_stop_why === "new_today" ? "Today's runs are taken."
-    : full.start_stop === "engine_full_today" ? TAKEN.day_full : TAKEN.full
-    : shop.start_open === false ? "New runs are paused right now."
-    : today.starts_today_gpus?.theirs.length === 0 ? "RightNow lists no GPUs for runs on your own computer today."
-    : startsNowSay(today, true) ?? (shop.start_open === true ? "RightNow is open for new runs today." : "Today's list does not say whether a place is free.");
+  const today = readStartsNow(shop), word = readShopNow(shop), shut = shutNow(word), hour = shut?.hour;
+  const use = shut || today.starts_today_gpus?.theirs.length === 0 ? null : startsNowSay(today, true, word);
+  const fact = shut ? shut.closed ? SHUT : shut.fact
+    : today.starts_today_gpus?.theirs.length === 0 ? "No new run starts on a GPU of your own right now."
+    : use ?? (opensNow(word) ? "RightNow is open for new runs today." : "Today's list does not say whether a place is free.");
   const gpu = ownRoadHere() ? "here" : "KIND", line = ownLine("check", "ORG/NAME", "--gpu", gpu);
   const say = [change === "open" ? "RightNow could not take your request for a notice." : change === "end" ? "RightNow could not confirm that you left the queue." : "",
-    fact, hour && `Try again from ${whenHere(hour)}.`, "Check your model on that computer to see whether a place is free."].filter(Boolean).join(" ");
+    fact, hour && `Try again from ${whenHere(hour)}.`, use && !opensNow(word) ? "" : "Check your model on that computer to see whether a place is free."].filter(Boolean).join(" ");
   return { command: "place", data: { can_wish: false, ...(hour && { opens_at: hour }), say,
     next_step: `Tell the person data.say word for word. Ask before checking their model on their own computer with rightnow check and --gpu ${gpu}. No place is reserved.` },
     text: `${fitHint(say, 78)}\nNext: ${line}` };

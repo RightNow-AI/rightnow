@@ -1,2 +1,7 @@
+# Supply chain: no package version younger than seven days is chosen (in seconds). It counts when bun chooses a version;
+# an install from bun.lock (--frozen-lockfile, in every workflow) is unchanged.
+[install]
+minimumReleaseAge = 604800
+
 [test]
 preload = ["./tests/setup-env.ts"]

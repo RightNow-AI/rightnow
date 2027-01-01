@@ -88,7 +88,7 @@ export function toCredentials(base: string, body: unknown, now = Date.now()): Cr
     access_token: a.access_token as string,
     refresh_token: a.refresh_token as string,
     expires_utc: new Date(now + (a.expires_in as number) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
-    workspace: { id: ws.id as string, name: clean(ws.name as string) },
+    workspace: { id: ws.id as string, name: clean(ws.name as string), ...(a.role === "admin" && { role: "admin" as const }) },
   };
 }
 
@@ -517,6 +517,14 @@ export function endedSignIn(code: "access_denied" | "code_expired", message: str
   return Object.assign(new CliError("code_expired", message, "auth", hint, { next: [retry], human: signInStep(retry) }),
     { person: `To start a new sign-in, run\n${line}` });
 }
+
+/**
+ * A page opened by somebody who may not approve it: the page's no comes back at once, and it says who can. No code is
+ * handed on and nobody is asked to forward a link: an owner signs in, in this computer's own browser.
+ */
+export const ownerNeeded = (retry: Next): CliError =>
+  Object.assign(endedSignIn("access_denied", "The account in the browser cannot approve this sign-in. An owner of the workspace can.", retry),
+    { person: `Sign in there as an owner, then run\n${humanLoginLine(retry)}` });
 
 /**
  * Save a pair the server has just issued (a code redeemed, a refresh, a browser exchange). `handle` is what it was

@@ -25,7 +25,7 @@ export const refOf = (sent: string): string => sent.slice(0, 32);
 export function sentOf(typed: string | undefined, several: boolean): string | undefined {
   if (typed === undefined) return;
   if (!SENDS.open) throw new CliError("brief_refused", "This version of rightnow does not take your server's numbers into a check yet.", "refused",
-    "Leave out --brief. The run starts without them. Nothing was sent.", { data: { reason: "not_open", sent: false } });
+    WHOLE.test(typed) ? "Leave out --brief. The run starts without them. Nothing was sent." : "To fill this check from a file of rightnow brief, use --from-brief FILE. The file stays here. Nothing was sent.", { data: { reason: "not_open", sent: false } });
   if (!WHOLE.test(typed)) throw usage("--brief takes data.brief of rightnow brief --send, unchanged.", "It is no file. Nothing was sent.");
   if (several) throw usage("--brief goes with one model.", "Nothing was sent.");
   return typed;

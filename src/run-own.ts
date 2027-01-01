@@ -8,6 +8,7 @@ import { utcWords } from "./one-job.ts";
 import { ownLine } from "./own/road.ts";
 import { AGENT_ENDS, endOnPage, SAME, type EndWords } from "./run-agent.ts";
 import { FAILED_END_REASONS, LIVE_NO_GAIN_WHY } from "./run-live.ts";
+import { PLACE_SAYS } from "./run-said.ts";
 import { missingLine, OWN_NO_RESULT, OWN_NO_RESULT_SAID, readEndMissing, readMissing, type EndMissing } from "./run-look.ts";
 
 /**
@@ -30,6 +31,8 @@ export interface OwnRun {
   returns_by_utc?: string;
   /** Paid, but the computer has not taken the run. Only the server can set this deadline. */
   recover_until_utc?: string;
+  /** Beside idle or waiting, before the run began: that computer is ready and every place at RightNow is taken. The run begins by itself, and nobody there has anything to do. */
+  waits_for_place?: true;
   /** Beside away: that machine let go of the run because the model was not there. The same run goes on if the model comes within its hour. */
   away_why?: "model_never_came";
   /** While it rests: until then, or until somebody there says so. And by when it has to go on. */
@@ -87,18 +90,22 @@ export function readOwnRun(b: Record<string, unknown>, orderState: string, held 
     ? readMissing(row.missing) : undefined;
   return { state: said, ...(missing && { missing }), ...Object.fromEntries(times.flatMap(key => (time(row[key]) === null ? [] : [[key, row[key]]]))),
     ...(recover?.length === 20 && { recover_until_utc: recover }),
+    // Before its very first place the computer has not taken the run yet. A file that is missing there, or an hour to come back in, stands first.
+    ...((said === "idle" || said === "waiting") && !held && !missing && !recover && orderState === "waiting" && row.waits_for_place === true && { waits_for_place: true as const }),
     ...(said === "away" && row.away_why === "model_never_came" && { away_why: "model_never_came" as const }),
     ...(said === "resting" && typeof row.take_runner === "string" && RUNNER.test(row.take_runner) && { take_runner: row.take_runner }),
     ...(isRow(hours) && clock(hours.from) && clock(hours.to) && (hours.weekend === "same" || hours.weekend === "all") && { hours: { from: hours.from, to: hours.to, weekend: hours.weekend } }) };
 }
 
 const STATE_WORDS: Partial<Record<OwnRun["state"], string>> = { waiting: "waiting for your machine", resting: "resting", away: "machine away" };
+/** It waits for RightNow and not for anybody's machine. */
+const PLACE_WORD = "waiting for a place";
 /** Every word that stands there, for a list that is asked for one of them. */
-export const OWN_STATE_WORDS: readonly string[] = Object.values(STATE_WORDS);
+export const OWN_STATE_WORDS: readonly string[] = [...Object.values(STATE_WORDS), PLACE_WORD];
 /** What stands in place of the order's own state while no work goes on, else null. */
-export const ownStateWord = (own: OwnRun | undefined): string | null => (own ? own.settling ? "stopped" : STATE_WORDS[own.state] ?? null : null);
+export const ownStateWord = (own: OwnRun | undefined): string | null => (own ? own.settling ? "stopped" : own.waits_for_place ? PLACE_WORD : STATE_WORDS[own.state] ?? null : null);
 /** What a wait and a watch count as a move of the machine: work and the pauses between two tests are one, and so is every time it was heard. */
-export const ownMove = (own: OwnRun | undefined): string | null => (ownStateWord(own) === null && !own?.missing ? null : [own!.state, own!.rests_until_utc, own!.take_runner, ...(own!.away_why ? [own!.away_why] : []),
+export const ownMove = (own: OwnRun | undefined): string | null => (ownStateWord(own) === null && !own?.missing ? null : [own!.waits_for_place ? "place" : own!.state, own!.rests_until_utc, own!.take_runner, ...(own!.away_why ? [own!.away_why] : []),
   ...(own?.missing ? [own.missing.file, own.missing.count] : []),
   ...(own?.recover_until_utc ? [own.recover_until_utc, Date.now() >= Date.parse(own.recover_until_utc)] : [])].join(" "));
 
@@ -130,6 +137,7 @@ export function ownRunSay(own: OwnRun | undefined, stopping: boolean, here = fal
   const hours = own?.hours ? [`It works from ${own.hours.from} to ${own.hours.to}${own.hours.weekend === "all" ? " and all weekend" : ""}, by its own clock.`] : [];
   if (own?.settling) return ["It was stopped on your machine, and nothing runs any more.", "Its bill comes in a few minutes. Then the amounts stand here."];
   if (!stopping && own?.state === "waiting" && own.recover_until_utc) return recoverySay(own.recover_until_utc, hour, Date.now(), here ? null : undefined);
+  if (own?.waits_for_place) return stopping ? [] : [PLACE_SAYS, here ? "Leave this window open." : "Leave that computer on, and its window open if one lends it.", "Your payment stays held until then."];
   if (own?.state === "waiting") return stopping ? [] : ["Your machine takes the run once the model is on it and its GPU is free.",
     ...(here || !open ? [`Keep ${here ? "this" : "its"} window open: it says what is missing.`] : ["Keep that machine on, and its window open if one lends it.", `That window, or ${line} --status there, says what is missing.`]), ...hours];
   if (own?.state === "away") return stopping

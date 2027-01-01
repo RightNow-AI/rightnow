@@ -140,7 +140,8 @@ describe("rightnow bench", () => {
     expect(text[4]).toMatch(/^errors +0 +0$/);
     expect(text[10]).toMatch(/^completion ms +[0-9]+ +[0-9]+$/);
     expect(text[11]).toMatch(/^completion p90 ms +[0-9]+ +[0-9]+$/);
-    expect(text[12]).toContain("first text received");
+    expect(text[12]).toMatch(/^piece gap ms +[0-9.]+ +[0-9.]+$/);
+    expect(text.find(l => l.includes("first text received"))).toBeDefined();
     expect(text).toContain("Use the Hugging Face ID for ORG/NAME. The served name can be an alias.");
     expect(text.at(-1)).not.toContain("served/model");
     expect(text.at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD");

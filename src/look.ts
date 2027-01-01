@@ -13,7 +13,7 @@ import { goalSays, type AnswersWith } from "./goal-words.ts";
 import { rememberList, seenList } from "./known-words.ts";
 import { BY_KIND, INSTEAD_STEP, insteadAgain, insteadFor, insteadWords, offerOf, openWords, ownCountWords, stopToday } from "./offer.ts";
 import { sizesTaken } from "./own-sizes.ts";
-import { callsOf, holdSizes, type Size } from "./sizes.ts";
+import { callsOf, holdSizes, parseSizes, sizesList, type Size } from "./sizes.ts";
 import { lendsOne, ownRoadHere, saysSpot, theirRows } from "./place.ts";
 import { kitPayment, usd } from "./core/money.ts";
 import { kitLengths, lentNeeds, ownTakes, readCardHours, readReads } from "./core/own-takes.ts";
@@ -25,8 +25,10 @@ import { GATED, licenceNoteSay, readLicenceNote, readSignature, signatureLines, 
 import { asNamed, clauseOf, exactFact, exactStep, modelStep, orPrivate, whyExact } from "./why-exact.ts";
 import { YES_COVERS_SIGN_IN } from "./ask-first.ts";
 import { becauseStep, noAction, onlyPage, readBecause, withCheck, withPage } from "./because.ts";
-import { needsRecord, noData, noSays, readNo } from "./one-face.ts";
+import { needsRecord, noData, noSays, notItself, readNo } from "./one-face.ts";
 import { noteNewest } from "./newer.ts";
+import { levelName, levelOf } from "./level.ts";
+import { heardList } from "./own/road.ts";
 import { ifPrivate, privateStep } from "./their-files.ts";
 
 /**
@@ -80,7 +82,9 @@ export async function look(base: string, body: LookBody, signal?: AbortSignal, o
 export async function lookList(base: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
   const r = await call<Record<string, unknown>>(base, { method: "GET", path: "/look", signal, retry: false, timeoutMs: 10_000, pass: [400, 401, 403, 404, 405, 410] })
     .catch((e: unknown) => { if (signal?.aborted || (e instanceof CliError && e.exit === "network" && e.data?.cause !== "proxy")) throw e; return null; });
-  return r?.status === 200 && Array.isArray(r.body?.gpus) ? r.body : null;
+  const list = r?.status === 200 && Array.isArray(r.body?.gpus) ? r.body : null;
+  if (list) heardList(list);
+  return list;
 }
 
 /** What was typed beyond the model and its GPUs, by the name of its flag. */
@@ -90,6 +94,9 @@ const IN_LIST = ["focus", "at-load", "usual-load", "answers", "preference", "siz
 /** The model's answer is there by then: the list is waited for this much longer and no more. */
 const LATE_MS = 1_000;
 
+/** Whether RightNow's answer says that it could not read the model: one that is private or behind a signature, or a name that nobody finds. */
+export const modelUnread = (raw: Readonly<Record<string, unknown>>): boolean =>
+  [raw.why, raw.why_exact, raw.not_yet, (raw.because as { line?: unknown } | null | undefined)?.line].some(word => typeof word === "string" && ["private_model", "private_or_missing", "model_not_found", "internal", "private", "not_found"].includes(word));
 /**
  * The same list beside the question about the model, in the same moment, so nobody waits for one after the other. Asked only
  * where the person named something that it answers. One that was read a short while ago is not asked for again. A list that
@@ -219,9 +226,16 @@ export function notLooked(answer: Result, flags: Flags, goals?: readonly Goal[],
   const left = Object.fromEntries(Object.entries(flags).filter((e): e is [string, string] => e[1] !== undefined && !(e[0] === "own" && theirs) && !heard?.heard.some(h => h.flag === e[0]))), open = Object.keys(left).length > 0;
   if (!open && !heard) return answer;
   const held = { ...data, ...(open && { not_looked_at: left }), ...(heard && { list_says: heard.heard }) };
-  if (data.places === undefined || answer.exit !== undefined) return { ...answer, data: held };
+  if (data.places === undefined || answer.exit !== undefined) {
+    // Nothing starts, and no goal or size changes that. What they typed is said again, so nobody wonders whether it was read.
+    const sizes = flags.sizes && !/\bsizes\b/.test(answer.text ?? "") ? parseSizes(flags.sizes) : null, asked = [...(goals ?? []).map(goalWords), ...(sizes ? [sizesList(sizes)] : [])];
+    if (!asked.length || !answer.text) return { ...answer, data: held };
+    const said = `You asked for this: ${joined(asked, "and")}. The answer is the same without it.`, all = answer.text.split("\n"), end = all.findIndex(line => line.startsWith("Next: "));
+    all.splice(end < 0 ? all.length : end, 0, fitHint(said, 78));
+    return { ...answer, data: { ...held, next_step: [data.next_step, `Tell the person this too: ${said}`].filter(Boolean).join(" ") }, text: all.join("\n") };
+  }
   const at = flags["at-load"], says = [...(left.focus ? goals ?? [] : []).map(goalWords), left["target-ms"] && `${left["target-ms"]} ms per token${at ? ` at ${at} at once` : ""}`,
-    left.preference && `the preference ${left.preference}`, left.sizes && "the sizes your code sends", left["shared-card"] && "whether other programs share the card", left["half-precision"] && "how your program loads the model", left.answers && `the rule ${left.answers} for the answers`, left.own && "that the run is on the GPUs of your own company", left["usual-load"] && loadWords(Number(left["usual-load"]), noText)].filter(Boolean).join(", ");
+    left.preference && `the preference ${left.preference}`, left.sizes && "the sizes your code sends", left["shared-card"] && "whether other programs share the card", left["half-precision"] && "how your program loads the model", left.answers && `the rule ${left.answers} for the answers`, levelOf(left.level) && `the level ${levelName(levelOf(left.level)!)}`, left.own && "that the run is on the GPUs of your own company", left["usual-load"] && loadWords(Number(left["usual-load"]), noText)].filter(Boolean).join(", ");
   const engine = left.engine ? NO_OWN_ENGINE : null, fact = says ? `Not in this answer: ${says}. RightNow looks at that after a sign-in${left.focus && goals?.length ? ", and says there which goals a run takes today" : ""}.` : null, lines = answer.text!.split("\n");
   return { ...answer, data: { ...held, next_step: [heard && `What they named, by RightNow's public list. Tell the person this first: ${heard.says}`, engine && `${engine} Tell the person.`, fact && `${fact} Tell the person.`, String(data.next_step) + leaveOut(heard?.heard ?? [], flags)].filter(Boolean).join(" ") },
     text: [...lines.slice(0, -1), ...[heard?.says, engine, fact].flatMap(s => (s ? [fitHint(s, 78)] : [])), lines.at(-1)].join("\n") };
@@ -286,7 +300,7 @@ export function lookResult(raw: Record<string, unknown>, asked: Candidate & { mo
       ...refused("access"), ...facts, why: NOT_READ, ...(read.why_exact && { why_exact: read.why_exact }), next_step: modelStep() },
       text: [heading, ...checkedRefusal(checked, [modelStep()])].join("\n") };
   }
-  const row = readCandidates([{ gpu_kind: raw.gpu, gpu_count: raw.count, level: "instant", fit: raw.fit, room: raw.room, not_yet: null }])![0]!, said = readPlaces(raw.places);
+  const row = readCandidates([{ gpu_kind: raw.gpu, gpu_count: raw.count, level: "instant", fit: raw.fit, room: raw.room, hardware: raw.hardware, not_yet: null }])![0]!, said = readPlaces(raw.places);
   // Even after a legacy /look retry, only show the requested place and its alternatives.
   const ownRows = onOwn && theirRows(said), places = onOwn ? ownRows && ownRows.length ? ownRows : null : said;
   // A stop that only names the GPU is about RightNow's own. Beside a total for each place it says nothing of the person's, so it never stands above it.
@@ -303,10 +317,12 @@ export function lookResult(raw: Record<string, unknown>, asked: Candidate & { mo
   if (nameOpen(raw)) {
     // The driver has the GPU's own name, and that computer says there what it lacks. No sign-in changes either.
     const fact = `RightNow starts nothing for a GPU named ${typedGpu(asked.gpu_kind)}.`, here = `rightnow check ${asked.model} --gpu here`, needs = onOwn ? lentNeeds() : [];
+    // What that computer has to be stands before the line for it, and who has none of that reads the other way on.
+    const reads = needs.length ? `If it has that, this reads the GPU's own name there: ${here}` : `On the computer with that GPU this reads its own name: ${here}`, others = needs.length ? "If not, use a computer with another GPU. The names: rightnow catalog" : "The names: rightnow catalog";
     return { command: "check", data: { signed_in: false, model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count, ...refused("gpu"), ...facts, ...starts, gpu_name_checked: false, ...(instead && { instead }),
-      next_step: `${[`${fact} The name was not compared with a list. Tell the person, and never say that they need another GPU. On the computer with that GPU, ${here} reads the GPU's own name from its driver.`, ...needs, "rightnow catalog lists the names. Nothing was ordered."].join(" ")}${named ? ` ${named} ${INSTEAD_STEP}` : ""}` },
+      next_step: `${[`${fact} The name was not compared with a list. Tell the person, and never say that no such GPU can be used.`, ...needs, `${reads}.`, needs.length ? "If not, use a computer with another GPU." : "", "rightnow catalog lists the names. Nothing was ordered."].filter(Boolean).join(" ")}${named ? ` ${named} ${INSTEAD_STEP}` : ""}` },
       ...(next && { next: [next] }), text: [heading, ...checkedRefusal(checked, [
-        `  ${fact}`]), ...needs.map(s => fitHint(s, 78)), ...(named ? [named, `Next: ${nextLine(next!)}`] : []), "The names: rightnow catalog", `On the computer with that GPU this reads its own name: ${here}`].join("\n") };
+        `  ${fact}`]), ...needs.map(s => fitHint(s, 78)), ...(named ? [named, `Next: ${nextLine(next!)}`] : []), ...(needs.length ? [reads, others] : [others, reads])].join("\n") };
   }
   const exact = stopped ? unread ?? read.why_exact ?? (read.why === "gated_model" ? "gated_model" as const : undefined) : undefined, way = exact ? [asNamed(exactStep(exact), asked.revision), reasonOf(exact) === "model" && MORE[exact]].filter(Boolean).join(" ") : "";
   // How long their own GPUs are taken, where RightNow says it and a run could start there: a company plans its night by that.
@@ -332,7 +348,7 @@ export function lookResult(raw: Record<string, unknown>, asked: Candidate & { mo
   // Paused for everybody, with no other setup to go to. A full shop says it with its hour, and a place that is free again needs the sign-in.
   const idle = shut && why === "shop" && !full && !named;
   // Why nothing starts, by its closed name: only where no other word of this answer says it.
-  const reason = !exact && !full && !crowded && (places?.length ? !places.some(p => p.open) : no) ? readBecause(raw.because, lendOne, false, read.takes_converted_copy) : null;
+  const reason = !exact && !full && !crowded && (places?.length ? !places.some(p => p.open) : no) ? readBecause(notItself(raw.because, raw.model), lendOne, false, read.takes_converted_copy) : null;
   // This answer is for anybody, so it never tells a private model from one that is not there.
   const told = reason && /^private(?:_|$)/.test(reason.line) ? readBecause({ line: "not_found" }) : onlyPage(reason) && places?.some(p => p.fact || p.disk) ? null : reason;
   const heard = told && withPage(told, startLink(NEW_RUN_PAGE, { model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count, model_public: true }, null, asked.revision, undefined,
@@ -373,7 +389,7 @@ export function lookResult(raw: Record<string, unknown>, asked: Candidate & { mo
     totals.splice(1, 0, ["", personalPrice]);
   }
   const data = { signed_in: false, model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count, ...refused(number ? "count" : why), ...facts, ...(!byGpu && read.why !== null && { why: read.why }), ...(!byGpu && (exact ?? read.why_exact) && { why_exact: exact ?? read.why_exact }), ...(stopped && read.takes_converted_copy && { takes_converted_copy: true }), ...(instead && { instead }),
-    ...(!stopped && read.answers_with && { answers_with: read.answers_with, ...(!asked.aims && { goal_says: goalSays(undefined, read.answers_with) }) }), ...(!stopped && known && { fit: row.fit, ...(row.room && { room: row.room }) }), ...(places && { places: ownFirst(places) }), ...(span && { card_hours: span }), ...(reads && { reads }), ...(note && { licence_note: note }), ...(cards.length && { own_cards_open: read.own_cards_open }), ...(number && { own_several: several }), ...(full && { start_open: false, ...full }), ...(because && { because }), ...starts, // What can be ordered stands in place of the reason's own step.
+    ...(read.answers_with && { answers_with: read.answers_with, ...(!stopped && !asked.aims && { goal_says: goalSays(undefined, read.answers_with) }) }), ...(!stopped && known && { fit: row.fit, ...(row.room && { room: row.room }), ...(row.hardware && { hardware: row.hardware }) }), ...(places && { places: ownFirst(places), asked_place: onOwn ? "theirs" as const : "ours" as const }), ...(span && { card_hours: span }), ...(reads && { reads }), ...(note && { licence_note: note }), ...(cards.length && { own_cards_open: read.own_cards_open }), ...(number && { own_several: several }), ...(full && { start_open: false, ...full }), ...(because && { because }), ...starts, // What can be ordered stands in place of the reason's own step.
     next_step: (exact ? `${exactFact(exact)} ${named ? "" : `${way} `}Nothing was ordered.` : stopped && !places ? because ? becauseStep(because) : noAnswer() : (full ? `${startStopMeaning(full)} ${startStopHint(full)} ${takesSetup(places) ? `${ONLY_FULL[fullIs(full)]} ` : ""}` : "") + nextOf(places, takes, !hasMemory(checked) || specificFit(row)) + (lengths && ` Tell them this of a run on their own GPUs too: ${lengths}`) + (because ? ` ${becauseStep(because)}` : "") + (note ? ` Tell the person this too: ${licenceNoteSay(note)}` : "") + (orPersonal && ` ${orPersonal}`) + (cards.length ? ` ${ownCardsSay(cards)} ${OWN_CARDS_STEP}${asked.personal ? "" : ` ${OWN_OR_PERSONAL}`}` : fallback ? ` ${fallback}${fewer ? ` ${asked.personal || asked.own ? "" : `${OWN_OR_PERSONAL} `}${THAT_CHECK_STEP}` : ""}` : idle ? no && because ? " Do not offer a sign-in now." : IDLE_STEP : because ? "" : lacks ? ` ${lacks}${SIGN_IN}` : SIGN_IN) + (places?.some(p => p.fact?.counted_with) ? ` ${COUNTED_STEP}` : "")) + (named ? ` ${named} ${askWhose && `${askWhose} `}${INSTEAD_STEP}` : "") };
   // A model that RightNow cannot read as a public one may be read once its owner signed in.
   const fullLine = full && `${startStopMeaning(full)} ${startStopHint(full)}`;
@@ -385,7 +401,8 @@ export function lookResult(raw: Record<string, unknown>, asked: Candidate & { mo
   if (face && (shut || no || stopped || raw.start_open === false)) {
     const { next: first = [], next_step, ifYes, resume } = noAction(face, { change: next ?? checks[0], check: own =>
       nextStep(["check"], { name: "model", value: asked.model }, { gpu: asked.gpu_kind, count: asked.gpu_count,
-        revision: asked.revision, "converted-copy-of": asked.copyOf, workspace: asked.workspace, ...(own && !onOwn ? { own: true } : place), "dry-run": true }) });
+        revision: asked.revision, "converted-copy-of": asked.copyOf, workspace: asked.workspace, ...(own && !onOwn ? { own: true } : place), "dry-run": true }),
+      original: name => nextStep(["check"], { name: "model", value: name }, { gpu: asked.gpu_kind, count: asked.gpu_count, workspace: asked.workspace, ...place, "dry-run": true }) });
     const says = noSays(face);
     // What starts today stays a way on beside the reason, each check once, unless RightNow takes no run at all now.
     const more = taken ? [] : (next ? [next] : checks).filter(step => !first.some(x => x.argv.join("\n") === step.argv.join("\n")));
@@ -401,6 +418,6 @@ export function lookResult(raw: Record<string, unknown>, asked: Candidate & { mo
     ? `Sign in and review the run with this command.\n  ${publicOrder}` : "To start a run, sign in: rightnow login";
   const last = (!fewer && fallback) || (change ? fitHint(way, 78) : idle ? fitHint(SHOP_IDLE, 78) : because ? "" : signIn);
   return { command: "check", data, ...(next ? { next: [next] } : checks.length ? { next: checks } : {}), ...exitOf(why, next !== null || checks.length > 0 || lacks !== undefined || why === "access", nothing !== ""), text: [heading, ...checkedLines(checked, under),
-    ...rows([...(!stopped && read.answers_with && !asked.aims ? [["Goal", goalSays(undefined, read.answers_with)] as [string, string]] : []), ...(fit ? [["Fit", exact ? clauseOf(exactFact(exact)) : stopped ? "not said without a sign-in" : fitWords(row)] as [string, string]] : []), ...totals]), ...(!no && fullLine ? [fitHint(fullLine, 78)] : []), ...(!no && because ? [fitHint(because.says, 78)] : []), ...(takes || lengths ? [fitHint(`On your own GPUs: ${[takes, lengths].filter(Boolean).join(" ")}`, 78)] : []), ...(note ? [fitHint(licenceNoteSay(note), 78), `  ${note.page}`] : []), ...(orPersonal && !personalPrice ? [fitHint(orPersonal, 78)] : []), ...kitLine(places), ...(named ? [...(namedBelow ? [named] : []), ...(askWhose ? [fitHint(askWhose, 78)] : []), `Next: ${nextLine(next!)}`] : []),
+    ...rows([...(!stopped && read.answers_with && !asked.aims ? [["Goal", goalSays(undefined, read.answers_with)] as [string, string]] : []), ...(fit ? [["Fit", exact ? clauseOf(exactFact(exact)) : stopped ? "not said without a sign-in" : fitWords(row)] as [string, string]] : []), ...totals]), ...(!stopped && known && row.hardware ? [fitHint(row.hardware.says, 78)] : []), ...(!no && fullLine ? [fitHint(fullLine, 78)] : []), ...(!no && because ? [fitHint(because.says, 78)] : []), ...(takes || lengths ? [fitHint(`On your own GPUs: ${[takes, lengths].filter(Boolean).join(" ")}`, 78)] : []), ...(note ? [fitHint(licenceNoteSay(note), 78), `  ${note.page}`] : []), ...(orPersonal && !personalPrice ? [fitHint(orPersonal, 78)] : []), ...kitLine(places), ...(named ? [...(namedBelow ? [named] : []), ...(askWhose ? [fitHint(askWhose, 78)] : []), `Next: ${nextLine(next!)}`] : []),
     ...(lacks && !(no && lacks === under) ? [fitHint(lacks, 78)] : []), ...(cards.length ? [fitHint(ownCardsSay(cards), 78), ...(asked.personal ? [] : [fitHint(OWN_OR_PERSONAL, 78)])] : fewer ? [fitHint(nothing, 78), ...(asked.personal || asked.own ? [] : [fitHint(OWN_OR_PERSONAL, 78)])] : []), ...checks.map(step => `Next: ${nextLine(step)}`), ...(no && (change || idle || last === under) ? [] : [last])].join("\n") };
 }

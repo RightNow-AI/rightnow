@@ -22,6 +22,7 @@ import { separateKitSale } from "../kit/delivery.ts";
 import { MAKE_COPY, takesCopy } from "../converted-copy.ts";
 import { PAY_PLACE, payFirst, payHow, payStep, readPayWays, type PayWays } from "../pay-ways.ts";
 import { GATED, licenceSay, readLicence, readSignature, SIGNATURE_WORDS } from "../signature.ts";
+import { hearWay, saysWay } from "../their-way.ts";
 import { asNamed, COMPARE_MODEL, exactFact, exactStep, MISSING_MODEL, modelStep, orPrivate, whyExact } from "../why-exact.ts";
 import { isFileCause } from "../packed-copy.ts";
 import { upgradeLine, type UpgradeLine } from "../leave-tool.ts";
@@ -859,6 +860,10 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       data: { ...facts, ...noData(no) }, ifYes: update, human: no.step === "settings" ? error.human : undefined }),
       { person: update ? nextLine(update) : "" });
   }
+  // The refusal says itself that the owner's own computer can bring this model. Where its reason has no words for that, the step stands here.
+  const said = [error.message, error.hint, (error as { person?: string }).person].join("\n");
+  if (status === 422 && saysWay((body as { error?: { data?: unknown } } | null)?.error?.data) && orPrivate("") && !said.includes("--made-from "))
+    error = Object.assign(new CliError(error.code, error.message, error.exit, `${/nothing was asked or charged/i.test(error.message) ? "" : "Nothing was asked or charged. "}Show the person this: ${orPrivate(COMPARE_MODEL)}`, { retry: false, ...(error.data && { data: error.data }) }), { person: orPrivate(COMPARE_MODEL) });
   return checkedError(error, readChecks((body as { checks?: unknown } | null)?.checks));
 }
 
@@ -1806,6 +1811,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
       json = false;
     }
   }
+  hearWay(c.method, c.path, parsed);
   if (res.ok) {
     // Every route a GET reads answers a JSON object. JSON that is not one, or no body at all (an empty 200 a middlebox
     // made), did not come whole: it is read again, as a body cut off, and past that it is not complete. A body that is not

@@ -33,18 +33,29 @@ const LOCAL_LIST = "Run rightnow profile list in your own terminal outside an ed
 const terminalHere = (io: Io, env: Env): boolean => io.entry === "shell" && !io.json && io.tty?.out === true && io.tty.err === true &&
   process.stdin.isTTY === true && !inCi(env);
 export const personalTerminal = (io: Io, env: Env): boolean => terminalHere(io, env) && !agentMarks(env);
-/** The terminal of an editor, with no mark of an agent of its own, here or in a program above: a person can sit there, and so can the editor's agent. */
+/**
+ * The terminal of an editor, with no mark of an agent of its own, here or in a program above. Its person types there, so it is
+ * theirs for everything that is only shown. An agent that leaves no mark can type there too, and nobody can tell it apart. So
+ * no yes hangs on this alone: see personHere.
+ */
 export const editorTerminal = (io: Io, env: Env, above = (): boolean => agentAbove(undefined, undefined, agentsOwn)): boolean =>
   terminalHere(io, env) && agentMarks(env) && !agentsOwn(env) && !above();
 /**
- * Where our screens open: at a person's own terminal, and in an editor's for the one call that asked for them (interactive.ts).
- * It decides how something looks and whether a list can be picked from. It is never a yes: those ask personHere.
+ * Where our screens open: at a person's own terminal, inside an editor as well. It decides how something looks and whether a
+ * list can be picked from. It is never a yes: those ask personHere.
  */
-export const screensHere = (io: Io, env: Env, above?: () => boolean): boolean => personalTerminal(io, env) || (screensAsked() && editorTerminal(io, env, above));
+export const screensHere = (io: Io, env: Env, above?: () => boolean): boolean => personalTerminal(io, env) || editorTerminal(io, env, above);
+/**
+ * Where a line that somebody typed goes on to RightNow after saying what it sends, with no question of its own: at a person's own
+ * terminal, and in an editor's only where that one call asked for our screens (interactive.ts). In an editor an agent can have
+ * typed it, so there the yes comes back as a code, as it does for every agent.
+ */
+export const sendsHere = (io: Io, env: Env): boolean => personalTerminal(io, env) || (screensAsked() && editorTerminal(io, env));
 /**
  * Whether a person sits here themselves, for every yes that starts something on somebody's computer: the lending of it, a
  * look beside their server, the start of a kit. A coding agent can open a terminal of its own and take its marks away from
- * it, so the programs above this one count too. An agent brings the yes of its person as a code instead (core/asking.ts).
+ * it, so the programs above this one count too. An editor's terminal counts as nobody's here, since its agent may be the one
+ * that types. Whoever is no person by this brings the person's yes as a code instead (core/asking.ts).
  */
 export const personHere = (io: Io, env: Env, above: () => boolean = agentAbove): boolean => personalTerminal(io, env) && !above();
 

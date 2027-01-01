@@ -5,7 +5,7 @@ import { homeFolder } from "../core/files.ts";
 import { hfSeen, hfStart, type HfStart } from "../hf-line.ts";
 import { cacheRoot } from "../kit/uk.ts";
 import { GB } from "../core/size.ts";
-import { keepOpened, openedNow, ownRoot, systemHere, type Opened } from "../own/able.ts";
+import { GPU_GONE, heardNow, keepOpened, openedNow, insideHere, ownRoot, type Opened, type Wider, widerNow } from "../own/able.ts";
 import { hostFree, ownCommand, ownPythonToday, ownRefusesToday } from "../own/road.ts";
 import { allWorking, doctor, doctorReader, doctorVersions, driverNotice, ENGINE_START_MS, gradeOf, LOCAL_COMPUTE, readLibrary, rememberGpuNumbers, runLocal, runNamed, typeOf, type Report, type Run, type VersionRead } from "./doctor.ts";
 import { hfRoots } from "./hf.ts";
@@ -25,30 +25,33 @@ type Reply = { machine: Machine; working: boolean; fallback?: ToolCard[] } | { t
 /** Doctor and setup share this check, including when the lending record arrives after the device reading. */
 function gpuCheck(machine: Machine) {
   const gpu = machine.checks.find(c => c.id === "gpu");
-  if (gpu && !machine.gpu && machine.gpu_driver?.state === "compute_unknown" && machine.lending && "run_id" in machine.lending)
+  if (gpu && !machine.gpu && machine.gpu_driver?.state === "compute_unknown" && machine.lending && "run_id" in machine.lending && gpu.why !== GPU_GONE.join(" "))
     gpu.why = LOCAL_COMPUTE;
   return gpu;
 }
 
-async function localWarnings(machine: Machine, pending: (partial: Machine) => void) {
+async function localWarnings(machine: Machine, until: number, pending: (partial: Machine) => void) {
   const command = ownCommand();
   if (!command || !machine.gpu || machine.own_run || machine.own_wall) return;
+  // This look opens no address. Where RightNow's answer could change a no, it says so and names the command that asks.
+  const ask = command.asksNobody();
   // The no-start form checks for a compiler file. Only connect does the build.
   // Where a run goes on without a compiler, a missing one refuses nothing. It stays a line of this check.
-  const lacks: { reason: string; says: string }[] = [], refuses = await ownRefusesToday(process.env, machine.gpu, { asks_nobody: true, note: what => { lacks.push(what); } });
+  const lacks: { reason: string; says: string }[] = [], refuses = await ownRefusesToday(process.env, machine.gpu, { asks_nobody: true, ask, note: what => { lacks.push(what); } });
   for (const compiler of [...lacks, ...refuses].filter(r => r.reason === "no_compiler")) {
     const row = { id: "compiler", state: "false" as const, value: "missing", why: compiler.says };
     machine.checks.push({ ...row, result: gradeOf(row, machine.gpus !== null, 0) });
   }
   if (refuses[0]) {
-    machine.own_run = { open: false, reason: refuses[0].reason, says: refuses.map(x => x.says).join(" ") };
+    const sure = refuses.filter(r => !r.unheard), says = sure.length ? sure : refuses;
+    machine.own_run = { open: sure.length ? false : null, reason: says[0]!.reason, says: says.map(x => x.says).join(" ") };
     return;
   }
   machine.own_wall = command.wallBefore(process.env);
   // Keep the wall and the other checks even if the Python reading outlasts the worker.
   pending({ ...machine, checks: [...machine.checks, { id: "own_python", state: "unknown", result: "warn", value: null,
     why: "Whether your Python fits a run here is not known." }] });
-  const python = await ownPythonToday(process.env, undefined, { maker: machine.gpu.vendor, target: typeOf(machine.gpu), starts: "system" });
+  const python = await ownPythonToday(process.env, undefined, { ask, maker: machine.gpu.vendor, target: typeOf(machine.gpu), starts: "system" });
   if (python) machine.own_python = python;
 }
 
@@ -72,7 +75,7 @@ async function blocking(request: Request, send: (reply: Reply) => void) {
   const run = doctorReader(request.systemOnly ? runLocal : runNamed, request.until, () => send({ timedOut: true }), hardware);
   if (request.look === "model") {
     const model = readModel(request.id, request.roots, request.revision);
-    const windows = systemHere().inWindows ? hostFree(process.env) : undefined;
+    const windows = insideHere() ? hostFree(process.env) : undefined;
     send({ model: { ...model, windows } });
     if (model.library) send({ version: await readLibrary(model.library, run) });
     return;
@@ -85,7 +88,7 @@ async function blocking(request: Request, send: (reply: Reply) => void) {
   // Even a partial report needs the waiting run before it can suggest another computer.
   gpuCheck(machine);
   send({ machine, working, fallback: fallbackCards(machine) });
-  await localWarnings(machine, partial => send({ machine: partial, working }));
+  await localWarnings(machine, request.until, partial => send({ machine: partial, working }));
   send({ machine, working });
   await tools;
 }
@@ -93,7 +96,7 @@ async function blocking(request: Request, send: (reply: Reply) => void) {
 if (!isMainThread && workerData?.rightnowSetup && parentPort) {
   const send = (reply: Reply) => parentPort!.postMessage(reply);
   // What RightNow's word opened here was asked by the thread that began this one.
-  keepOpened((workerData.opened as Opened | undefined) ?? {});
+  keepOpened((workerData.opened as Opened | undefined) ?? {}, (workerData.wider as Wider | undefined) ?? {}, workerData.heard === true);
   void blocking(workerData.rightnowSetup, send).then(() => send({ done: true }), () => send({ done: false }));
 }
 
@@ -101,7 +104,7 @@ async function isolated(f: Reads, request: Request, receive: (reply: Reply) => v
   let child: Worker | undefined;
   try {
     return await f.get(() => new Promise<boolean>(done => {
-      child = new Worker(new URL(import.meta.url), { workerData: { rightnowSetup: request, opened: openedNow() } });
+      child = new Worker(new URL(import.meta.url), { workerData: { rightnowSetup: request, opened: openedNow(), wider: widerNow(), heard: heardNow() } });
       if (hardware) void hardware.then(system => {
         if (!f.late) child?.postMessage(system);
       }).catch(() => done(false));
@@ -210,7 +213,7 @@ async function readOnce(o: Options, patient = 0) {
     if (o.places?.hub) roots[0]!.path = places.hub;
     if (o.kitDir !== undefined) places.kit = kitDestination(o.kitDir, () => true);
     const directory = o.kitDir === undefined ? true : f.get(async () => (await stat(places.kit).catch(() => null))?.isDirectory() ?? false);
-    const linux = os === "linux", inWindows = fixture ? o.windows !== undefined : linux && !!systemHere().inWindows;
+    const linux = os === "linux", inWindows = fixture ? o.windows !== undefined : linux && insideHere();
     const table = linux ? f.text("/proc/self/mountinfo").then(mounts) : Promise.resolve([]);
     const hardware: Promise<SystemDevices> = linux ? systemDevices(f, inWindows) : Promise.resolve({ observations: [], known: false });
     if (linux) view.hardware = hardware;
@@ -240,7 +243,7 @@ async function readOnce(o: Options, patient = 0) {
     let machine: Machine = result ?? o.report ?? unknown(os);
     if (!fixture && view.incomplete === undefined && !f.late) {
       const copy = structuredClone(machine);
-      if (await f.get(async () => { await localWarnings(copy, partial => { if (!f.late) machine = partial; }); return true; })) machine = copy;
+      if (await f.get(async () => { await localWarnings(copy, until, partial => { if (!f.late) machine = partial; }); return true; })) machine = copy;
     }
     rememberGpuNumbers(machine);
     const working = view.working ?? (!!machine.gpu && allWorking(machine.gpu, machine.gpus ?? null));

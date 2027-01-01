@@ -215,6 +215,7 @@ const PAGES = {
   done: PAGE("This terminal is signed in", "Close this tab and go back to your terminal or your coding agent."),
   denied: PAGE("Nothing was signed in", "You turned this sign-in down. You can close this tab."),
   failed: PAGE("This terminal is not signed in", "Run rightnow login again in your terminal."),
+  owner: PAGE("This terminal is not signed in", "An owner of the workspace can approve this sign-in. Your terminal says how to go on."),
   other: PAGE("This terminal is not signed in", "This sign-in was for another workspace than the terminal asked for, so it was not kept. Your terminal says what to run next."),
   replaced: PAGE("This sign-in was not kept", "A newer sign-in on this machine, or a sign-out, replaced it. You can close this tab."),
   stands: PAGE("This sign-in was not kept", "What this computer does for RightNow hangs on the sign-in that it had. That one stays. Your terminal says how to go on."),
@@ -225,7 +226,7 @@ const PAGES = {
 const html = (body: string, status = 200): Response => new Response(body, { status, headers: HEADERS });
 /** For a last page that is asked for without its mark: the same before and after the sign-in, with no word about it. */
 const notFound = (): Response => new Response("Not found", { status: 404, headers: { ...HEADERS, "Content-Type": "text/plain; charset=utf-8" } });
-const LAST_PAGE = /^\/(?:done|denied|failed|other|replaced|stands)$/;
+const LAST_PAGE = /^\/(?:done|denied|owner|failed|other|replaced|stands)$/;
 /** The whole text, in constant time once the lengths agree. */
 const sameText = (given: string, own: string): boolean => {
   const a = Buffer.from(given), b = Buffer.from(own);
@@ -235,11 +236,11 @@ const sameText = (given: string, own: string): boolean => {
 const see = (path: string): Response => new Response(null, { status: 303, headers: { ...HEADERS, Location: path } });
 
 /**
- * How a browser sign-in ended without one: turned down, expired, failed, or (login --workspace) allowed in another
+ * How a browser sign-in ended without one: turned down, opened by somebody who may not approve it, expired, failed, or (login --workspace) allowed in another
  * workspace than the one asked for, or in one RightNow did not name. Or a run began on this computer since, or this
  * computer was offered, and the new sign-in would have ended it. Those were never saved.
  */
-export type BrowserOutcome = "access_denied" | "expired" | "failed" | "other_workspace" | "workspace_unverified" | StandsReason;
+export type BrowserOutcome = "access_denied" | "owner_only" | "expired" | "failed" | "other_workspace" | "workspace_unverified" | StandsReason;
 
 const STANDS: ReadonlySet<BrowserOutcome> = new Set<StandsReason>(["run_stands_here", "offer_stands_here", "offer_unread"]);
 
@@ -406,6 +407,7 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
         };
         if (url.pathname === "/done") return result?.kind === "creds" ? last(PAGES.done, "done") : html(PAGES.notThis, 404);
         if (url.pathname === "/denied") return result?.kind === "outcome" && result.outcome === "access_denied" ? last(PAGES.denied, "denied") : html(PAGES.notThis, 404);
+        if (url.pathname === "/owner") return result?.kind === "outcome" && result.outcome === "owner_only" ? last(PAGES.owner) : html(PAGES.notThis, 404);
         if (url.pathname === "/failed") return result?.kind === "outcome" && (result.outcome === "failed" || result.outcome === "workspace_unverified") ? last(PAGES.failed, "failed") : html(PAGES.notThis, 404);
         if (url.pathname === "/other") return result?.kind === "outcome" && result.outcome === "other_workspace" ? last(PAGES.other) : html(PAGES.notThis, 404);
         if (url.pathname === "/replaced") return result?.kind === "replaced" ? last(PAGES.replaced) : html(PAGES.notThis, 404);
@@ -424,11 +426,12 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
         const error = url.searchParams.get("error");
         if (error !== null) {
           // error_description is never read: the CLI's own words say what a denial or a failure means.
-          const outcome: BrowserOutcome = error === "access_denied" ? "access_denied" : "failed";
+          // Both words say that whoever is signed in there may not approve it. Any other word ends the sign-in as it always did.
+          const outcome: BrowserOutcome = error === "access_denied" ? "access_denied" : error === "owner_only" || error === "forbidden" ? "owner_only" : "failed";
           result = { kind: "outcome", outcome };
           stopAfter(2);
           notify?.();
-          return see(`${outcome === "access_denied" ? "/denied" : "/failed"}?${own}`);
+          return see(`${outcome === "access_denied" ? "/denied" : outcome === "owner_only" ? "/owner" : "/failed"}?${own}`);
         }
         const code = url.searchParams.get("code") ?? "";
         if (!AUTH_CODE.test(code)) {

@@ -130,7 +130,7 @@ import { longData, longWords } from "./step-long.ts";
 import { examplesOf, forgetOwn, keptOwn, lastExamples, ownData, ownResult, ownTime, requestsForm, requestsNext, runOwn, tablePlace, KINDS, OWN_STAYS, type OwnRun } from "./step-requests.ts";
 import { namesFolder, noRowsBeside, rowsOf, ROWS_ASK, ROWS_FORM, ROWS_JUDGED, ROWS_SAYS } from "./step-rows.ts";
 import { noSounds, soundFiles, soundsOf, SOUNDS_ASK, SOUNDS_FORM, SOUNDS_SAYS } from "./step-sounds.ts";
-import { RECORDED_CALL, recordedCall, originalOnlyHere, answerFigures, answersKept, answersLast, answerWords, BESIDE_ON, forgetAnswers, besideKept, besideLate, checkInputs, checkLog, timeHere, endsAlike, FELL, fellBefore, forgetBeside, forgetCheck, getModel, holdModel, lacksPlain, lastAnswer, logOf, lookAnswer, lookKept, wholeKept, neededWords, noPython, packageLines, PACKAGES, passedHere, plainNeeds, plainLine, pythonOf, saysNo, runCheck, UNBUILT, wholeNeeded, wholeAnswer, withRuntime, SECOND, type CheckOptions, type Holds, type StepAnswer } from "./step-check.ts";
+import { RECORDED_CALL, recordedCall, originalOnlyHere, answerFigures, answersKept, answersLast, answerWords, BESIDE_ON, forgetAnswers, besideKept, besideLate, checkInputs, checkLog, timeHere, endsAlike, FELL, fellBefore, forgetBeside, forgetCheck, getModel, holdModel, holdPython, kitPython, lacksPlain, lastAnswer, logOf, lookAnswer, lookKept, wholeKept, neededWords, noPython, packageLines, PACKAGES, passedHere, plainNeeds, plainLine, pythonOf, saysNo, runCheck, UNBUILT, wholeNeeded, wholeAnswer, withRuntime, SECOND, type CheckOptions, type Holds, type StepAnswer } from "./step-check.ts";
 import { changedSince, heldModel, OTHERS_REACH, OTHERS_REACH_LINES, serveStep } from "./step-serve.ts";
 import { askData, askWords, firstPath, NOT_DONE, pageWords, startTail, startWords, takesWords } from "./step-texts.ts";
 import { ELSEWHERE, fillsCard, noneFree, noRoom, requireAnswerRoom, roomBeside, roomData, roomWords as takenRoom, takenNow, takenWords } from "./step-room.ts";
@@ -1014,7 +1014,7 @@ function checkReportChoice(o: VerifyOptions): void {
   if (o.reportSha256 === undefined) return;
   if (!o.last || !o.post || typeof o.reportSha256 !== "string" || !/^[a-f0-9]{64}$/.test(o.reportSha256)) {
     throw usage("--report-sha256 needs --last, --post and the 64 lowercase hexadecimal characters from data.sha256.",
-      "Review the saved report with --last --json first. Send it only if you approve that exact report.");
+      "First review the saved report with --last. Send it only if you approve that exact report.");
   }
 }
 
@@ -2923,7 +2923,7 @@ async function checkProgram(signed: StepKit, o: KitCheckOptions, d: KitDeps): Pr
   const busy = next && !whole && !passed && s.check.chip_alone !== true && inUse(m, order.gpu_count, env, next, false), shared = busy ? roomBeside(kit, m, env)?.fits === true : false, taken = there ? null : takenNow(kit, m, env);
   const step = next === null ? test === null ? NO_ORIGINAL : "No GPU was read on this computer, so the kit's own check can't start here. See that the driver of its GPU answers, then run this again."
     : shared ? sharedLook(next)
-    : `Ask the person first: ${whole ? `${last?.fell === "passed_since" ? `${FELL_BEFORE}, so its` : "the kit was refused here, and its"} whole test decides. It` : "the kit's own check"} needs ${minimumGpus(order.gpu_count)} for about ${timeSays(s, whole ? test! : first)}. ${s.check.sounds ? `${SOUNDS_SAYS} ` : ""}${s.check.rows ? `${ROWS_SAYS} ` : ""}${buildSays(kit, m.os)}${taken ? `The GPU cannot hold it now, ${takenWords(taken)}. ` : ""}Start it in the Python environment that your program runs in.`;
+    : `Ask the person first: ${whole ? `${last?.fell === "passed_since" ? `${FELL_BEFORE}, so its` : "the kit was refused here, and its"} whole test decides. It` : "the kit's own check"} needs ${minimumGpus(order.gpu_count)} for about ${timeSays(s, whole ? test! : first)}. ${s.check.sounds ? `${SOUNDS_SAYS} ` : ""}${s.check.rows ? `${ROWS_SAYS} ` : ""}${buildSays(kit, m.os)}${taken ? `The GPU cannot hold it now, ${takenWords(taken)}. ` : ""}${program.startIn(kit, base)}`;
   const checked: Here | null = passed ? { answer: last!, now: false, ...(!last!.beside && !logOf(work, last!) && last!.file.started_epoch > 0 && { earlier: whenHere(last!.file.started_epoch * 1000) }) } : null, why = timeWhy(s, test === null ? [first] : [first, test]);
   return program.programCheck(kit, { gpu, machine, there, fits, front: named ? `${named.line} ` : "", check: {
     lines: open !== null ? "now" : program.linesAfter(word), open, next, step,
@@ -2965,6 +2965,9 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
     const held = await holdModel(kit, found.folder, o.io ?? { json: true, out() {}, err() {} }, false, env, compared);
     o.compared?.(held, found.folder, compared);
   }
+  // Names and sizes are read at once: another model's folder is told here, and no line goes on with it. A folder this check only found matters where the kit can run.
+  if (found && matches !== "false" && compared.size === 0 && !lacksPlain(kit, found.folder) && o.tell !== true && gpu !== "false" && (o.model !== undefined || system))
+    await holdModel(kit, found.folder, o.io ?? { json: true, out() {}, err() {} }, true, env);
   // Reading the weights can take minutes. A new result may have replaced the earlier one by now.
   const last = compared.size ? savedAnswer() : before, prior = choice(last);
   const changed = !last || last.word === "different_answers" ? null : differentSelection(prior, its, host, env) ? "gpu_changed" : changedHere(kit, work, m);
@@ -2978,6 +2981,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
   const whole = changed === null && wholeNeeded(last), first = checkTime(s, true), test = s.check.full_s === null ? null : checkTime(s, false);
   // A kit for the person's own engine: which one their Python has. No check is offered where it could not start.
   const saved = found !== null && lacksPlain(kit, found.folder), folder = found && matches !== "false" && !saved ? found.folder : null;
+  const onlySizes = folder !== null && compared.size === 0;
   const e = s.engine, fit = e && await fitOf(e, env), inside = !e || fit!.word === "fits";
   const twice = e && startsTwice(e, { model: folder, second: join(work, SECOND) });
   // A test that broke off in the original's settings ends in the same place again, so it is not offered a second time.
@@ -3029,7 +3033,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
     ...(e?.adds.length ? [["", `behind your own start line it adds: ${e.adds.map(shellQuote).join(" ")}`]] as Row[] : []),
     // Where the kit cannot run, its weights do not matter: which model it is for does.
     ...(there ? [model === null ? ownModelText(s.model.repo, null)[0]! : ["model", model.repo] as Row]
-      : [...(model === null ? ownModelText(s.model.repo, found?.folder ?? null) : modelText(model, found, matches, null, hf, modelLine(s.model, hf.start))), ...plainText(kit, found?.folder ?? null, saved)]),
+      : [...(model === null ? ownModelText(s.model.repo, found?.folder ?? null) : modelText(model, found, matches, null, hf, modelLine(s.model, hf.start))), ...(onlySizes ? [["", "its files have the sizes the kit knows. What is in them,"], ["", "only the kit's own check compares"]] as Row[] : []), ...plainText(kit, found?.folder ?? null, saved)]),
     ...(s.second ? [["second model", `a check here also needs ${s.second.repo}, which the original loads where it is at its best`], ["", "get it with this line, then once: kit verify --second FOLDER"], ["", getSecond(s.second, hf.start)], ...(gets ? [] : helpRows(hf))] as Row[] : []),
     ...(its && !sharedGpuFile() ? [["uses here", its.name], ["", `In front of the line of your own program: ${its.line}`]] as Row[] : []),
     ["answers", gradeWords(s.answers.grade)],
@@ -3081,7 +3085,7 @@ async function checkStepKit(kit: StepKit, o: KitCheckOptions, d: KitDeps): Promi
       ...(converted_copy && { converted_copy }),
       order, kind: s.kind, model: model ?? { repo: s.model.repo, revision: null, own: true }, answers: s.answers.grade, ...(s.answers.sets !== undefined && { answer_rows: s.answers.sets }), judged: judgedOf(s.judged, s.kind), ...gainsData(kit, checked), measured_on: shownMachine(s), ...(s.tied && { tied: true }), ...(s.model.read && { plain_line: plainLine(kit, saved ? found!.folder : null) }),
       python: [s.runtime, ...s.runtime.packages].map(p => ({ name: p.name, version: p.version })), libraries: s.needs, inputs: s.inputs, ...papers, ...(install && { install_if_missing: install.lines }), ...(made !== null && madeData(kit, made)), ...(s.made_from && { made_from: s.made_from }),
-      model_folder: found?.folder ?? null, model_from: found?.from ?? null, model_matches: matches, ...(gets && { download_line: modelLine(s.model, hf.start), ...(hf.help !== null && { download_help: hf.help }) }), ...(s.second && { second: { repo: s.second.repo, revision: s.second.revision, ...(!there && Array.isArray(savedSecond(s.second, work)) && { saved: true }) } }),
+      model_folder: found?.folder ?? null, model_from: found?.from ?? null, model_matches: matches, ...(folder !== null && { model_compared: onlySizes ? "sizes" : "whole" }), ...(gets && { download_line: modelLine(s.model, hf.start), ...(hf.help !== null && { download_help: hf.help }) }), ...(s.second && { second: { repo: s.second.repo, revision: s.second.revision, ...(!there && Array.isArray(savedSecond(s.second, work)) && { saved: true }) } }),
       ...(its && !sharedGpuFile() && { uses_gpus: programGpus(its.numbers, its.name, its.line) }),
       this_machine: { gpu: system ? gpu : "false", engine: !e ? "unknown" : inside ? "true" : refuses(fit!) ? "false" : "unknown", ...(shared && { fits_beside: true }), ...(holds && { memory_taken: true, free_bytes_at_most: holds.free, check_needs_bytes: holds.needs, missing_bytes: holds.needs - holds.free }) }, runs_here: runs, ...(another && { other_card: another }), ...(e && { engine: { ...e, fit: fit!.word, version_found: fit!.version, says: fitWords(e, fit!), before_yes: twice } }),
       ...timeData("verify", first), ...(test === null ? { verify_whole_s: null } : timeData("verify_whole", test)), ...(why !== null && { verify_why: why }), verify_gpus: order.gpu_count, checked_here: here, ...(open !== null && { not_measured: open }), ...(whole && test !== null && { whole_needed: true }), ...(fills && { fills_card: fills.join(" ") }), ...(byYes && { serve_by_yes: true }), ...(lines && useData(kit.dir, folder ?? MODEL_ASK, lines, callsOf(kit))), ...(!lines && s.inputs && here === null && { after_check: there ? linesThere(kit) : { before_use: BEFORE_USE, use: useLines(kit.dir, folder ?? MODEL_ASK, {}, callsOf(kit)), says: AFTER_CHECK } }), ...(s.check.sounds && { needs_sounds: true }), ...(s.check.rows && { needs_rows: true }), ...(typeof takes !== "string" && { takes_requests: takes }), ...(needsCompiler(kit) && { needs_compiler: true }), serve: s.serve ? { asks: s.serve.asks, path: s.serve.path, ...(s.serve.recipe && { recipe: s.serve.recipe }), host: s.serve.host, ready_s: s.serve.ready_s, ...(s.serve.takes.length > 0 && { takes: s.serve.takes, does_not: NOT_DONE }), ...longData(s.serve), ...(s.serve.restart_s && { first_answer_s: s.serve.restart_s }) } : null,
@@ -3405,6 +3409,8 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   const line = o.line === undefined ? null : readLine(o.line, e!);
   const asks = stepVerifyNext(kit, known(), o.whole), sounds = examples ? null : soundsOf(kit, o.sounds, asks), rows = examples ? null : rowsOf(kit, o.requests, asks);
   const folder = resolveModel(o.model, env, model, model === null).folder;
+  // And its Python, before any question: a yes is not used up by it.
+  holdPython(kit, env);
   // Its folder is looked at before anything starts. In the background the whole look is the worker's, for a tool call cannot wait for it.
   // Their own server is asked nothing before their yes. A coding agent brings the question to them, and their yes back as the
   // code of that one asking. A bare --yes is a person's, at their own terminal.
@@ -3465,7 +3471,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   const held = await holdFor(kit, folder, io, false, env, compared), second = await secondOf(kit, o.second, work, io, env);
   if (!program) keepFolder(work, folder);
   checkVerificationActive(io.signal);
-  const asRoot = isRoot() && o.asRoot === true, plain = asRoot ? null : await Plain.of(held, folder, pythonOf(env), env, second?.map(f => f.from!), examples ? filesOf(examples) : [...(sounds === null ? [] : soundFiles(sounds)), ...(rows === null ? [] : [rows])], examples ? "requests" : rows !== null ? "rows" : "sounds"), given = line && (plain?.put(OWN_LINE, line.text) ?? join(work, OWN_LINE));
+  const asRoot = isRoot() && o.asRoot === true, plain = asRoot ? null : await Plain.of(held, folder, kitPython(kit, env), env, second?.map(f => f.from!), examples ? filesOf(examples) : [...(sounds === null ? [] : soundFiles(sounds)), ...(rows === null ? [] : [rows])], examples ? "requests" : rows !== null ? "rows" : "sounds"), given = line && (plain?.put(OWN_LINE, line.text) ?? join(work, OWN_LINE));
   const measure = async () => {
     const now = await read();
     checkVerificationActive(io.signal);
@@ -3564,9 +3570,9 @@ async function detachStepVerify(kit: StepKit, model: string, o: KitVerifyOptions
   const env = d.env ?? process.env, id = kit.manifest.kit_id, work = ensureVerifyWork(id, env), named = lineModel(kit, model) ?? undefined, last = lastVerifyNext(kit.dir, named), asRoot = isRoot() && o.asRoot === true, look = o.whole !== true, port = besideOf(o.beside, o.keyFrom, !look, env)?.port;
   const held = await holdFor(kit, model, io, true, env);
   if (o.second === undefined || kit.step.second === null) await secondOf(kit, o.second, work, io, env);
-  if (pythonOf(env) === null) throw noPython(kit);
+  if (kitPython(kit, env) === null) throw noPython(kit, env);
   // What the kit's own user cannot read here is said now. The check makes that user's folder anew, and takes it away.
-  if (!asRoot) (await Plain.of(held, model, pythonOf(env), env, [], own ? own.files : [...(o.sounds === undefined ? [] : soundFiles(o.sounds)), ...(o.requests === undefined ? [] : [o.requests])], own ? "requests" : o.requests !== undefined ? "rows" : "sounds"))?.end();
+  if (!asRoot) (await Plain.of(held, model, kitPython(kit, env), env, [], own ? own.files : [...(o.sounds === undefined ? [] : soundFiles(o.sounds)), ...(o.requests === undefined ? [] : [o.requests])], own ? "requests" : o.requests !== undefined ? "rows" : "sounds"))?.end();
   return claimDetach(id, () => checkRuns(kit, model), async () => {
     const machine = await read();
     checkVerificationActive(io.signal);
@@ -4498,7 +4504,7 @@ export const KIT_COMMANDS: Command[] = [
   },
   {
     words: ["kit", "manifest"],
-    summary: "Print a Kubernetes Deployment and Service without applying them. Use an image digest, python3 and a numeric non-root user for stock and optimized pods. Each pod checks the signed file list before serving. Readiness checks engine health. Optimized pods need a signed rightnow CLI (--cli). At each start they copy the kit to /tmp and verify it on their GPUs. Failure blocks all serving, including stock. A stalled rollout does not roll back automatically. Preserve both volumes to restore a retained revision. This workflow has not been tested on a GPU.",
+    summary: "Print a Kubernetes Deployment and Service without applying them. Use an image digest, python3 and a numeric non-root user for stock and optimized pods. Each pod checks the signed file list before serving. Readiness checks engine health. Optimized pods need a signed rightnow CLI (--cli). At each start they copy the kit to /tmp and verify it on their GPUs. Failure blocks all serving, including stock. A stalled rollout does not roll back automatically. Preserve both volumes to restore a retained revision. Begin with one pod, and raise replicas once it answers.",
     params: [
       DIR_PARAM,
       { name: "image", type: "string", required: true, description: "The kit's engine image as your cluster pulls it, by digest. Use registry/repo@sha256:DIGEST with 64 lowercase hexadecimal digits. Mirror it into your own registry first for a cluster with no internet." },

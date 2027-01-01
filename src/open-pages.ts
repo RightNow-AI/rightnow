@@ -88,7 +88,7 @@ export const registeredPage = (address: string, ref: string): string => {
   const [page, sent] = splitSent(address);
   return withSent(`${page}${page.includes("#") ? "&" : "#"}start_ref=${ref}`, sent);
 };
-const SETTINGS = { answers: "the rule for the answers", sizes: "the sizes of the requests", focus: "the goals", at: "the usual number of requests at once", hours: "the hours in which the computer may be used" } as const;
+const SETTINGS = { answers: "the rule for the answers", sizes: "the sizes of the requests", focus: "the goals", at: "the usual number of requests at once", hours: "the hours in which the computer may be used", level: "how long our agent may work", wishes: "what you wish for beside the goals" } as const;
 /** What the page of one link opens with differently, in words. */
 export function differs(a: string, b: string): string {
   const [x, y] = [a, b].map(link => new URL(link).searchParams), all = Object.entries(SETTINGS).filter(([name]) => x!.get(name) !== y!.get(name)).map(([, words]) => words);

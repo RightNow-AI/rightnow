@@ -8,6 +8,7 @@ import { find } from "../src/commands.ts";
 import { runPage } from "../src/core/errors.ts";
 import { marks } from "../src/core/style.ts";
 import { callTool, toolList } from "../src/mcp.ts";
+import { REMOTE_COMMANDS } from "../src/remote.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
 /**
@@ -61,12 +62,13 @@ function docOf(screen: string): Doc {
  * once the question shows. Nothing is typed when it is null, or when the command ends before any question. The screen
  * comes back without its escapes, and under --json with the one JSON result read from it.
  */
-async function inTerminal(args: string[], typed: string | null, extra: Record<string, string> = {}): Promise<{ code: number; screen: string; doc: Doc }> {
+async function inTerminal(args: string[], typed: string | null, extra: Record<string, string> = {}, through: string[] = []): Promise<{ code: number; screen: string; doc: Doc }> {
   let screen = "";
   let ended = false;
-  const p = Bun.spawn(["bun", MAIN, ...args], {
+  // An empty mark is one too, so a person's terminal has none at all.
+  const p = Bun.spawn([...through, "bun", MAIN, ...args], {
     cwd: dir,
-    env: { ...process.env, ...env, RIGHTNOW_TOKEN: TOKEN, AI_AGENT: "", CLAUDECODE: "", NO_COLOR: "1", ...extra },
+    env: { ...process.env, ...env, RIGHTNOW_TOKEN: TOKEN, AI_AGENT: undefined, CLAUDECODE: undefined, NO_COLOR: "1", ...extra },
     terminal: { cols: 200, rows: 40, data: (_t, d) => void (screen += new TextDecoder().decode(d)) },
   });
   void p.exited.then(() => (ended = true));
@@ -361,6 +363,17 @@ describe("rightnow stop", () => {
     expect(marked.screen).not.toContain('"ok"');
     expect(marked.screen).toContain(PAGE);
     expect(marked.screen).not.toContain("[y/N]");
+    // An agent with a mark of its own in a terminal of its own, outside any editor: no question that it could answer.
+    for (const mark of ["CLINE_ACTIVE", "GOOSE_TERMINAL", "COPILOT_CLI", "GEMINI_CLI", "AI_AGENT"]) for (const value of ["1", ""]) {
+      const t = await inTerminal(["withdraw", ID], "y\r", { [mark]: value });
+      expect([mark, value, t.code, t.screen.includes("[y/N]"), t.screen.includes(PAGE)]).toEqual([mark, value, 3, false, true]);
+    }
+    // One that takes its mark away from the last shell still stands above it. Only Linux tells it.
+    if (process.platform === "linux") {
+      const t = await inTerminal(["withdraw", ID], "y\r", { GOOSE_TERMINAL: "1" }, ["sh", "-c", 'env -u GOOSE_TERMINAL "$@"; exit $?', "sh"]);
+      expect([t.code, t.screen.includes("[y/N]"), t.screen.includes(PAGE)]).toEqual([3, false, true]);
+    }
+    expect(sent()).toEqual([]);
     // A stop there reads as a stop reads anywhere: the run page is where it is stopped.
     forAct("stop");
     const stopped = await inTerminal(["stop", ID], "y\r", { TERM_PROGRAM: "vscode" });
@@ -484,6 +497,14 @@ describe("rightnow stop", () => {
     // Reading status with an existing sign-in never sends a stop request.
     expect(tool!.description).toContain("run page (end_needs_person), where only they can stop a run");
     expect(tool!.description).toContain("Reads status if signed in. Sends no stop request. Ask them to check workspace and cost there.");
+  });
+
+  test("a command says of itself what its tool says, and stop only reads", () => {
+    const tools = toolList() as { name: string; annotations: { readOnlyHint: boolean } }[];
+    const says = new Map(tools.map(t => [t.name, t.annotations.readOnlyHint]));
+    expect(REMOTE_COMMANDS.find(c => c.words.join(" ") === "stop")).toMatchObject({ readOnly: true, ends: true });
+    // A withdrawal is sent from a person's own terminal and never by the tool, so these two differ, and no others do.
+    expect(REMOTE_COMMANDS.filter(c => says.has(`rightnow_${c.words.join("_")}`) && says.get(`rightnow_${c.words.join("_")}`) === true && !c.readOnly).map(c => c.words.join(" "))).toEqual(["withdraw"]);
   });
 });
 

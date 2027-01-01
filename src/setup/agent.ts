@@ -13,6 +13,7 @@ import { colourOn, marks, paintLines, rows, type Marks } from "../core/style.ts"
 import { VERSION } from "../core/version.ts";
 import { ACCESS_RECOVERY, CHECK_ACCESS, CHECK_CONSENT, CLI_PATH, forReader, KIT_CONSENT, LOCAL_GUIDE, MEASURE_CONSENT, NEVER, NEXT_LINES, READ_CONSENT, READ_SCOPE, RUN_CONSENT, RUN_STATUS, SERVICE_CONSENT, START_REVIEW, START_STEPS } from "../agent/text.ts";
 import type { Command } from "../commands.ts";
+import { typedSlug } from "../core/workspace-words.ts";
 
 /**
  * `rightnow setup agent --target NAME`: one agent alone. Without a target it is every agent on this computer (all.ts).
@@ -963,7 +964,7 @@ async function setupTarget(p: Parsed, io: Io, deps: SetupDeps): Promise<Result> 
       : who === null
         ? [`${m.wait} Not signed in${stopped ? ": the sign-in was stopped" : ""}`]
         : other
-          ? [`${m.wait} Signed in to ${who.workspace || "?"}, not ${workspace}`]
+          ? [`${m.wait} Signed in to ${who.workspace || "?"}, not ${typedSlug(workspace) ?? "the workspace you named"}`]
           : [];
   const lines = [
     ...head,
@@ -971,7 +972,7 @@ async function setupTarget(p: Parsed, io: Io, deps: SetupDeps): Promise<Result> 
     ...rows([...skillRows, ["version", moved], ["workspace", who === null ? null : who.workspace || "?"], ["sign-in", access],
       ["also found", others.length ? `${others.join(", ")} (rightnow guide prints their prompt)` : null]]),
     ...signLines,
-    ...(unverified ? [`${m.wait} Could not confirm workspace ${workspace}. Check rightnow whoami --json.`] : []),
+    ...(unverified ? [`${m.wait} Could not confirm ${typedSlug(workspace) ? `workspace ${workspace}` : "the workspace"}. Check rightnow whoami --json.`] : []),
     // A failed read or sign-in names its own step in its hint lines above.
     ...(failed !== null || unverified || who?.kitOnly
       ? []

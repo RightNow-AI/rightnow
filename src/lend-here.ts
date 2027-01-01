@@ -3,8 +3,9 @@ import { shortTime } from "./core/clock.ts";
 import { CliError, runPage } from "./core/errors.ts";
 import { atOnce, beside, CTRL_C, liveLine, moves } from "./core/live.ts";
 import { STOP_COSTS } from "./core/money.ts";
-import { AGAIN_SOON, RunEndUnknown } from "./core/own-takes.ts";
+import { AGAIN_SOON, NOBODY_STOPPED, RunEndUnknown } from "./core/own-takes.ts";
 import { emitError, fitHint, LEFT, ownLine, personHint, type Io, type Result } from "./core/output.ts";
+import { LENT_AT, LENT_ELSE } from "./core/packages.ts";
 import { AGAIN_MS, OFFER_PRESS, OFFER_PRESS_UNUSED, PAID_PRESS, pressCounts } from "./core/press.ts";
 import type { Marks } from "./core/style.ts";
 import { freeNumbers, readGpus } from "./machine/doctor.ts";
@@ -45,7 +46,7 @@ export const SAYS = {
   unsaid: (id: string): string => `You asked to stop run ${id}. RightNow did not confirm it. Try again:`,
   another: "Nothing new was lent and nothing was ordered. For a run on another computer, add --no-lend.",
   back: "It works on this computer, and no window lends it now. With your yes it goes on here.",
-  page: (line: string): string => `Nothing was ordered. Add --no-lend to the same line to see the Start page. On the other computer, run ${line}`,
+  page: (lines: readonly string[]): string => ["Nothing was ordered. Add --no-lend to the same line to see the Start page. On the other computer, run:", ...lines, LENT_ELSE].join("\n"),
   pageOver: "The Start page ran out. The same line makes a new page.",
   // From Start on.
   taking: "Start was pressed. Taking the run",
@@ -91,7 +92,7 @@ export type Heard = { code: string; until: number; unused?: true } | { order: Ta
 /** The page is done waiting. The person's stop remains available if a run arrives. */
 type LendIo = Io & { depart?: AbortSignal };
 /** What the lending needs of the check: the hours that were typed, and how many GPUs the run takes. */
-export interface LendAsk { between?: string; count?: number; longest?: number; workspace_id: string; /** The run's model, so that the yes names it for the download of its files. */ model?: string; revision?: string; /** The folder of the person's own model, made from that one. Nothing is downloaded then. */ folder?: string; /** It goes on with the run that waits here, and with no other. */ resumes?: true }
+export interface LendAsk { between?: string; count?: number; longest?: number; /** The person chose a longer level for it. */ long?: true; workspace_id: string; /** The run's model, so that the yes names it for the download of its files. */ model?: string; revision?: string; /** The folder of the person's own model, made from that one. Nothing is downloaded then. */ folder?: string; /** It goes on with the run that waits here, and with no other. */ resumes?: true }
 /** The road to a run on this computer, where this release has it. A test plays it. */
 export interface Lend {
   /** What stands here already, by the files of an earlier start alone. `works`: a window lends this computer now. `away`: where that window is, if this program cannot see it. `stopped`: its person stopped it, and RightNow did not confirm that yet. */
@@ -119,10 +120,10 @@ export const ownLend = (own: Own, env: Record<string, string | undefined> = proc
     // An offer that nobody holds any more is none.
     return here && (works || here.what !== "offer") ? { what: here.what, run: here.run, works, ...(itself && { itself }), ...(away && { away }), ...(unsure && { unsure }), ...(stopped && { stopped }), ...(waits && { waits }) } : null;
   },
-  async start({ between, count, longest, workspace_id, model, revision, folder, resumes }, io, heard) {
+  async start({ between, count, longest, long, workspace_id, model, revision, folder, resumes }, io, heard) {
     const typed = ["connect", ...(between === undefined ? [] : ["--between", between]),
       ...(folder ? ["--model", folder, ...(model ? ["--made-from", model] : [])] : [...(model === undefined ? [] : ["--fetch-model", model]), ...(revision ? ["--revision", revision] : [])])];
-    return await own.connectHere(parse(typed, new Set(own.connectCommand.booleans)), io, { heard, workspace_id, one_window: true, checked_count: count, ...(io.depart && { depart: io.depart }), ...(resumes && { resumes }), ...(longest !== undefined && { longest }) });
+    return await own.connectHere(parse(typed, new Set(own.connectCommand.booleans)), io, { heard, workspace_id, one_window: true, checked_count: count, ...(io.depart && { depart: io.depart }), ...(resumes && { resumes }), ...(longest !== undefined && { longest }), ...(long && { long }) });
   },
   left: () => own.leftHere(env, own.ownRoot(env)).map(l => l.why === "runs" ? `process ${l.pid} of ${l.path}` : l.path),
 });
@@ -249,7 +250,7 @@ export function lending(begin: (io: LendIo, heard: (what: Heard) => void) => Pro
     shown.resolve();
     moved.resolve();
   });
-  return { code: () => now.code, codes: then => { tells = then; }, until: () => now.until, order: () => now.order, ended: () => now.ended, broke: () => now.broke, shown: shown.promise, moved: moved.promise, over, stop: () => { pressed = true; stop.abort(); }, stopping, takeBack: () => depart.abort(),
+  return { code: () => now.code, codes: then => { tells = then; }, until: () => now.until, order: () => now.order, ended: () => now.ended, broke: () => now.broke, shown: shown.promise, moved: moved.promise, over, stop: () => { pressed = true; stop.abort(); }, stopping, takeBack: () => depart.abort(NOBODY_STOPPED),
     unused: () => unused, paid: () => { paid = true; if (now.ended === null && ends()) io.holds = CTRL_C.run; }, free: () => { free = true; }, owed: () => paid && !free && now.order === null };
 }
 
@@ -263,7 +264,7 @@ export function endedSays(ended: Ended): string {
 /** The window that both halves share, as the command in it has it (person-order.ts). */
 export interface Shared { io: Io; env: Record<string, string | undefined>; m: Marks; now(): number; say(line: string): void; quiet(line: string): void; run(argv: readonly string[], io: Io): Promise<Result> }
 /** A sentence of the table for this window, two spaces in and no wider than the usual terminal. */
-export const told = (text: string): string => fitHint(text, 76).split("\n").map(line => `  ${line}`).join("\n");
+export const told = (text: string): string => text.split("\n").flatMap(line => line.startsWith(`${LENT_AT} `) ? [line] : fitHint(line, 76).split("\n")).map(line => `  ${line}`).join("\n");
 /** The same behind a mark. */
 export const marked = (mark: string, text: string): string => `${mark}${told(text).slice(1)}`;
 const clock = (ms: number): string => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;

@@ -10,7 +10,7 @@ import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
 import { checkKit } from "../src/kit/run.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { kitPullCommand } from "../src/remote.ts";
-import { fakeApi, makeKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
+import { fakeApi, makeKit, signKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
 
 // `rightnow deploy RUN` on a machine that cannot serve the kit, with the real kit pull (the test key only) and the real
 // kit check, against the local fake API. An agent runs the same line again while the deploy moves on, so a machine that
@@ -135,6 +135,26 @@ describe("rightnow deploy on a machine that cannot serve the kit", () => {
     expect(typed.next).toBeUndefined();
     expect(typed.data).toMatchObject({ gpu: "h100", kit_gpu: "NVIDIA B200", kit_gpu_count: 1 });
     expect(calls).toEqual(["pull", "check", "pull --gpu h100"]);
+  });
+
+  test("a kit folder and a --gpu that is only a part of its GPU's name: this computer's own GPU decides, and with none read the kit's name is said", async () => {
+    const run = "run_dmsis1", k = makeKit(run, stdFiles()), list = JSON.parse(k.manifest);
+    list.order.gpu_name = "NVIDIA B200 Ti";
+    const manifest = JSON.stringify(list);
+    api.kits.set(run, { ...k, manifest, signature: signKit(manifest, k.key_id) });
+    const home = join(root, run), calls: string[] = [];
+    const pull = kitPullCommand({ keys, session: async () => session });
+    await pull.run(parse(["kit", "pull", run, "--dir", home]), io);
+    const dir = join(home, `kit-kit_${run}`);
+    const e = await refusal(deploy({ id: run, dir, gpu: "b200", io }, real({ ...B200, gpu: null, gpus: null }, calls), LINUX));
+    expect([e.code, e.message]).toEqual(["kit_not_offered", "The kit in this folder is for NVIDIA B200 Ti."]);
+    expect(e.hint).toBe("Nothing was started. b200 can be another GPU, and the GPU here could not be held against the kit's. If the kit's GPU is the one you mean, run the same line without --gpu.");
+    // The sister card itself, read here: the kit was made for another GPU, and no line sends anybody on with the word that was typed.
+    const other = await refusal(deploy({ id: run, dir, gpu: "b200", io }, real(B200, calls), LINUX));
+    expect(other.code).toBe("kit_does_not_fit");
+    expect(other.hint).toContain("with 1x NVIDIA B200 Ti");
+    expect(other.hint).not.toContain("--gpu");
+    expect(calls).toEqual(["check", "check"]);
   });
 
   test("Linux with another engine build: kit_does_not_fit, and the hint names the engine to install", async () => {

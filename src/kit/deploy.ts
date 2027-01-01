@@ -29,7 +29,7 @@ import { installSteps, type EngineLines } from "./engine.ts";
 import { homeKit, readHome, resolveKitDir } from "./home.ts";
 import { checkedWorker, kitOpensOnce, onLinuxHint, openKit, readDetached, requireLinux, unreadHint } from "./local.ts";
 import { ID } from "./manifest.ts";
-import { checkExpectedKit, EXPECT_KIT_PARAM, gpuNamed, kitSelectionChanged, MANIFEST_FILE } from "./pull.ts";
+import { checkExpectedKit, EXPECT_KIT_PARAM, gpuNamed, kitForGpu, kitSelectionChanged, MANIFEST_FILE } from "./pull.ts";
 import { ALLOW_UNREAD_PARAM, OtherKitHistory, RECEIPT_LOST, checkKit, countsVerified, deployWarmRef, engineText, homeModelStatus, lastVerifyNext, loadWords, serverKit, sharedLook, verifyKit, verifyLines, warmKit, type DeploySelection, type NotVerifiedWhy } from "./run.ts";
 import { readRun, uncertainPost, unconfirmedReport } from "./verification-post.ts";
 import { OTHERS_REACH, OTHERS_REACH_LINES } from "./step-serve.ts";
@@ -267,7 +267,7 @@ function doesNotFit(checked: Record<string, unknown>, fit: Record<string, unknow
   const get = install.length > 0 ? `Get ${engine ?? "that engine"} with ${install.join(" or ")} then run the same line again where that engine runs: ${o.same}`
     : `Install ${engine ?? `the engine build it was made for (${which})`} on this machine, then run the same line again: ${o.same}`;
   const selection = o.again.arguments.gpu;
-  const selected = typeof selection === "string" && typeof order.gpu_name === "string" && gpuNamed(order.gpu_name, selection)
+  const selected = typeof selection === "string" && typeof order.gpu_name === "string" && kitForGpu(order.gpu_name, selection)
     ? selection : undefined;
   const selectedKit = o.again.arguments["expect-kit"];
   const hint = fit.gpu === "false"
@@ -614,7 +614,7 @@ async function deployOnce(o: { id: string; expectKit?: string; backgroundWarm?: 
   // A direct folder skips pull. Check its signed identity and order before
   // either kind of kit can give model advice, including on a later recheck.
   const check = async (model?: string, expected = o.expectKit, io?: Io) => {
-    const beforeModel = (report: Record<string, unknown>) => {
+    const beforeModel = (report: Record<string, unknown>, looked = false) => {
       if (report.run_id !== o.id) {
         throw new CliError("kit_other_run", "That folder holds the kit of another run.", "refused",
           `Nothing was started. Confirm the original run ID, kit and model folders. Keep --dir on any approved retry.${noSend ? " Keep --no-send too." : ""}`,
@@ -632,11 +632,17 @@ async function deployOnce(o: { id: string; expectKit?: string; backgroundWarm?: 
         throw new CliError("kit_not_offered", "This kit does not confirm the GPU type you asked for.", "refused",
           `Nothing was started. Check the GPU type with rightnow kit check ${shellQuote(kitDir)}.`);
       }
+      // A part of the name can be a sister card's. The pull asked RightNow, or this computer's own GPU is the kit's. With neither, the name whole.
+      const here = record(report.fits).gpu ?? record(report.this_machine).gpu;
+      if (looked && o.gpu !== undefined && typeof name === "string" && pulled.kit_dir === undefined && here !== "true" && here !== "false" && !kitForGpu(name, o.gpu)) {
+        throw new CliError("kit_not_offered", `The kit in this folder is for ${name}.`, "refused",
+          `Nothing was started. ${o.gpu} can be another GPU, and the GPU here could not be held against the kit's. If the kit's GPU is the one you mean, run the same line without --gpu.`);
+      }
       return folder;
     };
     const result = await steps.check(kitDir, model, io, { beforeModel, online });
     const report = record(result.data);
-    return { result, report, folder: beforeModel(report) };
+    return { result, report, folder: beforeModel(report, true) };
   };
   const { result: kitSaid, report: checked, folder: checkedDir } = await check(o.model, o.expectKit, o.io);
   log.push({ step: "check", result: "done" });
@@ -1274,7 +1280,7 @@ export const DEPLOY_COMMAND: Command = {
     const part = hint === undefined && isRunPart(typed);
     if (!part) requireRunId(typed, hint ?? "Find it with: rightnow runs --json");
     const gpu = str(p, "gpu")?.toLowerCase();
-    if (gpu !== undefined && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(gpu)) throw usage("--gpu takes a GPU type as RightNow names it, such as b200.");
+    if (gpu !== undefined && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(gpu)) throw usage("--gpu takes a GPU type as RightNow names it.", "With a sign-in, rightnow catalog lists each one.");
     const expectKit = str(p, "expect-kit");
     checkExpectedKit(expectKit);
     const id = part ? await (await import("../remote.ts")).wholeRunId(typed, io, true) : typed;

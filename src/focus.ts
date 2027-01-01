@@ -1,5 +1,6 @@
 import { CliError } from "./core/errors.ts";
 import { ERRORS } from "./core/codes.ts";
+import { wishIn, wishOf, wishSays, type Offered, type Wish } from "./wishes.ts";
 
 /**
  * What the buyer wants a run to work on: up to five goals, the most important first, each with one number or none. A closed
@@ -27,23 +28,56 @@ const WORDS: Readonly<Record<string, { none: string | null; with: (n: string, on
 };
 /** The goals that this version has words for. RightNow may take others: its catalog says which stand today. */
 export const GOALS: readonly string[] = Object.keys(WORDS);
-/** What people call these goals. It only names the goal in a refusal, and nothing is ever set by it. */
+/** The usual names of the same measure. Each says one goal and no other, so it is taken as that goal. */
+const SAME: Readonly<Record<string, readonly string[]>> = {
+  first_word: ["ttft", "first_token", "time_to_first_token", "first_output"],
+  words_after: ["tpot", "itl", "inter_token_latency", "time_per_output_token"],
+  at_once: ["concurrency", "concurrent_users", "concurrent_requests"],
+  all_together: ["rps", "qps", "requests_per_second", "requests_per_sec"],
+};
+/** What people call these goals. A word that is not in SAME may mean another thing: it only names the goal in a refusal, and nothing is ever set by it. */
 const CALLED: Readonly<Record<string, readonly string[]>> = {
   whole_answer: ["latency", "answer_time", "response_time"],
-  first_word: ["ttft", "first_token", "time_to_first_token", "first_output"],
-  words_after: ["tpot", "itl", "inter_token_latency"],
-  at_once: ["concurrency", "concurrent_users", "concurrent_requests", "users"],
-  all_together: ["throughput", "rps", "qps", "requests_per_second", "requests_per_sec"],
+  first_word: SAME.first_word!,
+  words_after: SAME.words_after!,
+  at_once: [...SAME.at_once!, "users"],
+  all_together: ["throughput", ...SAME.all_together!],
   cost: ["price", "lower_cost", "cheaper"],
   longest_text: ["context", "context_length", "long_context"],
   less_memory: ["memory", "vram", "gpu_memory"],
   ready_sooner: ["cold_start", "startup"],
 };
+/** Seconds as ms, with no dust of the multiplication behind the point. */
+export const inMs = (s: string): number => Math.round(Number(s) * 1e6) / 1e3;
 /** The goal that such a word stands for, with or without its unit behind it. */
 export const goalMeant = (word: string): string | undefined => {
-  const w = word.trim().toLowerCase().replaceAll("-", "_").replace(/_(?:ms|s|gb)$/, "");
+  const w = word.trim().toLowerCase().replaceAll("-", "_").replace(/^target_|_(?:ms|s|gb)$/g, "");
   return Object.keys(CALLED).find(goal => goal === w || CALLED[goal]!.includes(w));
 };
+/**
+ * The goal that such an item means, written as --focus takes it: ttft:300 is first_word:300. In a sentence it is the goal
+ * whose name stands there, with the number before ms or s. It only goes into a refusal, like the word above.
+ */
+export function goalAs(item: string): string | undefined {
+  const m = /^\s*([\w-]{2,40})(?:\s*[:=]\s*(\d{1,9}(?:\.\d{1,3})?)\s*(ms|s)?)?\s*$/i.exec(item), said = `_${item.slice(0, 200).toLowerCase().replace(/[^a-z0-9.]+/g, "_")}_`;
+  const goal = goalMeant(m?.[1] ?? item) ?? (m ? undefined : Object.keys(CALLED).find(g => [g, ...CALLED[g]!].some(w => w.includes("_") && said.includes(`_${w}_`))));
+  const [, n, unit] = m ? [m[0], m[2], m[3] ?? /[_-](m?s)$/i.exec(m[1]!)?.[1]] : /_(\d{1,9}(?:\.\d{1,3})?)_?(ms|s)_/.exec(said) ?? [];
+  return goal && goal + (n === undefined ? "" : `:${unit?.toLowerCase() === "s" && goal !== "ready_sooner" ? inMs(n) : n}`);
+}
+/**
+ * The goal that an item says by the usual name of the same measure, or by its own name with a unit, written as --focus takes
+ * it: ttft:300 and time-to-first-token:0.3s are first_word:300. Undefined: it is written so already, or may mean another thing.
+ */
+export function usualGoal(item: string, offered?: Offered): string | undefined {
+  const m = /^\s*([a-z][a-z_-]{1,39}?)(?:\s*[:=]\s*\d{1,9}(?:\.\d{1,3})?\s*(ms|s)?)?\s*$/i.exec(item), word = m?.[1]!.toLowerCase().replaceAll("-", "_");
+  if (!word || offered?.some(o => o.goal === word)) return undefined;
+  const plain = word.replace(/^target_|_(?:ms|s)$/g, ""), timed = m![2] !== undefined || /_(?:ms|s)$/.test(word), goal = GOALS.find(g => g === plain || SAME[g]?.includes(plain));
+  if (!goal || timed && !WORDS[goal]!.unit.startsWith("ms")) return undefined;
+  // Its own name in other letters is no usual name: the goal is written as the Start link writes it.
+  if (goal === plain && /[A-Z]/.test(m![1]!)) return undefined;
+  const as = goalAs(item);
+  return as === item.trim() ? undefined : as;
+}
 /** Which goals stand today is the catalog's to say. */
 export const GOALS_LISTED = "rightnow catalog --json names in data.focus_offered the goals that a run takes today, and none where that line is missing.";
 /** Behind the list of goals. One that nothing here has a word for is told as it is. */
@@ -88,12 +122,24 @@ export const reachedRows = (all: readonly Reached[], ended: boolean): [string, s
 
 const notTaken = (which: string, message: string, offered?: readonly GoalOffer[], hint: string = ERRORS.focus_not_taken.next): CliError => new CliError("focus_not_taken", message, ERRORS.focus_not_taken.exit, hint,
   { data: { which, ...(offered && { focus_offered: offered }) }, retry: false });
-/** `whole_answer,at_once:32`, the same writing as in the Start link. Anything else is refused before a request. */
-export function parseFocus(text: string | undefined): Goal[] | null {
+/** A wish in a line that orders or records: it is never left out in silence, so the line is refused with what the wish means. */
+export const wishRefused = (wish: Wish, offered: Offered): CliError => new CliError("usage", wish.says, "usage",
+  [wishSays([wish], offered).slice(wish.says.length).trim(), "Run the same line without that word in --focus. Nothing was sent."].filter(Boolean).join(" "), { data: { flag: "focus", sent: false } });
+/** The same for a wish that the list took and the answer to this very order does not. */
+export const wishGone = (wish: Wish): CliError => new CliError("wishes_not_taken", wish.says, ERRORS.wishes_not_taken.exit, ERRORS.wishes_not_taken.next, { data: { about: wish.sent?.about }, retry: false });
+/** `whole_answer,at_once:32`, the same writing as in the Start link. Anything else is refused before a request. `offered`: RightNow's list, where it was read, so a word that it takes is a goal. */
+export function parseFocus(text: string | undefined, offered?: Offered): Goal[] | null {
   if (text === undefined) return null;
-  const goals = text.split(",").map(item => {
+  const goals = text.split(",").map(given => {
+    const item = usualGoal(given, offered) ?? given;
     const m = /^\s*([a-z][a-z_]{2,23})(?::(\d{1,9}(?:\.\d{1,3})?))?\s*$/.exec(item);
-    if (!m) throw new CliError("usage", "--focus takes goals with a number or none, the most important first: whole_answer,at_once:32.", "usage", `${(meant => meant ? `Did you mean ${meant}? ` : "")(goalMeant(item.split(":")[0]!))}It takes no sentence. The goals are ${GOALS.join(", ")}. ${GOALS_TODAY}`);
+    const wish = m ? offered?.some(o => o.goal === m[1]) ? undefined : wishOf(item) : wishIn(item);
+    if (wish) throw wishRefused(wish, offered);
+    if (!m) {
+      const meant = goalAs(item), goals = `It takes no sentence. The goals are ${GOALS.join(", ")}.`;
+      throw Object.assign(new CliError("usage", "--focus takes goals with a number or none, the most important first: whole_answer,at_once:32.", "usage", `${meant ? `Did you mean ${meant.split(":")[0]}? ` : ""}${goals} ${GOALS_TODAY}`),
+        { person: meant ? `Did you mean --focus ${meant}? It takes no sentence.` : goals });
+    }
     return { goal: m[1]!, value: m[2] === undefined ? null : Number(m[2]) };
   });
   if (goals.length > MOST_GOALS) throw notTaken("too_many", `A run takes at most ${MOST_GOALS} goals.`);
@@ -130,7 +176,7 @@ export function holdShape(goals: readonly Goal[], offered?: readonly GoalOffer[]
 
 /** Holds the goals to what is offered, before anything is sent. RightNow holds them again. */
 export function holdFocus(goals: readonly Goal[], offered: readonly GoalOffer[] | undefined): void {
-  if (!offered?.length) throw notTaken("not_measured_here", "RightNow takes no goals of your own for a run today.", undefined, "Nothing was asked or charged. Run the same check without --focus: each answer is then made faster, as always.");
+  if (!offered?.length) throw notTaken("not_measured_here", `A run cannot aim for a goal of your own today: ${goals.map(goalWords).join(", ")}.`, undefined, "Nothing was asked or charged. Run the same check without --focus: it costs nothing.");
   for (const g of goals) {
     const o = offered.find(x => x.goal === g.goal);
     if (!o) throw notTaken("unknown_goal", `A run cannot aim for ${g.goal} today.`, offered);

@@ -48,6 +48,8 @@ export interface Fake {
   meSlug: string | undefined;
   /** GET /me's `role`, when RightNow says whose rights the sign-in has (default: not said). */
   meRole?: unknown;
+  /** The same word beside a new sign-in's own answer (default: not said). */
+  tokenRole?: unknown;
   /** A run's events page (GET /optimizations/<id>/events): its order_state and poll_after_s. A run with none answers 404, as an older server does. */
   eventsAnswers: Map<string, Record<string, unknown>>;
   /** A run's detail one_job member (GET /optimizations/<id>/detail), as RightNow serves it once its switch is on. */
@@ -211,7 +213,7 @@ export function fakeApi(): Fake {
     const ref = "rt_" + rnd() + rnd();
     f.tokens.add(access);
     refresh.add(ref);
-    return { access_token: access, token_type: "Bearer", expires_in: f.expiresIn, refresh_token: ref, scope: "optimizations", workspace: { id: "ws_test01", name: "Test \u001b[31mWorkspace" } };
+    return { access_token: access, token_type: "Bearer", expires_in: f.expiresIn, refresh_token: ref, scope: "optimizations", workspace: { id: "ws_test01", name: "Test \u001b[31mWorkspace" }, ...(f.tokenRole !== undefined ? { role: f.tokenRole } : {}) };
   };
   const server = Bun.serve({
     port: 0,

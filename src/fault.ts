@@ -92,6 +92,8 @@ export function faultFolder(env: Env): string {
   return join(cacheRoot(env), "rightnow-faults");
 }
 
+const doctorStays = (argv: readonly string[] = process.argv): boolean => argv.includes("doctor") && !argv.includes("--network");
+
 export class FaultLog {
   constructor(readonly commands: () => readonly string[], private readonly o: Options = {}) {}
 
@@ -220,10 +222,15 @@ export class FaultLog {
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);
       if (automatic && !retry && stop.signal.aborted && !signal?.aborted && this.door && this.automatic()) {
-        // Keep a reference only. Expiry, opting out or a changed privacy statement cancels the retry.
-        replaceKitFile(join(this.folder, "retry"), createHash("sha256").update(agree(this.door)).update(body).digest("hex"));
+        // Expiry, opting out or a changed privacy statement cancels the retry.
+        this.later(report);
       }
     }
+  }
+
+  /** Sent with the next command, if this consent still stands then. Only a reference is kept. */
+  private later(report: Fault): void {
+    replaceKitFile(join(this.folder, "retry"), createHash("sha256").update(agree(this.door!)).update(JSON.stringify(report)).digest("hex"));
   }
 
   async retry(): Promise<void> {
@@ -231,6 +238,8 @@ export class FaultLog {
       // Startup expires the local notes even when this build cannot send reports.
       const entries = this.history();
       if (!this.door || !this.automatic()) return;
+      // Doctor opens no address without --network, so the kept report waits for the next command.
+      if (doctorStays()) return;
       const file = join(this.folder, "retry");
       if (!ownerOnlyProfilePath(file, false) || lstatSync(file).size !== 64) return;
       const key = readFileSync(file, "utf8");
@@ -242,12 +251,14 @@ export class FaultLog {
     } catch { /* No retry can hold up the next command. */ }
   }
 
-  async record(command: string, error: unknown, shown: CliError, io: Io): Promise<void> {
+  /** `stays`: a doctor without --network, which opens no address. What it has to report goes with the next command. */
+  async record(command: string, error: unknown, shown: CliError, io: Io, stays = doctorStays()): Promise<void> {
     try {
       const report = this.keep(command, error, shown, io);
       if (!report || !this.door || io.signal?.aborted || !this.maySend() || !this.privateFolder(false)) return;
       const consent = join(this.folder, "always");
       let automatic = this.automatic();
+      if (automatic && stays) return this.later(report);
       if (!automatic) {
         if (lstatSync(consent, { throwIfNoEntry: false }) || io.entry !== "shell" || io.json || io.noQuestion ||
             !(this.o.person ?? personHere)(io, this.env)) return;

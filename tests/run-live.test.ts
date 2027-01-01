@@ -138,6 +138,7 @@ describe("runLiveLines", () => {
       "  target         10 ms per token with 8 requests at once, met",
       "  at most        USD 175.50",
       "  held           USD 175.50",
+      "  To stop it, press Stop run on its page.",
       "  3 tries, 1 kept",
       "    try 1   kept, 20.00% faster than stock",
       "    try 2   not faster",

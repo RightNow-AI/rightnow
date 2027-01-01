@@ -1,8 +1,8 @@
 {
  "schema": "rightnow-own-program.v1",
  "program": {
-  "version": "0.5.10",
-  "sha256": "243cdab0b4da1fc469cab62c85403d5e433d6d8585c821b72c5b5bc83d652c38",
+  "version": "0.5.11",
+  "sha256": "7251c492b50b5d90bc66c11601c81df677d885c1087f653af02f88e0331f2b84",
   "keys": [
    "work-2027-01-a"
   ]

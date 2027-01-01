@@ -3,6 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { apiBase, byDeadline, onlyRoutes } from "./api/client.ts";
 import { authorizeWords, bodySha, sureFit } from "./ask-first.ts";
+import { typedSlug } from "./core/workspace-words.ts";
 import { LAST_SECONDS_MS } from "./auth/login.ts";
 import { current } from "./auth/session.ts";
 import { store, type Pending } from "./auth/store.ts";
@@ -23,24 +24,28 @@ import { asTask, awayLine, awayStep, carriesYes, event, fitsAnswer, humanWaitLin
 import { LENT_GET } from "./core/packages.ts";
 import { checkedWorkspaceId, expectedWorkspace, pinOf, selectedRunModel, SLUG } from "./core/read-workspace.ts";
 import { typedKind } from "./gpu-spelling.ts";
+import { seenList } from "./known-words.ts";
+import { lookList } from "./look.ts";
 import { generalGpuAdvice, gpuStandsHere, unreadAdvice, type Report } from "./machine/doctor.ts";
+import { LEVEL_ASK, levelName, levelOf, levelQuestion, levelSays, type Level, type LevelRow, ULTRA_TARGET } from "./level.ts";
 import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { hubName, hubNameLine, sameModel } from "./model-check.ts";
 import { modelsCommand } from "./models/road.ts";
 import { RECORD_PAIR } from "./one-face.ts";
-import { candidateWords, fitWords, GPU_KIND, type CandidateAnswer } from "./one-job.ts";
+import { candidateWords, fitWords, GPU_KIND, optionThere, type CandidateAnswer } from "./one-job.ts";
 import { placeSwitches, rootFirst, typedSpot, unplaced } from "./place.ts";
-import { hereLine, RENT_GPU } from "./own/able.ts";
-import { foldersOpen, ownCommand } from "./own/road.ts";
+import { hereLine, RENT_GPU, systemHeld } from "./own/able.ts";
+import { foldersOpen, ownCommand, programRoad } from "./own/road.ts";
 import { asPerson, type inProcess } from "./person-order.ts";
 import { copyParsed, personHere } from "./profiles/profiles.ts";
+import { COUNTS_MS, readShopNow, shutSays, type ShopNow } from "./shop-now.ts";
 import { signInDay } from "./sign-in-day.ts";
-import { CARD_DIFFERENCE, checkLine, ESTIMATE_TEXT, holdsBoard, JSON_BROWSER_WAIT_S, LATE, localSignIn, closedOrderFolder, folderAdvice, modelPath, ORDERED_FOR, pinHolds, requireVisibleCount, takesFolders, validatePreparation, within, type CheckData } from "./remote.ts";
+import { CARD_DIFFERENCE, checkLine, ESTIMATE_TEXT, holdsBoard, JSON_BROWSER_WAIT_S, LATE, localSignIn, meantFlag, closedOrderFolder, folderAdvice, folderSays, modelPath, ORDERED_FOR, pinHolds, requireVisibleCount, takesFolders, validatePreparation, wishesHeld, within, type CheckData } from "./remote.ts";
 import { newStartAttempt, PAGE_OPENED, validStartAttempt } from "./start-return.ts";
 
 // Opt in by name. No future option on check, connect or optimize becomes an input here.
 const SETTINGS = ["gpu", "count", "revision", "converted-copy-of", "target-ms", "at-load", "usual-load", "brief", "answers", "focus", "sizes",
-  "preference", "half-precision", "shared-card", "personal", "own", "ours", "between", "workspace", "workspace-id"];
+  "preference", "half-precision", "shared-card", "level", "personal", "own", "ours", "between", "workspace", "workspace-id"];
 /**
  * Everything that preparing may ask RightNow for, in every option and every state: who is signed in and the sign-in itself, the
  * list, the check, the Start page and what became of it. An order, a lent computer, a payment and a file are not on it, so
@@ -76,21 +81,45 @@ export function prepareCommand(check: Command, run: ReturnType<typeof inProcess>
   };
 }
 
+/** An order to a coding agent: it names a member of the answer, its next step, or the person whom the agent speaks to. */
+const TO_AGENT = /\bdata\.[a-z_]|\b(?:the|your) person\b|\b(?:run|follow|use|in) next\b|\bend your turn\b|\bask (?:them|which|whether)\b|^Ask before\b|\bif they\b|\btheir (?:yes|confirmation|word)\b/i;
+/**
+ * What is told to an agent, as whoever sits at the terminal reads it. What they are asked to do is said to them, a member that holds words
+ * is those words, and every other order to the agent falls away: its line stands below.
+ */
+export function asPersonReads(text: string, data: object = {}): string {
+  const out: string[] = [], add = (s: string) => { if (s && !out.join(" ").includes(s)) out.push(s); };
+  for (const said of text.split(/(?<=[.!?])\s+/)) {
+    const told = said.replace(/^(?:Tell|Show) the person (?:first|this too|this): /, ""), does = /^(?:Ask|Tell) the person to ([a-z])(.*)$/s.exec(told);
+    const one = does ? does[1]!.toUpperCase() + does[2]!.replace(/\btheir\b/g, "your").replace(/\bthey\b/g, "you") : told;
+    if (!TO_AGENT.test(one)) { add(one); continue; }
+    for (const [, path] of one.matchAll(/\bdata\.([a-z_]+(?:\.[a-z_]+)*)/g)) {
+      const value = path!.split(".").reduce<unknown>((at, key) => (at as Record<string, unknown> | null | undefined)?.[key], data);
+      if (typeof value === "string" && /\s/.test(value) && !TO_AGENT.test(value)) add(value);
+    }
+  }
+  return out.join(" ");
+}
+
+/** An agent asks its person for leave. At the terminal there is no "I": the same question names what the command does. */
+const asCommand = (text: string): string => text.replace(/, and may I ([a-z])/g, (_, first: string) => `? ${first.toUpperCase()}`)
+  .replace(/\bMay I ([a-z])/g, (_, first: string) => first.toUpperCase()).replaceAll("I would send only this:", "It sends only this:");
 /** A person sees the question and its exact command, never the agent's JSON instructions.
  * The terminal already prints the browser link, code and follow-up for a human action. */
 function inTerminal(result: Result, io: Io): Result {
-  const { state, reason, warns, card, say, question, resume, missing, if_no } = result.data as {
-    state?: string; reason?: string; warns?: string; card?: string; say?: string; question?: string; resume?: Next; missing?: object; if_no?: Next;
+  const { state, reason, warns, card, say, question, resume, missing, if_no, if_level } = result.data as {
+    state?: string; reason?: string; warns?: string; card?: string; say?: string; question?: string; resume?: Next; missing?: object; if_no?: Next; if_level?: Partial<Record<Level, Next>>;
   };
   if (result.human) return result.text !== undefined ? result : { ...result, text: state === "ready" ? result.human.say : "" };
   // A recording can be reviewed in a second shell. Do not shorten its workspace ID away.
   const line = (step: Next) => humanWaitLine(state === "record" ? ownLine(...step.argv.slice(1)) : nextLine(step, true), io);
-  const text = result.text ?? say;
+  const told = result.text ?? (say && asCommand(say)), text = told && state !== "record" && TO_AGENT.test(told) ? asPersonReads(told, result.data as object) || "This can't go on here yet." : told;
   if ((!text && !question) || (result.text !== undefined && state !== "record" && state !== "stopped")) return result;
   const next = result.next?.[0], yes = result.ifYes ?? (state === "record" && next?.argv[1] === "models" ? next : undefined), record = (result.data as Check).record;
   const lines = [warns, card, state === "waiting" ? text?.replace("Use next to keep watching.", "Run the command below to keep watching.") : text, question];
   // What is missing here is installed first, and a run goes on without it too: each answer has its own line.
   if (yes && missing && if_no) lines.push("Once it is installed, run:", line(yes), "To go on without it, run:", line(if_no));
+  else if (yes && if_level) for (const [level, step] of [["default", yes], ...Object.entries(if_level)] as [Level, Next][]) lines.push(`For ${levelName(level)}, run:`, line(step));
   else if (yes && runnable(yes)) {
     const connect = yes.argv[1] === "connect" && resume;
     lines.push(connect && state === "lend" ? "Only if you agree to connect these GPUs, run:" : "Only if you agree, run:", line(yes));
@@ -121,7 +150,7 @@ type Preview = {
   link_says?: string;
   for_start_page?: { answers?: string; usual_load?: number; between?: string };
 };
-type Check = Partial<CheckData> & { requested_revision?: string; candidates?: CandidateAnswer[]; gpu_says?: string; this_computer?: { reason: string; says: string }; review_required?: boolean; start_unconfirmed?: boolean };
+type Check = Partial<CheckData> & { requested_revision?: string; candidates?: CandidateAnswer[]; gpu_says?: string; wish_says?: string; this_computer?: { reason: string; says: string }; review_required?: boolean; start_unconfirmed?: boolean };
 const forPerson = (c?: Check) => typeof c?.says?.fact === "string" ? { says: c.says, ...(c.record && { record: c.record }), ...(c.also && { also: c.also }), ...(c.also_left_out && { also_left_out: c.also_left_out }) } : {};
 
 /**
@@ -130,11 +159,21 @@ const forPerson = (c?: Check) => typeof c?.says?.fact === "string" ? { says: c.s
  */
 const SIGN_IN_WAYS = "A page opens here, or you get an address to open.";
 
+/** Said before the question while no run starts: with a yes the model is still checked, and the page waits for the hour. */
+const PAGE_LATER = "The Start page opens once RightNow takes new runs again. Repeat the same line then.";
+/** Whether a run starts right now, by RightNow's public list. That look carries neither the model nor the workspace, and a list that does not come in a moment says nothing. */
+async function shopToday(signal?: AbortSignal): Promise<ShopNow | undefined> {
+  const seen = seenList(Date.now(), COUNTS_MS)?.list;
+  if (seen) return seen.shopNow;
+  const list = await lookList(apiBase(), AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(3_000)])).catch(() => null);
+  return list ? readShopNow(list) : undefined;
+}
+
 function question(d: Preview, w: Workspace | null, ended: boolean, pin: string | null): string {
   const page = d.for_start_page;
   const settings = [page?.answers && `answers ${page.answers}`, page?.usual_load && `usual load ${page.usual_load}`, page?.between].filter(Boolean);
   return [
-    `May I check fit and cost with RightNow and prepare the Start page${w || pin ? ` in your workspace ${w?.slug ?? pin}` : " in the workspace you authorize"}?`,
+    `May I check fit and cost with RightNow and prepare the Start page${w || pin ? ` in your workspace${typedSlug(w?.slug ?? pin) ? ` ${w?.slug ?? pin}` : w ? ` (ID ${w.id})` : ""}` : " in the workspace you authorize"}?`,
     [d.link_says, d.ask].filter(Boolean).join(" "),
     `The page can receive these settings and the check result${settings.length ? `, with ${settings.join(", ")}` : ""}.`,
     ...(!page?.answers ? ["The Start page uses the default from the check, otherwise identical answers. You can choose with --answers."] : []),
@@ -166,11 +205,17 @@ function stopped(reason: string, say: string, r?: Result): Result {
     const { fact, next } = c.says;
     say = [c.reopens_utc ? `${fact} ${next}` : `${next} ${fact}`, ...(c.also ?? []).map(pair => `${pair.next} ${pair.fact}`)].join(" ");
   }
-  return { command: "prepare", exit: r?.exit ?? "refused", text: say,
-    data: { state: "stopped", reason, say, next_step, ...Object.fromEntries(named), ...forPerson(c), ...(checked && { checked }), ...(c?.open_order_id && { open_order_id: c.open_order_id }),
+  // While a run also starts from their own program, whatever waits for the person's yes is a question and no refusal. An agent that is told to wait at a stop asks it.
+  const asks = !!r?.ifYes && programRoad() !== null;
+  // A terminal writes the line of such a question itself, under what is said (inTerminal).
+  return { command: "prepare", ...(!asks && { exit: r?.exit ?? "refused", text: say }),
+    data: { state: asks ? "ask" : "stopped", reason, say, next_step, ...Object.fromEntries(named), ...forPerson(c), ...(checked && { checked }), ...(c?.open_order_id && { open_order_id: c.open_order_id }),
       ...(c?.review_required && { review_required: true }), ...(c?.start_unconfirmed && { start_unconfirmed: true }) },
     ...(r?.human && r.human.action !== "start_run" && { human: r.human }), ...onwards(r) };
 }
+
+/** A fact of this computer ends with this computer's number, whoever read it, as rightnow connect ends. Only a word of RightNow that nobody could read is the network's. */
+const hereExit = (reason: string) => reason === "word_unread" ? "network" as const : "machine" as const;
 
 const AFTER_LEND = "Show the person data.card and data.say, where given, then data.question whole, word for word, and end your turn. Never answer for them. Only with their yes run data.if_yes.argv on the GPU computer. " +
   "With no shell there, give them that command and wait for them to confirm its status. Keep a running call open. Show any new question and wait for its own yes. Use data.resume at getting_ready or offered, even before a code appears.";
@@ -210,6 +255,8 @@ async function recording(r: Result, first: string | undefined, p: Parsed, worksp
   if ((found || waits) && first?.includes(RECORD_PAIR)) {
     const say = found ? `A recording for this model and commit is here. ${RECORD_PAIR} The recording stays on this computer.`
       : `${RECORD_PAIR} If you make a recording, keep it on this computer.`;
+    const road = programRoad();
+    if (road) return { command: "prepare", ifYes: road.write(), data: { state: "ask", question: road.QUESTION, say: `${say} ${road.YOURS}`, next_step: `Do not send the recording. ${road.STEP}` } };
     return { command: "prepare", text: say, data: { state: "record", say, next_step: "Tell the person data.say. Do not send the recording." } };
   }
   const next = found || waits ? checkLine(copyParsed(p, { words: ["check", record.model] }),
@@ -225,13 +272,19 @@ async function recording(r: Result, first: string | undefined, p: Parsed, worksp
   }
   const recorded = found ? `A recording for this model and commit is here: ${record.file}. The file was last changed at ${record.modified}.${asks ? " This computer has no note that it was made here. Is it yours?" : ""}` : waits ? "Run your program once to its end. Then I go on with its recording." : first;
   const say = [typed !== named && sameModel(typed, named) && hubNameLine(named), waits && priority ? "Start your program twice with the same inputs. Let it finish each time." : recorded].filter(Boolean).join(" ");
-  const step = waits ? priority ? "Tell the person data.say. Then run data.resume." : models.RUN_FIRST : !found ? models.MISSING_STEP : `${asks ? "Ask the person data.say and end your turn. If it is theirs, run data.if_yes to preview the recording. If it is not, they move the file away and you run this line again." : "Run next to preview the recording."} Show it whole and wait for their yes before sending it.`;
+  const step = waits ? priority ? "Tell the person data.say. Then run data.resume." : models.runFirst() : !found ? models.missingStep() : `${asks ? "Ask the person data.say and end your turn. If it is theirs, run data.if_yes to preview the recording. If it is not, they move the file away and you run this line again." : "Run next to preview the recording."} Show it whole and wait for their yes before sending it.`;
   const places = (r.data as { places?: CandidateAnswer["places"] }).places;
   const answer = (show: boolean): Result => ({ command: "prepare", text: say, ...(asks || (!found && !waits) ? { ifYes: next } : !waits && { next: [next] }),
     // Where a recording is here already, "let it record one" is not what comes next.
     data: { state: "record", say, ...(waits && { resume: next }), ...(!found && !waits && { ...forPerson(r.data as Check), record: { line: nextLine(next, true) } }), ...(show && { places }), next_step: [show && "Show the rows in data.places as given.", step, RECORD_ON].filter(Boolean).join(" ") } });
   const full = answer(!!places?.length);
   return fitsAnswer(full) ? full : answer(false);
+}
+
+/** The model starts from the person's own program: that is a question to them, not an end, whichever way the check said it. */
+export function programAsks(data: unknown, yes: Next | null | undefined, text = "", step?: string): Result | null {
+  const road = data as { program_road?: boolean; question?: string; next_step?: string } | undefined;
+  return road?.program_road && road.question && yes ? { command: "prepare", text, ifYes: yes, data: { state: "ask", question: road.question, say: road.question, next_step: road.next_step ?? step } } : null;
 }
 
 function no(r: Result): Result {
@@ -243,9 +296,8 @@ function no(r: Result): Result {
     return stopped("review_required", "This check cannot prepare a Start page. Nothing was submitted. Review the request in the original workspace.",
       { command: "prepare", data: { review_required: true, checked: checkedOf(c) } });
   }
-  // The model starts from the person's own program: that is a question to them, not an end.
-  const road = r.data as { program_road?: boolean; question?: string; next_step?: string } | undefined;
-  if (road?.program_road && road.question && r.ifYes) return { command: "prepare", text: r.text ?? "", ifYes: r.ifYes, data: { state: "ask", question: road.question, say: road.question, next_step: road.next_step } };
+  const road = programAsks(r.data, r.ifYes, r.text);
+  if (road) return road;
   const reason = c.start_stop ?? c.why_exact ?? c.why ?? c.not_yet ?? c.not_startable ??
     (c.start_unconfirmed ? "start_unconfirmed" : c.open_order_id ? "open_run" : c.review_required ? "review_required" : "unknown");
   // Prepare starts again at its own preview. Never offer the raw replacement check alongside it.
@@ -472,7 +524,7 @@ function ready(w: Workspace, d: Preview, c: Check, page: Result, next: Next, cod
   const returned = (page.data as Check).model, model = sameModel(name, returned) ? returned : name;
   const summary = [
     model !== d.body.hf_repo && !human.say.includes(hubNameLine(model)) && hubNameLine(model),
-    `Workspace ${w.slug}. ${model} on ${device}.`, c.gpu_says,
+    `Workspace ${typedSlug(w.slug) ?? `ID ${w.id}`}. ${model} on ${device}.`, c.gpu_says, c.wish_says,
     code && !human.say.includes(code) && `Match this computer's code ${code} on Start.`,
     `Fit: ${one ? fitWords(one) : "unknown"}. At most ${usd(most)}. ${ESTIMATE_TEXT}`,
     c.before_yes && (!one || !sureFit(one)) && before,
@@ -497,10 +549,12 @@ function needs(p: Parsed): Result | undefined {
   const list = [
     ...(given === undefined ? [{ name: "model", question: "Which model should become faster? Its name on Hugging Face or the link of its page is enough." }] : []),
     ...(str(p, "gpu") === undefined ? [{ name: "gpu", question: bool(p, "ours") ? "Which GPU type?" : `Which computer has the GPU, this one or another? A computer you rent counts as yours. ${RENT_GPU}` }] : []),
+    ...(str(p, "level") === "ultra" && !p.flags.has("target-ms") && !p.flags.has("at-load") ? [{ name: "target", question: ULTRA_TARGET }] : []),
   ];
   if (!list.length) return;
   const first = list[0]!;
-  const hint = first.name === "model" ? "Run the same command with the full model name or link after rightnow prepare."
+  const hint = first.name === "target" ? "Run the same line with --target-ms MS and --at-load N."
+    : first.name === "model" ? "Run the same command with the full model name or link after rightnow prepare."
     : bool(p, "ours") ? "Give the GPU type with --gpu. One GPU is the default."
     : "Use --gpu here on the computer with the GPU. For another computer, run the same line there.";
   return { command: "prepare", text: first.question + "\n" + hint, data: { state: "ask", say: first.question, needs: list,
@@ -514,11 +568,12 @@ async function agentOrder(p: Parsed, io: Io, run: Run): Promise<Result> {
   const folder = made ? "folder" : (!linked || given === `${linked.model}/`) && modelPath(given, p.flags.has("revision"));
   if (folder && (made || [...p.flags.keys()].every(name => [...SETTINGS, "agreed", "watch"].includes(name)))) {
     if (foldersOpen() && bool(p, "ours")) throw usage("A model in a folder runs on your own GPUs.");
-    const open = foldersOpen() && !p.flags.has("watch") && await takesFolders(io.signal);
-    if (!open && made) throw closedOrderFolder();
-    throw folderAdvice(given, open, str(p, "made-from"), folder === "unread");
+    const unread = folder === "unread", watch = p.flags.has("watch");
+    if (!made) throw watch ? folderAdvice(given, false, undefined, unread) : await folderSays(given, io.signal, unread);
+    if (watch || !await takesFolders(io.signal)) throw closedOrderFolder();
+    throw folderAdvice(given, true, str(p, "made-from"), unread);
   }
-  only(p, [...SETTINGS, "agreed", "watch"]);
+  only(p, [...SETTINGS, "agreed", "watch"], name => optionThere("prepare", name, p.flags.get(name)) ?? meantFlag(name, p.flags.get(name)));
   // An interrupted watch must still find the original page, including one without a place.
   const watch = bool(p, "watch"), originalWatch = watch ? checkLine(p, settings(p), { watch: true }, "prepare") : undefined;
   // Names of GPU types are written small everywhere, and typed as on the card.
@@ -611,12 +666,18 @@ async function prepareCall(p: Parsed, io: Io, run: Run, model: string, watch: bo
   const kept = book.read();
   // A run that is followed holds no other preparation up, so it is read before the lock.
   if (watch || ((kept?.wait || kept?.run) && !kept.ready && !kept.over)) return watchPage(book, Object.assign(inner, { onEvent: (e: AgentEvent) => event(io, e) }), run, lines);
+  // A wish that RightNow does not take is said before anything is looked at or asked.
+  if (!kept) await wishesHeld(str(p, "focus"), signal);
   if (theirs(p)) {
     validatePreparation(copyParsed(p, { flags: new Map(settings(asPerson(p))) }));
     // Said before a sign-in and before RightNow hears of the model.
     if (!kept && str(p, "gpu") === "here") await ownCommand()?.askOpens(process.env, signal);
     const root = !kept && str(p, "gpu") === "here" ? await rootFirst(undefined, undefined, signal) : undefined;
-    if (root) return stopped(root.reason, root.says.join(" "), { command: "prepare", data: { resume: lines.again() } });
+    if (root) {
+      const says = root.says.join(" "), held = systemHeld(says);
+      const stop = stopped(root.reason, held ? says.replaceAll(hereLine(), awayLine(lines.there)) : says, { command: "prepare", data: { resume: lines.again() }, exit: hereExit(root.reason) });
+      return held ? onAnotherComputer(stop, lines.there) : stop;
+    }
     if (!kept) {
       if (io.json) event(io, { event: "progress", say: LOOKS_HERE });
       else io.err(LOOKS_HERE);
@@ -640,6 +701,23 @@ async function prepareCall(p: Parsed, io: Io, run: Run, model: string, watch: bo
         const agreed = codeOf(next.number, JSON.stringify([nextScope, previewDigest(preview), workspace?.id, COPY_QUESTION]));
         return { command: "prepare", data: { state: "ask", say: COPY_QUESTION, ask: COPY_QUESTION, converted_copy: copy },
           ifYes: checkLine(line, flags, { agreed }, "prepare") };
+      }, async (rows, workspace) => {
+        // Each level is a preparation of its own, with its own total and page. The choice agrees to send the word with the
+        // settings just shown, and to nothing else. Ultra without a target is no line yet: its two numbers come first.
+        const say = `${levelQuestion(rows)} Your choice goes to RightNow with the same settings. That orders nothing.`;
+        const lines: Partial<Record<Level, Next>> = {};
+        for (const { level } of rows) {
+          const flags = new Map(settings(p)).set("level", level);
+          if (level === "ultra" && !(flags.has("target-ms") && flags.has("at-load"))) continue;
+          const line = copyParsed(p, { words: ["prepare", model], flags }), nextScope = scopeOf(line), preview = await previewOf(line, inner, run);
+          const agreed = codeOf(journal(dir, nextScope, signal).number, JSON.stringify([nextScope, previewDigest(preview), workspace?.id, LEVEL_ASK]));
+          lines[level] = checkLine(line, flags, { agreed }, "prepare");
+        }
+        book.forget();
+        const { default: usual, ...longer } = lines, asksTarget = rows.some(row => row.level === "ultra") && !longer.ultra;
+        return { command: "prepare", data: { state: "ask", say, ask: say, levels: { offered: rows }, if_level: Object.fromEntries(Object.entries(longer).map(([level, step]) => [level, asTask(step)])),
+          next_step: `Ask the person and wait. They choose the level, never you. For Default run data.if_yes. ${Object.keys(longer).length ? "For another level run its step in data.if_level. " : ""}${asksTarget
+            ? "For Ultra ask for target-ms and at-load first, then prepare again with both, level ultra and every other setting kept." : ""}`.trim() }, ifYes: usual };
       });
       signal.throwIfAborted();
       if (result !== ANEW) {
@@ -658,6 +736,8 @@ async function prepareCall(p: Parsed, io: Io, run: Run, model: string, watch: bo
     }
   } catch (e) {
     if (e instanceof CliError && (e.exit === "refused" || e.exit === "machine")) {
+      const road = programAsks(e.data, e.data?.if_yes as Next | undefined, [e.message, e.hint].filter(Boolean).join("\n"), programRoad()?.STEP);
+      if (road) return road;
       const stop = stopped(String(e.data?.reason ?? e.code), [e.message, e.hint].filter(Boolean).join(" "), { command: "prepare", data: { ...e.data, checked: checkedOf(e.data) }, exit: e.exit, human: e.human, next: e.next, ifYes: e.data?.if_yes as Next | undefined });
       // A public list that cannot identify the local GPU still points to the catalog.
       const elsewhere = e.data?.reason === "card_not_yet" && (e.data.resume || p.flags.get("gpu") !== "here");
@@ -686,7 +766,7 @@ async function previewOf(p: Parsed, io: Io, run: Run): Promise<Preview> {
 type PrepareIo = Io & { signed?: ReturnType<typeof signInDay> };
 
 async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope: string, book: Book, lines: Lines,
-  askCopy: (copy: ConvertedCopy, workspace: Workspace | null) => Promise<Result>): Promise<Result | typeof ANEW> {
+  askCopy: (copy: ConvertedCopy, workspace: Workspace | null) => Promise<Result>, askLevel: (rows: LevelRow[], workspace: Workspace) => Promise<Result>): Promise<Result | typeof ANEW> {
   const pin = pinOf(p), pinned = expectedWorkspace(p), given = str(p, "agreed"), again = lines.again;
   const check = settings(asPerson(p));
   const here = theirs(p);
@@ -705,12 +785,21 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
   // The yes to the lend was brought a moment ago, and the program that it started gets ready. Its code comes with its offer.
   const comes = await own?.offerComes(process.env, io.signal, Math.min(60, (io.waitCapS ?? 120) / 2) * 1000);
   if (comes) return lendComes(comes, again(agreed), again);
-  let lookedHere = false, container = false;
+  let lookedHere = false, container = false, later = false;
   const preflight = async (): Promise<Result | undefined> => {
     lookedHere = true;
+    // Doctor asks nobody, and this road has to know. So the word is asked here, before the workspace is looked up.
+    const ask = own?.asksOnce(process.env, io.signal);
+    await own?.askOpens(process.env, io.signal, undefined, ask);
     const machine = (await run(["doctor"], io)).data as Report & { own_wall?: string };
+    if (own && machine.own_run?.open === null) {
+      const no = (await own.refusesHere(process.env, machine.gpu, { starts: "system", ask })).filter(r => !r.unheard);
+      // What nobody heard is no no. rightnow connect asks once more and says it if RightNow cannot be reached.
+      if (no.length) machine.own_run = { open: false, reason: no[0]!.reason, says: no.map(r => r.says).join(" ") };
+      else { delete machine.own_run; machine.own_wall ??= own.wallBefore(process.env); }
+    }
     const elsewhere = (reason: string, say: string, away: boolean): Result => {
-      const stop = stopped(reason, say, { command: "prepare", data: { resume: again() } });
+      const stop = stopped(reason, say, { command: "prepare", data: { resume: again() }, exit: hereExit(reason) });
       return away ? onAnotherComputer(stop, lines.there) : stop;
     };
     const warning = machine.checks?.find(c => c.id === "compiler" && c.result === "warn");
@@ -730,8 +819,8 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
     // A local refusal applies before the workspace lookup, even if doctor grades it as a warning.
     if (machine.own_run) {
       // On a system or a processor that takes no run a GPU would change nothing, and its own line names the right computer.
-      const nowhere = ["system_not_open", "wsl_not_open", "processor_not_open"].includes(machine.own_run.reason);
-      const seen = machine.gpu_driver?.state === "no_tool" && machine.gpu && !machine.gpu.mixed && `Read on this computer: ${machine.gpu.count}x ${machine.gpu.name}.`;
+      const held = systemHeld(machine.own_run.says), nowhere = held || ["system_not_open", "wsl_not_open", "processor_not_open"].includes(machine.own_run.reason);
+      const seen = !held && machine.gpu_driver?.state === "no_tool" && machine.gpu && !machine.gpu.mixed && `Read on this computer: ${machine.gpu.count}x ${machine.gpu.name}.`;
       const says = [seen, machine.gpu === null && !nowhere && noGpu(), wall,
         machine.own_run.says.replaceAll(hereLine(), awayLine(lines.there))].filter(Boolean).join(" ");
       return elsewhere(machine.own_run.reason, says, nowhere || machine.own_run.reason === "gpu_not_open" || (machine.gpu === null && p.flags.get("gpu") !== "here") ||
@@ -751,6 +840,7 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
     if (own.lentHere(process.env)?.what !== "offer") {
       const local: Io = { ...io, entry: "shell", json: true, onEvent(e) {
         if (e.event === "connect" && e.says === own.IN_CONTAINER) container = true;
+        if (e.event === "connect" && e.says === own.SPACE_LATER) later = true;
         io.onEvent?.(e);
       } };
       // Only the check can resolve a short name. Inspect this computer without asking to fetch that name.
@@ -795,11 +885,11 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
   const ended = !w && (!!saved.id || progress?.ended === true);
   const ask = question(d, w && saved.id && saved.signed_in ? { ...w, slug: saved.signed_in } : w, ended, pin ?? pinned ?? null);
   const answer = (workspace: Workspace | null, text: string) => codeOf(book.number, JSON.stringify([scope, body, workspace?.id, text]));
-  const asks = (): Result => {
-    const code = answer(w, ask);
+  const asks = async (): Promise<Result> => {
+    const code = answer(w, ask), shut = shutSays(await shopToday(io.signal)), of = own && (container ? own.IN_CONTAINER : later && own.SPACE_LATER);
     // The local look is complete. An empty approval permits no service call with the model.
-    book.save({ scope, body, approval: "", ended, ...(here && { container }) });
-    return { command: "prepare", data: { state: "ask", say: container && own ? `${own.IN_CONTAINER} ${ask}` : ask }, ifYes: again(code) };
+    book.save({ scope, body, approval: "", ended, ...(here && { container: container || later }) });
+    return { command: "prepare", data: { state: "ask", ...(shut && { warns: `${shut} ${PAGE_LATER}` }), say: of ? `${of} ${ask}` : ask }, ifYes: again(code) };
   };
   if (progress?.workspace && progress.workspace !== w?.id) {
     if (progress.wait || progress.attempt || progress.ready) throw sameWorkspace();
@@ -807,7 +897,7 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
     return stopped("other_workspace", "The sign-in changed. Start preparation again in the original workspace.");
   }
   if (!progress?.approval) {
-    if (!agreed || (agreed !== answer(w, ask) && !(p.flags.has("converted-copy-of") && agreed === answer(w, COPY_QUESTION)))) {
+    if (!agreed || (agreed !== answer(w, ask) && !(p.flags.has("converted-copy-of") && agreed === answer(w, COPY_QUESTION)) && !(p.flags.has("level") && agreed === answer(w, LEVEL_ASK)))) {
       return asks();
     }
     progress = { scope, approval: agreed, body, workspace: w?.id };
@@ -844,6 +934,11 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
     finally { delete io.agentOrder!.publicOnly; }
     const offered = result && copyOffered(result);
     if (offered) return askCopy(offered, w);
+    const road = result && programAsks(result.data, result.ifYes, result.text);
+    if (road) {
+      book.forget();
+      return road;
+    }
     const c = result?.data as (Check & { gpu_name_checked?: boolean; fit?: CandidateAnswer["fit"]; room?: CandidateAnswer["room"]; places?: CandidateAnswer["places"] }) | undefined;
     // Whether a recording may go, only the check of somebody who signed in says. So this leads there, and not to another GPU.
     const first = io.agentOrder!.recordFirst;
@@ -1000,10 +1095,13 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
     const waiting = pendingWatch(checked);
     if (waiting) return waiting;
     const c = checked.data as Check;
-    if (c.this_computer && here) return stopped(c.this_computer.reason, c.this_computer.says, { command: "prepare", data: { resume: againStep() } });
+    if (c.this_computer && here) return stopped(c.this_computer.reason, c.this_computer.says, { command: "prepare", data: { resume: againStep() }, exit: hereExit(c.this_computer.reason) });
     if (c.resume && !c.startable && !named.recordFirst && !checked.human) return no({ ...checked, data: { ...c, resume: againStep() } });
     const start = (checked.ifYes ? [checked.ifYes] : checked.next)?.find(n => n.tool === "rightnow_optimize" && n.arguments["start-only"] === true && n.arguments["workspace-id"] === w!.id);
-    if (checked.human?.action === "start_run" && checked.next?.some(n => n.arguments["start-attempt"])) {
+    const opened = checked.human?.action === "start_run" && checked.next?.some(n => n.arguments["start-attempt"]);
+    // How long our agent may work changes the total and the page, so the person says it before either, and before a computer is lent.
+    if (c.levels && !opened && !p.flags.has("level") && (named.plainPage || (start && c.startable === true && c.at_most_cents !== undefined))) return askLevel(c.levels.offered, w);
+    if (opened) {
       page = checked;
       state.checked = c;
     }
@@ -1036,7 +1134,7 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
     if (!code) {
       const repo = sameModel(model, c.model) ? c.model : model;
       const resume = state.wait || page ? again() : againStep();
-      const lend = await own.prepareHere(io, repo, { workspace: w.id, count, gpus: state.gpus, between: d.for_start_page?.between, revision: d.body.hf_revision }).catch(backToPrepare(resume));
+      const lend = await own.prepareHere(io, repo, { workspace: w.id, count, gpus: state.gpus, between: d.for_start_page?.between, revision: d.body.hf_revision, resume, ...(c.level && { longest: (c.card_hours ?? c.level_hours)?.longest }) }).catch(backToPrepare(resume));
       if (lend.command === "prepare" && (lend.data as { resume?: Next }).resume) return lend;
       const q = lend.data as { question?: string; card?: string; says?: string; until_utc?: string; missing?: object };
       const next = lend.ifYes ?? lend.next?.[0];
@@ -1047,7 +1145,7 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
       }
       const price = c.at_most_cents !== undefined && c.at_most_cents !== state.amount && `At most ${usd(c.at_most_cents)}. ${ESTIMATE_TEXT}`;
       const opened = (state.ready?.data as { opened_at?: string } | undefined)?.opened_at ?? (page?.data as { start_pending?: { opened_at?: string } } | undefined)?.start_pending?.opened_at;
-      const say = [opened && PAGE_OPENED, repo !== model && hubNameLine(repo), q.says, price, PYTHON, q.until_utc && `The default lend ends at ${q.until_utc}.`].filter(Boolean).join(" ").replace(/\r?\n+/g, " ");
+      const say = [opened && PAGE_OPENED, repo !== model && hubNameLine(repo), q.says, price, ...levelSays(levelOf(c.level), c.card_hours ?? c.level_hours), PYTHON, q.until_utc && `${c.level ? "This" : "The default"} lend ends at ${q.until_utc}.`].filter(Boolean).join(" ").replace(/\r?\n+/g, " ");
       return { command: "prepare", data: { state: q.card ? "lend" : "ask", ...(q.card && { card: q.card }), question: q.question, say, until_utc: q.until_utc,
         resume, next_step: AFTER_LEND }, ifYes: next };
     }
