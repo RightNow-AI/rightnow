@@ -2,6 +2,7 @@ import { createHash, randomInt } from "node:crypto";
 import { chmodSync, chownSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { heardOut } from "../core/child.ts";
 import { CliError } from "../core/errors.ts";
 import { markGone, processMark, type StepKit } from "./local.ts";
 import { foldersAboveSafe, SELF } from "./owner.ts";
@@ -136,11 +137,12 @@ export class Plain {
       const place = mkdtempSync(join(openPlace(), PLACE)), umask = process.umask(0o022);
       try { me = new Plain(place, python, id, card.groups, kit); } catch (e) { rmSync(place, { recursive: true, force: true }); throw e; } finally { process.umask(umask); }
       const child = Bun.spawn(me.words([]), { cwd: me.home, env: me.env(checkEnv(env, stepMark())), stdin: new Blob([JSON.stringify({ model: [...kit.step.model.files.map(f => join(model, f.path)), ...more], card: card.files, sounds: own })]), stdout: "pipe", stderr: "ignore", windowsHide: true });
-      const [text, code] = [await new Response(child.stdout).text(), await child.exited];
+      const { text, code } = await heardOut(child);
       let said: Record<string, unknown> = {};
       try { said = JSON.parse(text) as Record<string, unknown>; } catch { /* it became nobody */ }
-      const no = code !== 0 ? "user" : (["python", "model", "card", "sounds"] as const).find(k => said[k] !== true);
-      if (no) throw stays(no === "sounds" ? what : no === "model" && kit.step.model.theirs !== undefined ? "program" : no, model);
+      if (code !== 0) throw stays("user");
+      const no = closedToUser(said, what, model, kit.step.model.theirs !== undefined);
+      if (no) throw no;
       return me;
     } catch (e) {
       me?.end();
@@ -189,5 +191,21 @@ const WHY = {
   requests: ["That user cannot read your examples", `Start it from the shell of a user who can, ${AS_ROOT}.`],
   rows: ["That user cannot read the file with your requests", `Start it from the shell of a user who can, ${AS_ROOT}.`],
 } as const;
-const stays = (what: keyof typeof WHY, model?: string): CliError => new CliError("start_refused", `This shell is root, and a kit runs as an ordinary user. ${WHY[what][0]}, so nothing was started.`, "refused", WHY[what][1],
-  { data: { as_root_needed_for: what === "program" ? "model" : what, ...((what === "model" || what === "program") && model !== undefined && { model_dir: model }) }, retry: false });
+type Why = keyof typeof WHY;
+const named = (what: Why): string => what === "program" ? "model" : what;
+const refusal = (whys: readonly Why[], says: string, hint: string, model?: string): CliError => new CliError("start_refused", `This shell is root, and a kit runs as an ordinary user. ${says}, so nothing was started.`, "refused", hint,
+  { data: { as_root_needed_for: named(whys[0]!), ...(whys.length > 1 && { as_root_needed_for_each: whys.map(named) }), ...((whys.includes("model") || whys.includes("program")) && model !== undefined && { model_dir: model }) }, retry: false });
+const stays = (what: Why, model?: string): CliError => refusal([what], WHY[what][0], WHY[what][1], model);
+/**
+ * What that user cannot open, all of it in one answer: whoever mends the first should not meet the second at the next start.
+ * `said`: the answer of plain.py. Null where nothing is closed.
+ */
+export function closedToUser(said: Readonly<Record<string, unknown>>, what: "sounds" | "requests" | "rows", model: string, program: boolean): CliError | null {
+  const whys = (["python", "model", "card", "sounds"] as const).filter(k => said[k] !== true).map((k): Why => k === "sounds" ? what : k === "model" && program ? "program" : k);
+  if (whys.length < 2) return whys[0] ? stays(whys[0], model) : null;
+  const cannot = whys.map(w => WHY[w][0].replace(/^That user /, "")), copy = whys.includes("program");
+  // Recordings, examples and the copy of a program are a person's own. A shell of theirs opens all the others as well.
+  const hint = copy || whys.includes(what) ? `Start it from the shell of a user who can do all of that, ${AS_ROOT}.${copy ? " In that shell run rightnow program original.py first." : ""}`
+    : `${whys.map(w => WHY[w][1].replace(`, ${AS_ROOT}.`, ".")).join(" ")} Or ${AS_ROOT.slice(3)}.`;
+  return refusal(whys, `That user ${cannot.slice(0, -1).join(", ")} and ${cannot.at(-1)!}`, hint, model);
+}

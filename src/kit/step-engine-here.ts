@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
+import { heardOut } from "../core/child.ts";
 import { shellQuote } from "../core/output.ts";
 import FITS from "./step-fits.py" with { type: "text" };
 import { checkEnv, pythonOf } from "./step-check.ts";
@@ -23,7 +24,7 @@ export async function fitOf(e: Pick<StepEngine, "name" | "versions" | "files">, 
   if (!python) return none;
   try {
     const p = Bun.spawn([python, "-I", "-c", FITS], { env: checkEnv(env, ""), stdin: new Blob([JSON.stringify({ name: e.name, files: e.files.map(f => f.path) })]), stdout: "pipe", stderr: "ignore", windowsHide: true, signal: AbortSignal.timeout(timeoutMs) });
-    const [text, code] = [await new Response(p.stdout).text(), await p.exited], v = code === 0 && text.length < 1 << 16 ? JSON.parse(text) as { version?: unknown; files?: unknown } | null : null;
+    const { text, code } = await heardOut(p), v = code === 0 && text.length < 1 << 16 ? JSON.parse(text) as { version?: unknown; files?: unknown } | null : null;
     if (typeof v !== "object" || v === null) return none;
     if (v.version === null) return { word: "no_engine", version: null };
     const version = typeof v.version === "string" && VERSION.test(v.version) ? v.version : null, sums = Array.isArray(v.files) ? v.files : [];

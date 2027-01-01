@@ -136,7 +136,7 @@ function managed(file: string, env: Env): boolean {
 export function environmentPause(env: Env, uid: number | null): string | null {
   if (env.RIGHTNOW_NO_AUTO_UPDATE === "1") return "RIGHTNOW_NO_AUTO_UPDATE is set.";
   if (inCi(env)) return "Automatic updates are off in CI.";
-  if (agentMarks(env)) return "Automatic updates are off in an agent session.";
+  if (agentMarks(env)) return "Automatic updates are off inside an editor or a coding agent.";
   if (uid === 0 || uid === null)
     return "Automatic updates need a regular user account.";
   if (env.RIGHTNOW_INSTALL_BASE_URL || env.RIGHTNOW_API_URL) return "Automatic updates are off with a custom address.";

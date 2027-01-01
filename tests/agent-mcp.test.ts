@@ -988,7 +988,8 @@ describe("help an agent can read (item 37)", () => {
     expect(folders).toEqual(foldersOpen() ? ["check", "optimize"].flatMap(command =>
       ["made-from", "files-sha256"].map(name => [command, { name, required: false }])) : []);
     const folderSize = folders.reduce((n: number, [, p]: [string, object]) => n + JSON.stringify(p).length, 0);
-    expect(r.out.length - road - line - folderSize).toBeLessThan(21_500);
+    // Since 2.6.50 bench has seven options more, for an engineer who compares two measurements.
+    expect(r.out.length - road - line - folderSize).toBeLessThan(22_000);
     // A flag that is offered nowhere stands in its command's own help alone.
     const check = (d: any) => d.data.commands.find((c: any) => c.words.join(" ") === "check").params.map((p: any) => p.name);
     const alone = JSON.parse((await cli({}, "help", "check", "--all", "--json")).out);

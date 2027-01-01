@@ -59,7 +59,7 @@ async function inTerminal(args: string[]): Promise<{ code: number; screen: strin
   let screen = "";
   const p = Bun.spawn(["bun", "--no-env-file", MAIN, ...args], {
     cwd: dir,
-    env: { ...process.env, ...env, AI_AGENT: "", CLAUDECODE: "", NO_COLOR: "1" },
+    env: { ...process.env, ...env, AI_AGENT: undefined, CLAUDECODE: undefined, NO_COLOR: "1" },
     terminal: { cols: 200, rows: 40, data: (_t, d) => void (screen += new TextDecoder().decode(d)) },
   });
   const code = await p.exited;

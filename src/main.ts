@@ -3,11 +3,11 @@ import "./core/first-act.ts";
 import { isMainThread } from "node:worker_threads";
 import { refreshesSettled, signInHere } from "./auth/session.ts";
 import { withOneUser, withProfilePathChecks } from "./auth/store.ts";
-import { allHelp, COMMANDS, commandHelp, environmentHelp, faultLog, find, focusedHelp, groupInOrder, groupOf, groupResult, firstAnswer, MCP_HELP, mcpData, offerStands, selectedHelp, shellVersion, shortHelp, topHelp, versionData, withUsage } from "./commands.ts";
+import { allHelp, COMMANDS, commandHelp, environmentHelp, faultLog, find, focusedHelp, groupInOrder, groupOf, groupResult, firstAnswer, MCP_HELP, mcpData, offerStands, programDoor, programPlaces, selectedHelp, shellVersion, shortHelp, topHelp, versionData, withUsage } from "./commands.ts";
 import { jsonByItself } from "./core/agent.ts";
 import { afterSetup } from "./completion.ts";
 import { homeHere } from "./home.ts";
-import { INTERACTIVE, screensAsked, withScreens } from "./interactive.ts";
+import { INTERACTIVE, withScreens } from "./interactive.ts";
 import { namesRecord } from "./models/road.ts";
 import { THEIR_PROGRAM } from "./opening.ts";
 import { forPerson } from "./person-order.ts";
@@ -17,11 +17,11 @@ import { checkResumeTerminal } from "./profiles/run-resume.ts";
 import { withProfile, type ProfileContext } from "./profiles/context.ts";
 import { runWithProfile } from "./profiles/invoke.ts";
 import { asked, beforeEnd, bool, flagShown, near, only, parse, RepeatedFlag, wordShown, wordsPast, type Parsed, type ShortForms } from "./core/args.ts";
-import { otherWord, type OtherWord } from "./other-words.ts";
+import { namesYours, otherWord, type OtherWord } from "./other-words.ts";
 import { CliError, describeUnexpected, EXIT, isRunMismatch, usage } from "./core/errors.ts";
 import { forOrder, lostStart } from "./core/human.ts";
 import { withSide } from "./core/whose-side.ts";
-import { emit, emitError, event, fitHint, helpExample, humanWaitLine, LEFT, mcpEntry, nextLine, nextStep, onPersonsScreen, ownLine, personsScreen, processIo, shownOn, type Io, type McpMode, type Result } from "./core/output.ts";
+import { emit, emitError, event, helpExample, humanWaitLine, LEFT, mcpEntry, nextLine, nextStep, onPersonsScreen, ownLine, personsScreen, processIo, shownOn, type Io, type McpMode, type Result } from "./core/output.ts";
 import { marks, quietly } from "./core/style.ts";
 import { saysWhenSlow } from "./core/slow.ts";
 import { saysWhileWaiting } from "./core/agent-wait.ts";
@@ -132,9 +132,7 @@ function notACommand(words: readonly string[], own: boolean, helpRequest = false
       { person: helpRequest && command ? localHelp(command) : person, ...(next && !helpRequest ? { next } : {}) },
     );
   if (group.length === 0) {
-    const other = helpRequest && head === "self-update"
-      ? { command: "version", person: "Try: rightnow version --help" }
-      : otherWord(head ?? "", second, own, localExample) ?? underGroup(head ?? "");
+    const other = otherWord(head ?? "", second, own, localExample) ?? underGroup(head ?? "");
     const heads = [...new Set([...COMMANDS.map((c) => c.words[0]!), "mcp", "help"])];
     const close = near(head ?? "", heads);
     // A command reaches here only through `rightnow help` (help run extra): it points at its own help, never at itself.
@@ -184,7 +182,7 @@ function shellArgs(argv: readonly string[], flags: readonly string[], short?: Sh
 
 /** Every flag that takes no value in some command, including the stdio server. */
 const MCP_FLAGS = MCP_HELP.params.filter(p => p.type === "boolean").map(p => p.name);
-const ANY_BOOLEAN: ReadonlySet<string> = new Set([...OWN_FLAGS, ...MCP_FLAGS, ...COMMANDS.flatMap((c) => c.booleans ?? [])]);
+const anyBoolean = (): ReadonlySet<string> => new Set([...OWN_FLAGS, ...MCP_FLAGS, ...COMMANDS.flatMap((c) => c.booleans ?? [])]);
 
 /**
  * The command a line names, wherever its flags stand: each command reads the line as its own parser does (its booleans
@@ -198,6 +196,19 @@ function commandOf(head: readonly string[]): ReturnType<typeof find> {
     if (cmd.words.every((w, i) => words[i] === w) && (!best || cmd.words.length > best.used)) best = { cmd, used: cmd.words.length };
   }
   return best;
+}
+
+/**
+ * A line about the road of a person's own program waits for RightNow's word on it, and is then read as that word says (own/program-door.ts).
+ * No other line does. rightnow connect asks by itself, so a computer that is lent for such a program goes on without that word.
+ * A line with --made-from is about a model in a folder. It reads the same list itself, and only once its settings are right.
+ */
+async function hearsOfPrograms(head: readonly string[]): Promise<void> {
+  const door = programDoor(), words = wordsPast(head, anyBoolean()), helps = words[0] === "help" || asked(head, "help") || head.includes("-h");
+  const [first = "", second] = words[0] === "help" ? words.slice(1) : words;
+  const has = (flag: string) => head.some(w => w === flag || w.startsWith(flag + "="));
+  const named = has("--program") && (first === "check" || (first === "connect" && helps));
+  if (door && (first === "program" || named || (namesYours(first, second) && !has("--made-from")))) programPlaces(await door.programSays(process.env) !== "none");
 }
 
 /**
@@ -404,9 +415,21 @@ export function mcpTerminalLines(isTTY: boolean, mode: McpMode = "full"): string
 
 /** `rightnow mcp` as the server (no --config, no --help): it keeps its own handler, and a client that stops reading never ends it. */
 const mcpServer = (head: readonly string[]): boolean =>
-  wordsPast(head, ANY_BOOLEAN)[0] === "mcp" && !head.some((a) => a === "--config" || a.startsWith("--config=") || a === "--help" || a.startsWith("--help=") || a === "-h");
+  wordsPast(head, anyBoolean())[0] === "mcp" && !head.some((a) => a === "--config" || a.startsWith("--config=") || a === "--help" || a.startsWith("--help=") || a === "-h");
+
+/**
+ * `kit update` is `update`, which people look for beside the other kit commands. Only the word kit goes: the flags, the run
+ * and every check of update stay as they are. A flag's value that reads the same is never taken for the word.
+ */
+function updateOfKit(argv: readonly string[]): readonly string[] {
+  const head = beforeEnd(argv), words = wordsPast(head, anyBoolean()), at = words[0] === "help" ? 1 : 0;
+  if (words[at] !== "kit" || words[at + 1] !== "update") return argv;
+  const kit = head.findIndex((word, i) => word === "kit" && wordsPast(head.slice(0, i + 1), anyBoolean()).length === at + 1);
+  return argv.filter((_, i) => i !== kit);
+}
 
 export async function main(argv: readonly string[], interrupts: Interrupts = PROCESS_INTERRUPTS): Promise<number> {
+  argv = updateOfKit(argv);
   // What follows `--` is never rightnow's own: kit serve and kit rollback hand it to the engine, and every other command
   // refuses it. --json, --human, --help and the command word are read from the words before it only.
   const end = beforeEnd(argv).length;
@@ -456,13 +479,14 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
   if (redirected) {
     io.out = line => { redirectedOutput = appendDocument(redirectedOutput, line); };
   }
+  await hearsOfPrograms(head);
   const hit = commandOf(head);
   if (asked(head, "human") && asked(head, "json")) {
     // The command member is a command's own name, or help: never a word as typed.
     return emitError(io, hit ? hit.cmd.words.join(" ") : "help", usage("--human and --json do not go together."));
   }
   // The first word as the line reads before its command is known: a flag's value (--gpu b200) is no command word.
-  const words = wordsPast(head, ANY_BOOLEAN);
+  const words = wordsPast(head, anyBoolean());
   const first = words[0];
   if (first === undefined) {
     if (afterEnd) return emitError(io, "help", nothingAfterEnd("rightnow", "Put the command and its flags before --. Run `rightnow --help` for the list."));
@@ -485,7 +509,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     }
     // Read the menu from the selected sign-in. The command picked there checks the selection again as if typed.
     const selected = process.env.RIGHTNOW_PROFILE;
-    if (argv.length === 0 && personsScreen() && (personHere(io, process.env) || (!selected && screensAsked() && editorTerminal(io, process.env)))) {
+    if (argv.length === 0 && personsScreen() && (personHere(io, process.env) || (!selected && editorTerminal(io, process.env)))) {
       let next: Awaited<ReturnType<typeof homeHere>>;
       try {
         next = selected ? await withProfile(loadProfile(selected).context, () => withProfilePathChecks(() => homeHere(io))) : await homeHere(io);
@@ -496,15 +520,13 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     }
     // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help. The whole list only where help was asked for.
     if (asked(head, "help") || head.includes("-h")) return emit(io, topHelp());
-    const plain = firstAnswer(io.json && offerStands());
-    // Nobody is taken for a person here. Whoever is one reads how to say it, once.
-    return emit(io, argv.length === 0 && editorTerminal(io, process.env) && !screensAsked() ? { ...plain, text: `${plain.text}\n\n${fitHint(INTERACTIVE.asks, Math.min(80, process.stdout.columns ?? 80))}` } : plain);
+    return emit(io, firstAnswer(io.json && offerStands()));
   }
   if (first === "help") {
     // help reads its words and --json, --human, --help and --all: any other flag is refused, as every command refuses one.
     // With --all it also reads the flags of the command named, which choose the form of its help.
     try {
-      const whole = asked(head, "all"), named = whole ? wordsPast(head, ANY_BOOLEAN).slice(1) : [];
+      const whole = asked(head, "all"), named = whole ? wordsPast(head, anyBoolean()).slice(1) : [];
       const of = named[0] === "mcp" ? { params: MCP_HELP.params, booleans: MCP_FLAGS } : find(named)?.cmd;
       const p = shellArgs(argv, ["all", ...(whole ? of?.booleans ?? [] : [])]);
       bool(p, "all");
@@ -555,6 +577,10 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     }
     // Nobody can answer in such a window and the agent hears nothing from it, so it closes and the agent sees that the server ended.
     if (deafWindow()) return EXIT.machine;
+    // The tools are listed once. They name the road of a person's own program where a copy of one stands here and RightNow's word opens it now.
+    // Nowhere else is anything asked before the agent's first call: an answer that leads there gives the line for a shell.
+    const road = ["full", "all", "read-only"].includes(mode) ? programDoor() : null;
+    if (road?.copyHere(process.env)) programPlaces(await road.programSays(process.env, undefined, 2_000) === "open");
     const { serve, toolName, planView, readTools, runStatusView, WAY_LIST } = await import("./mcp.ts");
     // Asked at the first answer, so no start waits for it. A copy whose own entry goes through cmd (one that npx fetched) has no better one to name.
     const note = () => mcpEntry().mcpServers.rightnow.command !== "cmd" && throughCmd() ? oldStartNote(mode) : null;
@@ -726,7 +752,8 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
 
 
 const updating = import.meta.main && renewal.enabled && Bun.argv.length === 4 && Bun.argv[2] === "--renew-rightnow";
-const localOnly = import.meta.main && THEIR_PROGRAM && commandOf(beforeEnd(Bun.argv.slice(2)))?.cmd.localOnly;
+// RightNow's word for that road is not read yet here, so its command is known by its name.
+const localOnly = import.meta.main && THEIR_PROGRAM && wordsPast(beforeEnd(Bun.argv.slice(2)), anyBoolean())[0] === "program";
 if (updating) await withOneUser(() => renewal.change(Bun.argv[3])).catch(() => false);
 // On Windows this same program starts a kit's server once a job holds it (kit/step-job.ts), and then does nothing else.
 const startsServer = isMainThread && import.meta.main && !updating && startsHeld(Bun.argv);

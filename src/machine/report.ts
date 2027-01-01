@@ -10,6 +10,7 @@ import { gpuList, totalMiB, typeAt, typeOf, type Gpu, type Report } from "./doct
 import { deviceMemory } from "./setup-devices.ts";
 import { amount, checkedName, checkedSpace, diskGiB, memoryBytes, namesHere } from "./setup-read.ts";
 import type { LocalSetup } from "./setup.ts";
+declare const OWN_ROAD_LEFT_OUT: true | undefined;
 export { checkedName, namesHere };
 
 type Env = Record<string, string | undefined>;
@@ -161,8 +162,8 @@ export function supportReport(r: Report & { setup?: Setup }, b: Beside): string 
     "",
     "Checks of rightnow doctor",
     ...rows(states),
-    ...(r.own_run ? [`  This computer cannot lend its GPUs now: ${word(r.own_run.reason, names) ?? "other"}`] : []),
-    ...(r.own_python ? [`  Its Python is not ready for a run here: ${word(r.own_python.reason, names) ?? "other"}`] : []),
+    ...(r.own_run ? [`  ${r.own_run.open === null && typeof OWN_ROAD_LEFT_OUT === "undefined" ? "Only rightnow connect can tell whether this computer can lend its GPUs" : "This computer cannot lend its GPUs now"}: ${word(r.own_run.reason, names) ?? "other"}`] : []),
+    ...(r.own_python ? [`  ${r.own_python.unheard && typeof OWN_ROAD_LEFT_OUT === "undefined" ? "Only rightnow connect can tell whether a run can use its Python" : "Its Python is not ready for a run here"}: ${word(r.own_python.reason, names) ?? "other"}`] : []),
     "",
     "Last errors on this computer",
     ...(b.errors.length ? b.errors.flatMap(e => [`  ${e.utc}  rightnow ${e.command}  ${e.code}`, `    ${ERRORS[e.code].meaning}`]) : ["  None is noted."]),

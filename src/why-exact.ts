@@ -7,9 +7,14 @@ import { GATED } from "./signature.ts";
  */
 export const MISSING_MODEL = "Model not found on Hugging Face, or private.";
 export const COMPARE_MODEL = "Compare the name with its Hugging Face page. To open a private page, sign in to Hugging Face.";
-let ifPrivate = (): string => "";
+let ifPrivate = (): string => "", whenPrivate = (): string => "", whenGated = (): string => "";
 /** Who says it: their-files.ts, which reads today's list. This file stands below that one, so it is told here and imports nothing of it. */
-export const privateSaidBy = (says: () => string): void => { ifPrivate = says; };
+export const privateSaidBy = (says: () => string, sure: () => string, gated: () => string): void => { [ifPrivate, whenPrivate, whenGated] = [says, sure, gated]; };
+/** The same way in place of the shared table's next sentence, which has no line to run: for a model that is private or asks for an approval, and for a name that was not found. Null where that way is shut, and for every other reason. */
+export const ownersWay = (face: string): string | null =>
+  (face === "because.private" || face === "because.private_plain" ? whenPrivate() : face === "because.gated" || face === "because.gated_plain" ? whenGated() : face === "because.not_found" && ifPrivate() ? `Check the spelling. ${ifPrivate()}` : "") || null;
+/** The way for a model whose owner wants an approval, or nothing. */
+export const gatedWay = (): string => whenGated();
 /** These words, and behind them the way of a private model where a run takes one from its folder today. */
 export const orPrivate = (words: string): string => [words, ifPrivate()].filter(Boolean).join(" ");
 export const modelStep = (): string => orPrivate(`${MISSING_MODEL} ${COMPARE_MODEL}`);
@@ -55,7 +60,7 @@ export type WhyExact = keyof typeof WORDS;
 export const WHY_EXACT = Object.keys(WORDS) as WhyExact[];
 export const whyExact = (v: unknown): WhyExact | null => (typeof v === "string" && Object.hasOwn(WORDS, v) ? (v as WhyExact) : null);
 export const exactFact = (w: WhyExact): string => WORDS[w].fact;
-export const exactStep = (w: WhyExact): string => WORDS[w].step === COMPARE_MODEL ? orPrivate(COMPARE_MODEL) : WORDS[w].step;
+export const exactStep = (w: WhyExact): string => WORDS[w].step === COMPARE_MODEL ? orPrivate(COMPARE_MODEL) : w === "gated_model" ? whenGated() || WORDS[w].step : WORDS[w].step;
 /** The fact inside another sentence: its own words, with no full stop. */
 export const clauseOf = (fact: string): string => {
   const f = fact.slice(0, -1);

@@ -28,7 +28,7 @@ export const NEWS_WORDS = {
   last_start: "Your kit is made. It starts once more before it is yours.",
 } satisfies Record<RunNews, string>;
 export function newsSays(news: RunNews, theirs = false): string {
-  const line = news === "gpu_started" && theirs ? "Your run now works on your own GPUs." : NEWS_WORDS[news];
+  const line = news === "gpu_started" && theirs ? "Your run has begun. The first minutes are preparation. Then your own GPUs work on it." : NEWS_WORDS[news];
   return `${line} Nothing for you to do.`;
 }
 

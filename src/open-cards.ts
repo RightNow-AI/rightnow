@@ -1,9 +1,10 @@
 /**
- * What does start today, beside a no. Two facts of RightNow that are never mixed: the GPUs of the person's own on which this
- * very ask would start now, and what starts today at all, which says nothing of the model that was asked about. Both are read
- * as closed words. No GPU, no model and no maker decides anything here.
+ * What a run can use, beside a no. Two facts of RightNow that are never mixed: the GPUs of the person's own on which this
+ * very ask would start now, and the ones that a run can use at all, which says nothing of the model that was asked about and
+ * nothing of a free place. Both are read as closed words. No GPU, no model and no maker decides anything here.
  */
 import { GPU_KIND, gpuName } from "./one-job.ts";
+import { opensNow, shutSays, type ShopNow } from "./shop-now.ts";
 
 declare const OWN_ROAD_LEFT_OUT: true | undefined;
 
@@ -26,28 +27,35 @@ export function readStartsNow(b: Record<string, unknown>): StartsNow {
 const some = (names: readonly string[]): string => names.slice(0, SHOWN).join(", ") + (names.length > SHOWN ? ` and ${names.length - SHOWN} more` : "");
 
 /**
- * What starts today, in words, each place by itself. Never a promise for the model that was asked about, so no check of that
+ * Which GPUs of their own a run can use, in words. Never a promise for the model that was asked about, so no check of that
  * model stands beside it. `theirs`: this release can use the person's own GPUs, and nothing nearer was said of them. Null
- * where RightNow says nothing of it, or where nothing starts.
+ * where RightNow says nothing of it, or where it names none. `shop`: its word on the places. That runs start is said only
+ * with that word, and without it the check is named, which knows. `shut`: the model itself is what stops it, so a check of
+ * it on another computer says the same no and is not named.
  */
-export function startsNowSay(now: StartsNow, theirs: boolean): string | null {
+export function startsNowSay(now: StartsNow, theirs: boolean, shop?: ShopNow, shut = false): string | null {
   const own = theirs ? now.starts_today_gpus?.theirs : undefined;
-  return own?.length ? `Runs start today. On your own GPUs: ${some(own.map(gpuName))}. On the computer with the GPU, check your model with --gpu here.` : null;
+  if (!own?.length) return null;
+  const on = some(own.map(gpuName));
+  if (shut) return [opensNow(shop) ? "" : shutSays(shop), `A run on your own GPUs can use ${on}.`].filter(Boolean).join(" ");
+  const check = "On the computer with the GPU, check your model with --gpu here";
+  return opensNow(shop) ? `Runs start today. On your own GPUs: ${on}. ${check}.`
+    : [shutSays(shop), `A run on your own GPUs can use ${on}. ${check}: the check says whether a place is free now.`].filter(Boolean).join(" ");
 }
 
-/** For a person whose own GPU takes no run today: the ones that do, and where to go with one. "" where RightNow names none. */
-export const otherCardsSay = (kinds: readonly string[]): string => kinds.length === 0 || typeof OWN_ROAD_LEFT_OUT !== "undefined" ? "" : `On your own computers a run starts today on ${some(kinds.map(gpuName))}. If another computer of yours has one, run rightnow connect there.`;
+/** For a person whose own GPU no run can use yet: the ones that one can, and where to go with one. "" where RightNow names none. */
+export const otherCardsSay = (kinds: readonly string[]): string => kinds.length === 0 || typeof OWN_ROAD_LEFT_OUT !== "undefined" ? "" : `On your own computers a run can use ${some(kinds.map(gpuName))}. If another computer of yours has one, run rightnow connect there.`;
 /** A type is sold as several boards. By the names of RightNow's list: the ones of the type that was asked about, beside an answer that can start there. */
 const oneOf = (boards: readonly string[]): string => boards.length === 1 ? boards[0]! : `one of these: ${some(boards)}`;
 export const boardsSay = (boards: readonly string[]): string => `On your own GPU this starts on ${oneOf(boards)}.`;
-/** Which board is in this computer, and which ones a run for the typed type starts on today. It is said before the model was asked about, so it says nothing of that model. */
+/** Which board is in this computer, and which ones a run for the typed type can use. It is said before the model was asked about, so it says nothing of that model. */
 export const otherBoardSays = (here: string, type: string, boards: readonly string[]): string =>
-  `This computer has ${here}. ${boards.length ? `On your own GPU, a run for ${type} starts today on ${oneOf(boards)}.` : "No run starts on this GPU today."}`;
+  `This computer has ${here}. ${boards.length ? `On your own GPU, a run for ${type} can use ${oneOf(boards)}.` : "No run starts on this GPU today."}`;
 const BOARD_HERE = "For the GPU in this computer, use --gpu here.";
 const BOARD_HERE_PLAIN = "For the GPU in this computer, check without the recording and with --gpu here.";
 /** A board that cannot start here can still be checked on the computer that has it. */
 export const otherBoardStep = (boards: readonly string[], all: readonly string[], named: boolean): string => ["No model details were sent.",
-  boards.length ? `If another computer of yours has ${boards.length === 1 ? "that GPU" : "one of them"}, run the same line there.` : all.length ? `On your own GPU, runs start today on ${some(all)}. If another computer of yours has one, ${named ? "name its GPU type" : "check there with --gpu here"}.` : "",
+  boards.length ? `If another computer of yours has ${boards.length === 1 ? "that GPU" : "one of them"}, run the same line there.` : all.length ? `On your own GPU, a run can use ${some(all)}. If another computer of yours has one, ${named ? "name its GPU type" : "check there with --gpu here"}.` : "",
   named ? BOARD_HERE_PLAIN : BOARD_HERE].filter(Boolean).join(" ");
 /** The typed type is of another computer: the check goes on, and the lend is for that one. A release that keeps the road shut names no command of it. */
 export const boardElsewhere = (boards: readonly string[], named: boolean): string =>

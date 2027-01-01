@@ -1,8 +1,11 @@
 import { readFileSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import LACKS from "./step-lacks.py" with { type: "text" };
+import { heardOut } from "../core/child.ts";
+import { shellQuote } from "../core/output.ts";
+import { programOf } from "../own/road.ts";
 import type { StepKit } from "./local.ts";
-import { checkEnv, inNewEnv, intoActive, neededWords, NO_ENSUREPIP, packageLines, PACKAGES, pipInstall, pythonOf, type StepAnswer } from "./step-check.ts";
+import { checkEnv, inNewEnv, intoActive, neededWords, kitPython, NO_ENSUREPIP, packageLines, PACKAGES, pipInstall, pythonOf, type StepAnswer } from "./step-check.ts";
 
 /**
  * What the person's Python lacks for a kit, and the one line that mends it. A kit's check that ends at a missing package
@@ -89,12 +92,11 @@ export function listedNames(kit: Pick<StepKit, "dir" | "step" | "manifest">): st
   return [...new Map(names.reverse().map(n => [plain(n), n])).values()].reverse().slice(0, 1000);
 }
 /** What the Python that runs the check says of these packages, or null where nobody could look. */
-export async function papersOf(names: string[], env: Env, places: string[] = [], timeoutMs = 20_000): Promise<Papers | null> {
-  const python = pythonOf(env);
+export async function papersOf(names: string[], env: Env, places: string[] = [], timeoutMs = 20_000, python = pythonOf(env)): Promise<Papers | null> {
   if (python === null) return null;
   try {
     const p = Bun.spawn([python, "-I", "-B", "-c", LACKS], { env: checkEnv(env, ""), stdin: new Blob([JSON.stringify({ names, places })]), stdout: "pipe", stderr: "ignore", windowsHide: true, signal: AbortSignal.timeout(timeoutMs) });
-    const [text, code] = [await new Response(p.stdout).text(), await p.exited], v = code === 0 && text.length < 1 << 23 ? JSON.parse(text) as Partial<Papers> | null : null;
+    const { text, code } = await heardOut(p), v = code === 0 && text.length < 1 << 23 ? JSON.parse(text) as Partial<Papers> | null : null;
     if (!v?.found || !v.marks || names.some(n => !Object.hasOwn(v.found!, n))) return null;
     return { marks: v.marks, found: v.found, ...(Array.isArray(v.user_only) && { user_only: v.user_only.filter(n => typeof n === "string") }) };
   } catch { return null; }
@@ -215,10 +217,23 @@ export function mendWords(kit: StepKit, all: Lacked[], version: string | null, e
 
 /** The ends of a check that a missing package can be behind. Beside the person's own server the original is not in this Python. */
 const BEHIND: readonly string[] = ["no_runtime", "check_failed", "stock_failed"], BEHIND_BESIDE: readonly string[] = ["no_runtime", "check_failed"];
+/** What a kit at the answer() of a person's program needs beside that program. Any other of theirs asks for nothing that the program has not. */
+const NUMPY = "numpy";
+async function mendProgram(kit: StepKit, a: StepAnswer, env: Env): Promise<Mend | null> {
+  const program = programOf(kit), python = program?.atAnswer(kit.step.pieces) && BEHIND.includes(a.word) ? kitPython(kit, env) : null;
+  // To say what is missing root starts nothing that somebody else could have put there.
+  if (python !== null && program!.pythonOpen(kit, env) !== null) return null;
+  const papers = python === null ? null : await papersOf([NUMPY], env, [], undefined, python), user = papers?.user_only?.includes(NUMPY) === true;
+  if (papers === null || (papers.found[NUMPY] !== null && !user)) return null;
+  const line = `${pipInstall(shellQuote(python!))} ${BUILT_ONLY} ${NUMPY}`, named = !!program!.itsPython(kit, env);
+  const head = user ? userWords([{ name: NUMPY, needed_by: null }]) : named ? "The Python that your program runs in lacks numpy, and the kit needs it." : "The Python here lacks numpy, and the kit needs it.\nActivate the Python environment that your program runs in.";
+  return { missing: [NUMPY], imported: [], install: [line], says: `${head}\n${named ? "This line installs it into your program's Python" : user ? "This line installs it into the Python that was found on your PATH" : "If it is active already, this line installs numpy there"}:\n  ${line}\n${NOT_BUILT}The kit's list does not name it, so no digest is checked.\nThen run the same check again.` };
+}
 /** `saved`: the answer is one from before, so a package that came since is no longer missing. */
 export async function mendOf(kit: StepKit, a: StepAnswer, env: Env, saved = false): Promise<Mend | null> {
-  // The papers of a kit for a program of theirs name no package, so there is none to look for or to install.
-  if (kit.step.model.theirs !== undefined || !(a.beside ? BEHIND_BESIDE : BEHIND).includes(a.word)) return null;
+  // The papers of a kit for a program of theirs name no package, so there is none of a list to look for or to install.
+  if (kit.step.model.theirs !== undefined) return mendProgram(kit, a, env);
+  if (!(a.beside ? BEHIND_BESIDE : BEHIND).includes(a.word)) return null;
   const listed = listedNames(kit), told = a.missing ?? [];
   // Only a kit for the person's own engine is checked with their path (kit/step-check.ts, runCheck).
   const places = kit.step.engine && env.PYTHONPATH ? env.PYTHONPATH.split(delimiter).filter(isAbsolute) : [];

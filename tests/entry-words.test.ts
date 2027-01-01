@@ -35,10 +35,11 @@ afterAll(() => {
 });
 
 describe("a command under another name", () => {
-  test("self-update points to the CLI instructions and says what rightnow update takes", async () => {
+  test("self-update names rightnow upgrade and says what rightnow update takes", async () => {
     const r = await cli("self-update", "--human");
     expect(r.code).toBe(2);
-    expect(r.flat).toContain("rightnow version --human");
+    expect(r.flat).toContain("rightnow upgrade");
+    expect(JSON.parse((await cli("self-update", "--json")).out)).toMatchObject({ error: { code: "usage", data: { did_you_mean: "upgrade" } } });
     expect(r.flat).toContain("rightnow update takes a newer kit.");
     expect(r.flat).not.toMatch(/curl |irm |install\.ps1|install\.sh/);
     expect(r.err).not.toContain("Did you mean: rightnow update");

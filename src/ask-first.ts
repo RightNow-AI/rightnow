@@ -4,13 +4,16 @@ import { COPY_IS, copySends, type CopyCommits } from "./converted-copy.ts";
 import { answersName, type AnswerRule } from "./answers.ts";
 import { goalWords, type Goal } from "./focus.ts";
 import { sizesList, type Size } from "./sizes.ts";
+import { wishesWords, type SentWish } from "./wishes-sent.ts";
 import { candidateWords, gpuName, type Candidate, type CandidateAnswer, type Target } from "./one-job.ts";
 import { callLoad, requestLoad } from "./core/load.ts";
 import { type KitPayment, usd } from "./core/money.ts";
 import type { Measured } from "./prepared.ts";
 import { beforeStart } from "./core/output.ts";
 import { ANY_GOAL, goalSays } from "./goal-words.ts";
+import { typedSlug } from "./core/workspace-words.ts";
 import { nameOf } from "./own/able.ts";
+import { levelName, levelOf } from "./level.ts";
 
 /**
  * The two questions a coding agent asks its person before a Start, word for word: one before anything leaves the machine,
@@ -33,19 +36,23 @@ const alsoSpelled = (gpus: readonly Candidate[], fewer: boolean): string => { co
 
 /** What a check with `--gpu here` takes along. The GPU is read after the yes, so the question names all that such a check can hold. */
 export const HERE_SENDS = "The check sends the model's name and this computer's GPU type and number. Where RightNow's list does not hold that GPU as it is, its maker, name, type and memory go along, with the free memory and the free disk.";
+/** The same beside a comparison: no preview shows it, so the question for the workspace names it. */
+export const COMPARES_SENDS = "The check also sends what you measured on your own server: the GPU and how many, the engine and its version, and the numbers of each load. No prompt, no answer and no path goes along.";
 /** Without a sign-in nothing else of the computer goes along. The commit goes where one was typed, and so does whom the run is for. */
 export const hereSendsLess = (commit: boolean, spot: { kind: string; runs_on: string }): string =>
   `The check sends the model's name${commit ? ", its commit" : ""} and this computer's GPU type and number${spot.kind === "personal" ? ", for your own use on this computer" : spot.runs_on === "theirs" ? ", for a run on your own GPUs" : ""}.`;
 /** What goes out with a check, from the very body that goes out. A member without words of its own is still named, as it is written. */
 export function sends(body: Readonly<Record<string, unknown>>, beside?: string, /** RightNow's list says at the check how many of this computer's GPUs a run takes. */ fewer = false): string {
-  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, kind, runs_on, focus, sizes, shared_card, half_precision, machine, converted_copy, brief, ...more } = body;
+  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, kind, runs_on, focus, sizes, wishes, shared_card, half_precision, level, machine, converted_copy, brief, ...more } = body;
   const gpus = (candidates ?? [{ gpu_kind, gpu_count }]) as readonly Candidate[], aim = target as Target | undefined, own = machine as OwnMachine | undefined;
   const sent = [`the model ${hf_repo}`, hf_revision && `its commit ${hf_revision}`, converted_copy && copySends(converted_copy as CopyCommits), own ? `this machine's ${own.count}x ${cardName(own)}${cardSaid(own)}${own.host_gb !== undefined || own.disk_gb !== undefined ? " with its free memory and disk" : ""}` : `the GPUs ${gpus.map(c => candidateWords([c])).join(" or ")}${alsoSpelled(gpus, fewer)}`,
     aim && `your target of ${aim.value} ms per token at ${aim.at_load} ${aim.at_load === 1 ? "request" : "requests"} at once`,
     engine && `the engine ${engine}${engine_version ? `, version ${engine_version}` : ""}`, `the goal ${goalSays(preference) === ANY_GOAL ? `"${ANY_GOAL}"` : preference}`,
     Array.isArray(focus) && `what to aim for: ${(focus as Goal[]).map(goalWords).join(", then ")}`,
     Array.isArray(sizes) && `the sizes your code sends: ${sizesList(sizes as Size[])}`,
+    Array.isArray(wishes) && `what you wish for beside that: ${wishesWords(wishes as SentWish[])}`,
     shared_card !== undefined && (shared_card === "unknown" ? "that you do not know whether other programs share the card" : `that ${shared_card === true ? "other programs share" : "no other program shares"} the card`),
+    levelOf(level) && `that our agent may work at the level ${levelName(levelOf(level)!)}`,
     brief !== undefined && "the reference of your server's numbers that you already sent",
     half_precision !== undefined && (half_precision === "unknown" ? "that you do not know whether your program loads the model in half precision" : `that your program ${half_precision === true ? "loads" : "does not load"} the model in half precision`),
     // Whom the run is for and whose GPUs they are: one sentence that names both where both go out.
@@ -56,7 +63,7 @@ export const onlyThis = (what: string): string => `I would send only this: ${wha
 
 /** An existing workspace is named before the yes. That yes cannot start a replacement sign-in. */
 export function checkQuestion(a: { body: Readonly<Record<string, unknown>>; agent: string | null; fewer?: boolean; workspace?: string }): string {
-  if (a.workspace) return `May I ask RightNow in your workspace ${a.workspace} if this fits and what it would cost? ${sends(a.body, undefined, a.fewer)}`;
+  if (a.workspace) return `May I ask RightNow in your workspace${typedSlug(a.workspace) ? ` ${a.workspace}` : ""} if this fits and what it would cost? ${sends(a.body, undefined, a.fewer)}`;
   return `May I ask RightNow if this fits and what it would cost, and start a sign-in if one is needed? ${sends(a.body, undefined, a.fewer)} ` +
     authorizeWords(a.agent);
 }
@@ -86,8 +93,13 @@ export const workspaceSaid = (name: string | null | undefined): string => (NAMEL
  * A company as a person knows it: its own name first, the short address in brackets behind it. A person typed that name, so
  * it stands in quotation marks, and only a plain one: any other could read as a part of the question.
  */
-export const companyWords = (name: unknown, slug: string): string =>
-  typeof name === "string" && !NAMELESS.includes(name) && name !== slug && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .,&'+-]{0,59}$/u.test(name) ? `"${name}" (${slug})` : slug;
+export const companyWords = (name: unknown, slug: string): string => plainCompany(name, slug) ? `"${name}" (${slug})` : slug;
+/** Whether the name of a workspace can stand in a question. */
+export const plainCompany = (name: unknown, slug: string): name is string =>
+  typeof name === "string" && !NAMELESS.includes(name) && name !== slug && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .,&'+-]{0,59}$/u.test(name);
+/** The same where its one ID is known too. That ID then stands in place of an address which only RightNow's own makers wrote. */
+export const companyAt = (name: unknown, slug: string, id: string): string => typedSlug(slug) ? companyWords(name, slug)
+  : plainCompany(name, slug) ? `"${name}" (ID ${id})` : `your workspace (ID ${id})`;
 
 /** The public page of the rules: what a run may charge, what comes back and what a kit is. */
 export const RULES_PAGE = "https://www.rightnowai.co/optimization-terms";
@@ -115,7 +127,7 @@ export const sureFit = (c: CandidateAnswer): boolean => c.fit.verdict === "fits"
 export function startQuestion(a: { /** The very body that the check sent. */ body: Readonly<Record<string, unknown>>; company: string | undefined; fit: CandidateAnswer | undefined; fitWords: string; atMostCents: number | null | undefined; /** What the run makes faster, only where the check says what the model answers with. */ goal?: string | undefined; /** The rule for the answers and the usual load, only where the person gave one: the Start page opens with them. */ answers?: AnswerRule | null | undefined; usualLoad?: number | undefined; /** The model writes no text, so that number is how many go in one call. */ calls?: boolean; /** What the load or this model means for that rule, and what RightNow says of this very run that no public page can. */ why?: string | undefined; /** Where the run happens, only where the person has more than one place to choose from. */ place?: "ours" | "company" | "personal" | undefined; /** Their own figures go to that page with this very check: these. */ measured?: Measured | null }): string | null {
   if (!a.company || !a.fit || a.atMostCents == null) return null;
   const sure = sureFit(a.fit);
-  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, focus, sizes } = a.body, aim = target as Target | undefined;
+  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, focus, sizes, wishes } = a.body, aim = target as Target | undefined;
   const theirs = a.place === "company" || a.place === "personal", there = a.place === undefined ? "" : theirs ? " on your own GPUs" : " on GPUs that RightNow rents";
   const what = [`${hf_repo}${hf_revision ? ` at commit ${hf_revision}` : ""}${a.body.converted_copy ? `, ${COPY_IS},` : ""} on ${theirs ? "your own " : ""}${candidateWords((candidates ?? [{ gpu_kind, gpu_count }]) as readonly Candidate[])}`,
     engine && `the engine ${engine}${engine_version ? ` ${engine_version}` : ""}`,
@@ -124,6 +136,7 @@ export function startQuestion(a: { /** The very body that the check sent. */ bod
     preference !== undefined && goalSays(preference) !== ANY_GOAL && `the goal ${preference}`,
     Array.isArray(focus) && `what to aim for: ${(focus as Goal[]).map(goalWords).join(", then ")}`,
     Array.isArray(sizes) && `the sizes your code sends: ${sizesList(sizes as Size[])}`,
+    Array.isArray(wishes) && `what you wish for beside that: ${wishesWords(wishes as SentWish[])}`,
     a.answers && `the answers "${answersName(a.answers)}"`,
     a.usualLoad && (a.calls ? callLoad(a.usualLoad) : `a usual load of ${a.usualLoad} ${a.usualLoad === 1 ? "request" : "requests"} at once`),
     // Whose run it is decides the total: without --personal it is a company's.

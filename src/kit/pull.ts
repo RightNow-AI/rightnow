@@ -26,6 +26,7 @@ import { closeKit, openKitFolders, whileOpen } from "./readonly.ts";
 import { foldersAboveSafe, onlyMine, pullFolderUnsafe, SELF, type Owner } from "./owner.ts";
 import { PULL_LINK_HOST, PullLink } from "./pull-link.ts";
 import { reportPullRefusal } from "./report.ts";
+import type { StartSystem } from "./deploy-start.ts";
 import { diskError, unpack, writeAll, type Unpacked } from "./tar.ts";
 import { readOwn } from "./step.ts";
 import { checkWindowsPullLocation, prepareWindowsPullFolder } from "./windows-folder.ts";
@@ -65,16 +66,24 @@ export function shareLines(kitDir: string): string[] {
 export function gpuNamed(name: string, kind: string): boolean {
   const words = new Set(name.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w !== ""));
   const parts = kind.toLowerCase().split(/[_-]+/).filter((w) => w !== "");
-  if (parts.length > 0 && parts.every((w) => words.has(w))) return true;
+  return (parts.length > 0 && parts.every((w) => words.has(w))) || wholeName(name, kind);
+}
+/** Whether the typed word is that whole name in one of the spellings that --gpu takes: only the maker and its line of products in front may be left out. */
+function wholeName(name: string, kind: string): boolean {
   const label = deviceLabel(name).replaceAll("_", "-"), asked = kind.trim().toLowerCase();
   return label !== "" && asked !== "" && !halfNamed(asked) &&
     writtenAlike(asked, [name, label, ...withoutLine(label.replace(/-gpu$/, "")).slice(0, 1)]).length > 0;
 }
 /** What --gpu here stands for: this computer's GPU as --gpu names it, and the whole name that its driver gives. */
 export interface GpuHere { kind: string; name: string }
-/** Whether a kit for the GPU `name` is the one that --gpu asked for. A driver's name that only adds a word can be a sister card, so it has to be the same whole. */
+/**
+ * Whether a kit for the GPU `name` can only be the one that --gpu asked for. A name that says more than was typed can be a sister
+ * card's, so it has to be the same whole.
+ */
 export const kitForGpu = (name: string, asked: string, here?: GpuHere): boolean =>
-  here === undefined ? gpuNamed(name, asked) : gpuNamed(name, here.kind) || deviceLabel(name) === deviceLabel(here.name);
+  wholeName(name, here?.kind ?? asked) || (here !== undefined && deviceLabel(name) === deviceLabel(here.name));
+/** Whether it can be that one at all. It rules a kit out and confirms none: RightNow knows the type that the run was ordered for. */
+const mayBeForGpu = (name: string, asked: string, here?: GpuHere): boolean => kitForGpu(name, asked, here) || gpuNamed(name, here?.kind ?? asked);
 
 /** A download's size as a person reads it: kB under a megabyte, then MB, then GB, one decimal. */
 function sizeText(bytes: number): string {
@@ -298,6 +307,8 @@ export interface PullOptions {
   gpu_here?: GpuHere;
   /** Tests only: who this process is (kit/owner.ts), as openKit takes it. */
   owner?: Owner;
+  /** Tests only: the computer whose servers are looked for before a kit folder is moved. */
+  system?: StartSystem;
   /** Tests only: how long a rename or a remove that another program holds up (Windows) is tried again (5 s). */
   heldMs?: number;
 }
@@ -1312,6 +1323,8 @@ export async function reuseOrPull(
       partFolder(dir, "x".repeat(64)).length > WINDOWS_PATH_MAX) return request();
   preparePullFolder(dir, o.shared, SELF);
   const { localKitForRun, withRunPullLock } = await import("./local.ts");
+  // The kit here where the typed GPU is a part of its GPU's name alone: RightNow says whether it was ordered for that one.
+  let unsure: CliError | undefined;
   const checked = async (): Promise<Pulled | null> => {
     if (o.signal?.aborted) throw pullStopped();
     const kit = await localKitForRun(dir, o.id, o.keys, o.signal);
@@ -1319,9 +1332,12 @@ export async function reuseOrPull(
     if (!kit) return null;
     const m = kit.manifest;
     if (o.gpu !== undefined && !kitForGpu(m.order.gpu_name, o.gpu, o.gpu_here)) {
-      throw new CliError("kit_not_offered", "The checked local kit is for a different GPU type.", "refused",
-        `Nothing was downloaded. The kit in this folder needs ${m.order.gpu_count}x ${m.order.gpu_name} on Linux. Review --gpu and --dir, or add --refresh to ask RightNow for this run's current kit.`,
-        { data: { run: o.id, gpu: o.gpu, kit_gpu: m.order.gpu_name, kit_gpu_count: m.order.gpu_count } });
+      const data = { run: o.id, gpu: o.gpu, kit_gpu: m.order.gpu_name, kit_gpu_count: m.order.gpu_count };
+      if (!mayBeForGpu(m.order.gpu_name, o.gpu, o.gpu_here)) throw new CliError("kit_not_offered", "The checked local kit is for a different GPU type.", "refused",
+        `Nothing was downloaded. The kit in this folder needs ${m.order.gpu_count}x ${m.order.gpu_name} on Linux. Review --gpu and --dir, or add --refresh to ask RightNow for this run's current kit.`, { data });
+      unsure = new CliError("kit_not_offered", `The kit in this folder is for ${m.order.gpu_name}.`, "refused",
+        `Nothing was downloaded. ${o.gpu_here?.name ?? o.gpu} can be another GPU, and RightNow could not be asked. If the kit's GPU is the one you mean, run the same line without --gpu.`, { data });
+      return null;
     }
     besideRenewal(copy => copy.observed(m.run_id, "pulled"));
     return { kit_dir: kit.dir, kit_id: m.kit_id, run_id: m.run_id, order: m.order, files: kit.files,
@@ -1331,7 +1347,9 @@ export async function reuseOrPull(
   try {
     return await withRunPullLock(dir, o.id, async () => {
       entered = true;
-      return (await checked()) ?? request();
+      return (await checked()) ?? await request().catch((e: unknown) => {
+        throw unsure && e instanceof CliError && (e.exit === "network" || e.exit === "auth") ? unsure : e;
+      });
     }, o.signal);
   } catch (e) {
     // A mounted kit can be readable but its parent cannot take a lock.
@@ -1339,6 +1357,7 @@ export async function reuseOrPull(
     if (!entered && ["EROFS", "EACCES", "EPERM"].includes((e as NodeJS.ErrnoException).code ?? "")) {
       const copy = await checked();
       if (copy) return copy;
+      if (unsure) throw unsure;
     }
     throw e;
   }
@@ -1398,8 +1417,8 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
   o.checkUpdate?.(m, createHash("sha256").update(answer.manifest, "utf8").digest("hex"));
   if (o.signal?.aborted) throw pullStopped();
   // A kit for another GPU type than --gpu asked for is never installed in its place: checked on the signed list, before
-  // anything downloads or a folder is made.
-  if (o.gpu !== undefined && !kitForGpu(m.order.gpu_name, o.gpu, o.gpu_here)) {
+  // anything downloads or a folder is made. The run itself was asked for that type before, where the sign-in may read it.
+  if (o.gpu !== undefined && !mayBeForGpu(m.order.gpu_name, o.gpu, o.gpu_here)) {
     throw new CliError("kit_not_offered", `RightNow sent this run's kit for ${m.order.gpu_name}, not a kit for the GPU type --gpu names, so nothing was downloaded.`, "refused",
       `This kit needs ${m.order.gpu_count}x ${m.order.gpu_name} on Linux. Review the original --gpu and --dir before trying again.${o.post && !isKitKey(o.session) ? "" : " Keep --no-send."}`,
       { data: { run: o.id, gpu: o.gpu, kit_gpu: m.order.gpu_name, kit_gpu_count: m.order.gpu_count } });
@@ -1511,6 +1530,11 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
     if (leftovers().length > 0 || sigStale()) await (locked ? tidy() : withPullLock(dir, m.kit_id, tidy).catch(() => {}));
     return { ...base, files: m.files.length, bytes: m.files.reduce((s, f) => s + f.bytes, 0), already: true, moved_aside: null };
   };
+  // A kit folder that a server runs from keeps its name: the Stop line finds the server there, and its own files too.
+  const notServed = async (): Promise<void> => {
+    const on = (await import("./deploy-start.ts")).servedFrom(final, m.run_id, o.system);
+    if (on) throw on;
+  };
   const another = () => new CliError("exists", "A different signed kit already uses this folder.", "refused",
     "The existing kit is unchanged. To keep a separate copy, choose another --dir.");
   // The kit in place opens cleanly (its signature, every file, who owns them), or why not: null when it opens.
@@ -1553,6 +1577,7 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
         }
       }
       mend = true;
+      await notServed();
       // Windows never moves a folder a process works in: this one's own is known before anything downloads.
       if (process.platform === "win32" && within(process.cwd(), final)) {
         throw kitInUse("This command runs from inside the kit folder, so the kit that changed cannot be moved aside.", "Nothing was downloaded. Run the same kit pull from another folder, such as the folder above.");
@@ -1630,6 +1655,8 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
       // The kit that changed stays in place until the new one is whole and checked (every file's size and sha256, as
       // unpacked): only then is it moved aside, and it is put back when the new one cannot take its name.
       if (mend) {
+        // Once more, since the download can take longer than a start of the kit.
+        await notServed();
         const aside = asideName(final);
         if (isStepList(m)) openKitFolders(final, o.shared);
         await whileHeld(() => renameSync(final, aside), heldMs, () => kitInUse("A program on this machine is using the kit folder, so the kit that changed could not be moved aside.", IN_USE_HINT));
@@ -1659,7 +1686,7 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
       if (e instanceof CliError && e.code === "kit_pull_stopped") throw e;
       // This machine's own refusal (a program holding a file open, a full disk, a folder it cannot write) keeps the
       // checked download, so the next pull unpacks it with nothing downloaded again. A kit refused leaves nothing.
-      const machine = !(e instanceof CliError) || e.exit === "machine" || e.data?.local_write === true;
+      const machine = !(e instanceof CliError) || e.exit === "machine" || e.code === "already_started" || e.data?.local_write === true;
       if (!machine) await drop();
       throw forRun(unpackRefused(e, dir, kitBytes, m.run_id), m.run_id);
     }

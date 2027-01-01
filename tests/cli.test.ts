@@ -136,7 +136,7 @@ describe("the command line", () => {
       "  Sign in: rightnow login",
       "  Check:   rightnow check ORG/NAME --gpu KIND",
       "           Sends your model ID and settings to RightNow. Creates no order.",
-      "  Runs use your GPUs. On that computer use --gpu here. The workspace owner",
+      "  Runs use your GPUs. On that computer use --gpu here. The owner who pays",
       "  presses Start in the browser.",
       "  Guide:   rightnow guide --help",
       "  Plan:    rightnow guide --plan",

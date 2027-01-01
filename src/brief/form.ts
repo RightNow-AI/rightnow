@@ -78,6 +78,9 @@ const forSending = () => new CliError("brief_refused", "This file is for sending
   "Send it after the person's yes: rightnow brief --send FILE. Then give data.brief to --brief here. Or leave out --from-brief. Nothing was sent.", { data: { reason: "for_sending", sent: false } });
 export const newBrief = () => new CliError("brief_refused", "This file is old, incomplete, changed or for another model.",
   "refused", "Make a new file with rightnow brief --model ORG/NAME --url URL --out FILE. Ask first with --dry-run.", { data: { reason: "not_as_written", sent: false } });
+/** No file stands at the path: nothing in it can be old or changed, and the path itself is the thing to put right. It is not repeated. */
+const noFile = (missing: boolean) => new CliError("brief_refused", missing ? "The file that --from-brief names does not exist." : "The path that --from-brief names is not a file.",
+  "refused", "Give the full path of the file that rightnow brief wrote. Without one, leave out --from-brief. Nothing was sent.", { data: { reason: "no_file", sent: false } });
 
 const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
 export const fresh = (at: number, now = Date.now()) => count(at) && at <= now && now - at <= 7 * day * 1000;
@@ -105,7 +108,10 @@ export function forOrder(path: string, model: string): LocalBrief {
     if (SENDS.open && readBrief(raw).ok) throw forSending();
     const file = localBrief(raw);
     if (file.of === modelSha(model)) return file;
-  } catch (e) { if (e instanceof CliError && e.data?.reason === "for_sending") throw e; /* No path or file contents in a refusal. */ }
+  } catch (e) { /* No path or file contents in a refusal. */
+    if (e instanceof CliError && e.data?.reason === "for_sending") throw e;
+    if (e instanceof CliError && (e.code === "not_found" || e.code === "not_a_file")) throw noFile(e.code === "not_found");
+  }
   throw newBrief();
 }
 

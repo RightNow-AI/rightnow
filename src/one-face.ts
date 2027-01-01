@@ -6,12 +6,15 @@ import { runPage } from "./core/errors.ts";
 import { nextStep } from "./core/output.ts";
 import { GB } from "./core/size.ts";
 import { needsGb, type DiskShort } from "./disk.ts";
+import { isModelId } from "./machine/hf.ts";
 import { newerKnown } from "./newer.ts";
+import { ownersWay } from "./why-exact.ts";
 
 export const STEPS = ["record", "update", "other_place", "check_again", "run_page", "wait_until",
   "check_model", "change_setup", "prices", "settings", "this_computer", "run_again", "start_without"] as const;
 export type Says = { fact: string; next: string };
-export type Face = Says & { step: typeof STEPS[number]; /** Of an end alone: its key in the table, without the group. */ end?: string };
+export type Face = Says & { step: typeof STEPS[number]; /** Of an end alone: its key in the table, without the group. */ end?: string;
+  /** Another model to check instead: the one that the page of the checked model names as its source. A stranger wrote it, so only the form of a model's name is taken. */ original?: string };
 type Line = { line: string };
 declare const OWN_ROAD_LEFT_OUT: true | undefined;
 /** Some of these sentences name the command that lends a computer, so a release that keeps that road shut carries none of them and says its own words. */
@@ -27,6 +30,8 @@ const figure = (name: string, v: unknown): string | null =>
 
 /** The most signs of one sentence. One that a reply's figures fill stays short, whatever they are. One of the table alone may say its whole fact. */
 const FILLED_MOST = 90, WHOLE_MOST = 160;
+/** The table sends the reader of these to another version of the model. Often none ever had other files: it holds another engine's alone, or an adapter. */
+const ONE_VERSION: readonly string[] = ["because.missing_weights", "because.no_config", "because.config_path"];
 /** The table is part of this command. Nothing in a reply can supply a template or a step. */
 export function faceOf(key: unknown, values?: unknown): Face | Line | null {
   if (typeof key !== "string" || key.length > 48 || !/^[a-z_]+\.[a-z_]+$/.test(key) || !Object.hasOwn(table.words, key)) return null;
@@ -43,7 +48,7 @@ export function faceOf(key: unknown, values?: unknown): Face | Line | null {
     const line = fill(word.line);
     return line ? { line } : null;
   }
-  const step = STEPS.find(x => x === word.step), fact = fill(word.fact), next = fill(word.next);
+  const step = STEPS.find(x => x === word.step), fact = fill(word.fact), next = fill(ONE_VERSION.includes(key) ? "Check another model." : word.next);
   return step && fact && next ? { fact, next, step } : null;
 }
 
@@ -58,8 +63,11 @@ export function readFace(input: unknown, group: "because" | "record" | "end"): F
   const values = row(v.face_values);
   // The hour and the day are one moment. The reopening time of this very refusal goes first.
   const moment = utcTime(v.reopens_utc) ?? utcTime(values.until_utc) ?? utcTime(values.day_utc);
-  const face = faceOf(v.face, { ...values, until_utc: moment, day_utc: moment });
-  return face && "step" in face ? face : null;
+  const face = faceOf(v.face, { ...values, until_utc: moment, day_utc: moment }), own = ownersWay(v.face);
+  if (!face || !("step" in face)) return null;
+  if (own) return { ...face, next: own };
+  const original = group === "because" && face.step === "check_model" && typeof v.base_model === "string" && isModelId(v.base_model) ? v.base_model : undefined;
+  return original ? { ...face, next: v.face === "because.adapter" ? `Check ${original}.` : `Check the original model, ${original}.`, original } : face;
 }
 
 /** A pause of ours, by the command's own word for it: the same check goes through later, and nothing about the model or the GPU stands in the way. */
@@ -74,6 +82,8 @@ export type No = Face & { also?: Face[]; also_left_out?: number; reopens_utc?: s
 /** Only these two local sentences ask for the first recording, possibly after an update. */
 export const asksForCall = (says?: Says, also: readonly Says[] = []) => [says, ...also].some(one => typeof one?.next === "string" &&
   (one.next === table.words["because.way_record_it"]?.next || one.next === table.words["because.way_update_first"]?.next));
+/** A reason whose own step is one more recording, whatever it says of the last one. */
+export const asksAnother = (says: Says) => Object.values(table.words).some(one => "step" in one && one.step === "record" && one.fact === says.fact && one.next === says.next);
 export const updateFirst = (no: No) => no.step === "update" ? no : no.also?.find(f => f.step === "update");
 export const needsRecord = (no: No) => !updateFirst(no) && (no.step === "record" || !!no.also?.some(f => f.step === "record"));
 // These reasons describe a guess about a call. A recorded use can answer them. A hardware or access fact still stands.
@@ -119,10 +129,16 @@ export function recordReasons(raw: Record<string, unknown>, requested: boolean):
   if (guesses && !facts.size) facts.add("The check could not tell how your program uses this model.");
   return requested ? [...facts].slice(0, 4) : null;
 }
+/** A reason whose page names the checked model itself leads in a circle, so that name is left out. */
+export function notItself(because: unknown, model: unknown): unknown {
+  const named = row(because).base_model;
+  return typeof named === "string" && typeof model === "string" && named.toLowerCase() === model.toLowerCase() ? { ...row(because), base_model: undefined } : because;
+}
 export function readNo(raw: Record<string, unknown>, factsFirst = false): No | null {
-  const because = row(raw.because), more = because.also ?? raw.also;
+  const other = (item: Record<string, unknown>) => row(notItself(item, raw.model));
+  const because = other(row(raw.because)), more = because.also ?? raw.also;
   const reason = (value: unknown) => {
-    const item = row(value);
+    const item = other(row(value));
     return readFace(item, "because") ?? (typeof item.line === "string" ? readFace({ ...item, face: `because.${item.line}` }, "because") : null);
   };
   // The two recording keys also came as a lone line on older replies.
@@ -168,7 +184,7 @@ export function refusalFace(body: unknown): No | null {
   return readNo(row(top.refusal)) ?? readNo(row(data.refusal)) ?? readNo(data) ?? readNo(top);
 }
 export const noSays = (no: No): string => [no, ...(no.also ?? [])].map(noText).join(" ");
-export const noData = (no: No) => ({ says: sentences(no),
+export const noData = (no: No) => ({ says: sentences(no), ...(no.original && { original: no.original }),
   // The original reason can still ask for a recording when the update was secondary.
   ...(no.step === "update" && { because: undefined }),
   ...(no.also && { also: no.also.map(sentences) }),

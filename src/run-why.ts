@@ -33,11 +33,13 @@ export interface AgentWhy {
   original?: { ms: number; best_ms?: number; engine?: string; version?: string; apart?: number; by?: "judge" | "bench"; load?: number };
   /** What the settings alone bring, beside the engine as it comes. */
   settings_times?: number;
-  /** `whole`: the settings and our version together, beside the engine as it comes. By the bench it is never a gain. */
-  best?: { times: number; by: "judge" | "bench"; n?: number; result?: WhyResult; load?: number };
+  /** `whole`: the settings and our version together, beside the engine as it comes. Kept for a version that the judge kept alone: there it is the judge's own figure. */
+  best?: { times: number; by: "judge" | "bench"; n?: number; result?: WhyResult; load?: number; whole?: number };
   loads?: { load: number; ms?: number; best_ms?: number; settings_times?: number; times?: number }[];
   /** `kinds` of the version that was kept alone. */
   tried?: { n: number; result: WhyResult; times?: number; kinds?: Kind[] }[];
+  /** How long the first word takes, the middle of it: of the engine as it comes, with its best settings, and of our version once the judge timed one. */
+  first_ms?: { plain: number; best: number; ours?: number; by: "judge" | "opening"; load: number };
   /** What the versions of the whole run changed, as one set. */
   kinds?: Kind[];
   /** How long the work of the model alone takes on this GPU. A measure and no wall. */
@@ -83,9 +85,10 @@ const MEMBERS: { [K in keyof AgentWhy]-?: Read<NonNullable<AgentWhy[K]>> } = {
   stopped: word(WHY_STOPPED),
   original: row({ ms, best_ms: ms, engine, version: form(/^[0-9][0-9.]{0,31}$/), apart: num(0, 1_000), by, load }, ["ms"]),
   settings_times: times,
-  best: row({ times, by, n: int(100_000), result, load }, ["times", "by"]),
+  best: row({ times, by, n: int(100_000), result, load, whole: times }, ["times", "by"]),
   loads: list(row({ load, ms, best_ms: ms, settings_times: times, times }, ["load"]), 4, x => x.load),
   tried: list(row({ n: int(100_000), result, times, kinds: kinds(4) }, ["n", "result"]), 24, x => x.n),
+  first_ms: row({ plain: ms, best: ms, ours: ms, by: word(["judge", "opening"]), load }, ["plain", "best", "by", "load"]),
   kinds: kinds(WHY_KINDS.length),
   least_ms: ms,
   target: word(WHY_TARGET),
@@ -103,6 +106,9 @@ export function readWhy(v: unknown): AgentWhy | null {
     if (one !== null) Object.assign(w, { [key]: one });
   }
   if (NO_SPEED.includes(w.best?.result)) delete w.best;
+  // Of any other version it is two measurements multiplied, and that is no figure.
+  if (w.best?.by !== "judge" || w.best.result !== "kept") delete w.best?.whole;
+  if (w.best?.by !== "judge" || w.first_ms?.by !== "judge") delete w.first_ms?.ours;
   // A load's speed is the best one's, so it stands only where that says who measured it, and that its answers held.
   if (!w.best) w.loads = w.loads?.map(({ times: _, ...x }) => x);
   if (w.kinds) w.kinds = WHY_KINDS.filter(x => w.kinds!.includes(x));
@@ -185,6 +191,11 @@ export function whyPairs(w: AgentWhy = {}, parts?: GainParts, least?: number, be
   // The load that counts has its row above, but for the judge's two parts, which name no load.
   const each = (w.loads ?? []).filter(x => parts || x.load !== b?.load || x.times !== b.times).flatMap(x => (x.times === undefined ? [] : [{ load: x.load, times: x.times }])).sort((x, y) => x.times - y.times);
   // A 1 is RightNow's word that it measured settings and none was faster. That sentence is all it says: no gain of 1, and nothing of how much is our own.
+  // Said beside a gain that is told, and never a second figure of the same comparison, nor one below the gain itself.
+  const whole = b?.whole !== undefined && least !== undefined && beside !== undefined && beside !== "as_it_comes" && b.whole >= least ? b.whole : undefined;
+  // The three side by side. Settings that are faster as a whole may bring the first word later, and then it is read here.
+  const f = w.first_ms, first: [string, string] | null = f ? [`First word${loadShort(f.load)}${f.by === "judge" ? "" : ", not checked"}`,
+    [`${timeWords(f.plain)} as it comes`, beside === "as_it_comes" ? null : `${timeWords(f.best)} tuned`, f.ours === undefined ? null : `${timeWords(f.ours)} ours`].filter(x => x !== null).join(", ")] : null;
   const two: [string, string | null][] = parts?.settings === 1 ? [["From settings", "None of the library's own settings that we measured was faster."]] : parts ? [
     // What our own bench measured is no figure beside the judge's.
     ["From settings", `${o?.best_ms === undefined || o.by === "bench" ? "" : `${timeWords(o.best_ms)}, `}${timesWords(parts.settings)}`],
@@ -199,6 +210,8 @@ export function whyPairs(w: AgentWhy = {}, parts?: GainParts, least?: number, be
     ...two,
     ...(b?.by === "judge" && (w.loads?.length ?? 0) > 1 ? each.map((x): [string, string] => [`Our version ${measuredLoad(x.load, beside)}`, timesWords(x.times)]) : []),
     [o?.by === "bench" ? "The original, not checked" : "The original as it comes", o ? timeWords(o.ms) + at(o.load) : null],
+    ["Beside the original as it comes", whole === undefined ? null : `${timesWords(whole)}${parts?.settings === 1 ? "" : ", settings included"}`],
+    ...(first ? [first] : []),
     ["Your target", w.target === "reached" ? "reached" : w.target === "not_reached" ? "not reached" : null],
     ["One more checked version would cost", w.another_cents === undefined ? null : `about ${usd(w.another_cents)}`],
   ];

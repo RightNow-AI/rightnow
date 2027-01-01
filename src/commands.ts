@@ -5,7 +5,7 @@ import { completionScript, KEEP_ON, POWERSHELL_ON, SHELLS, SWITCH_ON } from "./c
 import { RUN_ONLY_PARAMS } from "./core/run-only.ts";
 import { PROFILE_COMMANDS, withProfileOption } from "./profiles/profiles.ts";
 import { DEPLOY_COMMAND, DEPLOY_ID, deployModeHint } from "./kit/deploy.ts";
-import { DEFAULT_API, installExample, upgradeGuide } from "./api/client.ts";
+import { apiBase, DEFAULT_API, installExample, upgradeGuide } from "./api/client.ts";
 import { kitKeySet } from "./auth/session.ts";
 import { asked, bool, num, only, req, LAST_RUN, SlippedFlag, STATUS_SELECTION_HINT, str, UnknownShort, type Parsed, type ShortForms } from "./core/args.ts";
 import { withSlip } from "./core/slip.ts";
@@ -35,7 +35,7 @@ import { CHANGELOG, UPGRADE } from "./upgrade.ts";
 import { renewal } from "./renew.ts";
 import { newerLine, newerVersion, saysNewer } from "./newer.ts";
 import { OURS_HELP } from "./place.ts";
-import { besideLink, closedOrderFolder, doctorCounts, linkSays, localSignIn, previewParams, REMOTE_COMMANDS, takesFolders, typedOrder, withBrief } from "./remote.ts";
+import { besideLink, besideWishes, closedOrderFolder, doctorCounts, linkSays, localSignIn, previewParams, readCatalog, REMOTE_COMMANDS, takesFolders, typedOrder, withBrief, withProgram } from "./remote.ts";
 import { PLACE_COMMAND } from "./place-line.ts";
 import { WHY } from "./prepared.ts";
 import { followsPress, watchPress } from "./watch-press.ts";
@@ -47,10 +47,12 @@ import { DETECT_COMMAND } from "./detect/detect.ts";
 import { SHAPE_COMMAND } from "./shape/shape.ts";
 import { noteBench, noteReplays } from "./brief/asked.ts";
 import { briefCommand, SENDING_OPEN } from "./brief/command.ts";
+import { severalFirst } from "./several.ts";
+import { lookList } from "./look.ts";
 import { modelsCommand, modelsDigestFlag, modelsFlag, namesRecord, recordFlag } from "./models/road.ts";
 import { dataFits, SHORT_HELP, textFits, type ShortHelp } from "./short-help.ts";
-import { systemHere } from "./own/able.ts";
-import { foldersOpen, lentHere, offerShown, ownCommand, ownPart, programCommand } from "./own/road.ts";
+import { foldersOpen, lentHere, offerShown, ownCommand, ownPart, PROGRAM_DOOR, programCommand, programDoor, programOpens } from "./own/road.ts";
+export { PROGRAM_DOOR, programDoor };
 import { ownLend } from "./lend-here.ts";
 import { todayHere, whoHere } from "./today.ts";
 import { checkHere, copyAtTerminal, endedHere, forPerson, inProcess, keepOnDisk, orderHere } from "./person-order.ts";
@@ -262,6 +264,8 @@ const MODEL_CHECK_STEPS = "Model check in steps 2 and 4. Measuring is optional a
 
 /** The command for a computer that a person lends, where this release has it. */
 const OWN = ownCommand();
+/** Doctor opens no address. What this process heard of RightNow's words a moment ago counts, and nobody is asked for more. */
+const hearsNobody = async (io: Io): Promise<void> => { const own = ownCommand(); if (own) await own.askOpens(process.env, io.signal, undefined, own.asksNobody()); };
 const MODELS = modelsCommand();
 const PROGRAM = programCommand();
 /** The guide's part for a run on a person's own computer. Its flag is there exactly when the part is. */
@@ -331,7 +335,7 @@ export const COMMANDS: Command[] = [
       if (report) try {
         const file = out === undefined ? null : freshOut(pathArg(out), false);
         // Count the original observations before the local JSON groups devices. No sign-in or model is needed.
-        await ownCommand()?.askOpens(process.env, io.signal);
+        await hearsNobody(io);
         const { machine, setup } = await readSetup({ systemOnly: true });
         const text = supportReport({ ...machine, setup }, { installed: programHere(process.execPath)?.how, target: versionData().target, errors: lastErrors(process.env, COMMANDS.map(c => c.words.join(" "))) });
         if (file !== null) writeOutFile(file, text + "\n", { force: false });
@@ -358,8 +362,7 @@ export const COMMANDS: Command[] = [
       }
       const dir = str(p, "kit-dir"), model = target?.model;
       if (dir !== undefined && !model) throw usage("Use --kit-dir with --for ORG/NAME.");
-      // Asked only where a word of RightNow's could open this very computer, so nobody else waits for it.
-      await ownCommand()?.askOpens(process.env, io.signal);
+      await hearsNobody(io);
       const look = await readSetup({ ...target, kitDir: dir, waits: inWindows => { if (!io.json) io.err(inWindows ? "Waiting for Windows to answer." : "Waiting for the GPU's driver."); } }), { machine, ready, working } = look;
       const lending = ownCommand()?.DOCTOR_LENDING;
       const free = lending && machine.gpu && !machine.own_run && (!machine.own_wall || machine.own_wall.startsWith(lending.wall)) && !working ? machine.gpu.count : null;
@@ -383,8 +386,7 @@ export const COMMANDS: Command[] = [
   DETECT_COMMAND,
   briefCommand({ read: readServer, speed: measureServer }),
   SHAPE_COMMAND,
-  ...(MODELS ? [MODELS.MODELS_COMMAND] : []),
-  ...(PROGRAM ? [PROGRAM.PROGRAM_COMMAND] : []),
+  ...(MODELS ? [severalFirst(MODELS.MODELS_COMMAND, io => lookList(apiBase(), io.signal).then(raw => raw && readCatalog(raw)).catch(() => null))] : []),
   {
     words: ["guide"],
     summary: "Read the offline guide. Text shows a prompt, JSON the overview. Use --step N for details, --all for the full step or --part 1 if cut off. Only --check reads the website.",
@@ -430,9 +432,11 @@ export const COMMANDS: Command[] = [
       if (p.flags.has("part") && bool(p, "all")) throw usage("Choose either --part or --all.", "rightnow guide --step 1 --part 1");
       if (OWN_PART !== null && bool(p, "own")) {
         if (["check", "step", "plan", "all", "mcp"].some(f => p.flags.has(f))) throw usage("Use --own alone or with --part.");
-        // The text was made when this program began. Inside Windows it hangs on RightNow's word, which only this call can ask for.
-        if (systemHere().system === "wsl") await ownCommand()?.askOpens(process.env, io.signal);
-        const whole = systemHere().inWindows ? ownPart() ?? OWN_PART : OWN_PART, split = ownPartsOf(whole), parts = split[1].length, part = p.flags.has("part") ? Number(str(p, "part")) : undefined;
+        // The text was made when this program began. What it says of this computer and of another one hangs on RightNow's words, which only this call can ask for.
+        await ownCommand()?.askAdvice(process.env, io.signal);
+        // A guide answers all the same where nobody waits for that word any more.
+        await programDoor()?.programSays(process.env, io.signal).catch(() => null);
+        const whole = ownPart() ?? OWN_PART, split = ownPartsOf(whole), parts = split[1].length, part = p.flags.has("part") ? Number(str(p, "part")) : undefined;
         // At a terminal nothing is cut: a person reads the whole way at once.
         if (part === undefined) return { command: "guide", data: { scope: "own", guide: ownFirst(split), prompt: null, parts }, text: whole.trimEnd() };
         if (!Number.isInteger(part) || part < 1 || part > parts) throw usage(`With --own, --part takes a whole number, 1 to ${parts}.`, "rightnow guide --own --json names them.");
@@ -619,7 +623,7 @@ export const COMMANDS: Command[] = [
       if (p.flags.has("made-from") && foldersOpen() && !await takesFolders(io.signal)) throw closedOrderFolder();
       return orderHere(p, io, { run: inProcess(find), keep: keepOnDisk(), typed: q => { typedOrder(q); const says = linkSays(q); if (says) io.err(says); }, ...(OWN && { lend: ownLend(OWN) }), there: {} });
     } }
-    : c.words.join(" ") === "check" ? { ...c, run: async (p: Parsed, io: Io) => { return named(p) && forPerson(p, io, {}) ? besideLink(await checkHere(p, io, { run: inProcess(find), check: c.run, typed: typedOrder }), p) : copyAtTerminal(p, io, c.run(p, io), inProcess(find)); } }
+    : c.words.join(" ") === "check" ? { ...c, run: besideWishes(async (p: Parsed, io: Io) => { return named(p) && forPerson(p, io, {}) ? besideLink(await checkHere(p, io, { run: inProcess(find), check: c.run, typed: typedOrder }), p) : copyAtTerminal(p, io, c.run(p, io), inProcess(find)); }, false, c.params.map(param => param.name)) }
     : c.words.join(" ") === "run" ? { ...c, run: async (p: Parsed, io: Io) => { const r = await c.run(p, io); return forPerson(p, io, {}) ? endedHere(r) : r; } } : c).map(withBrief).map(saysNewer),
   withProfileOption(PLACE_COMMAND),
   withProfileOption(LOGS_COMMAND),
@@ -673,7 +677,7 @@ const FIRST_CHECK = "rightnow check ORG/NAME --gpu KIND";
 const LOCAL_CHECK = "rightnow check --dry-run ORG/NAME --gpu KIND";
 
 /** Use single-word placeholders so copying an example never redirects shell input or output. */
-const EXAMPLES: Readonly<Record<string, string>> = {
+const EXAMPLES: Record<string, string> = {
   completion: "rightnow completion bash --human",
   version: "rightnow version --json",
   doctor: "rightnow doctor --json",
@@ -683,7 +687,6 @@ const EXAMPLES: Readonly<Record<string, string>> = {
   brief: "rightnow brief --url http://127.0.0.1:8000 --dry-run --json",
   shape: "rightnow shape --json",
   ...(MODELS ? { models: MODELS.MODELS_EXAMPLE } : {}),
-  ...(PROGRAM ? { program: PROGRAM.EXAMPLE } : {}),
   guide: "rightnow guide --step 1 --json",
   "trace import": "rightnow trace import requests.jsonl --out trace.json",
   "trace metrics": "rightnow trace metrics --url http://127.0.0.1:8000/metrics --seconds 600 --out trace.json",
@@ -1016,7 +1019,7 @@ export function mcpHelpSubject(mode: McpMode): HelpSubject {
  * `--help --json`, the MCP tools and the catalog, where an agent reads them. Every command's first word is in exactly
  * one group (tests/cli.test.ts checks it). The environment has a page of its own (environmentHelp).
  */
-export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [string, string])[] }[] = [
+export const HELP_GROUPS: readonly { title: string; items: (readonly [string, string])[] }[] = [
   { title: "Commands", items: [
     ["prepare", "Prepare Start without ordering or paying."],
     ["check", "Check if a run can start and see At most."],
@@ -1044,7 +1047,6 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
     ["brief", "Save your server's measurements."],
     ["shape", "Describe a private model locally."],
     ...(MODELS ? [["models", MODELS.MODELS_HELP.line] as const] : []),
-    ...(PROGRAM ? [["program", PROGRAM.LINE] as const] : []),
     ["bench", "Measure your engine's current speed."],
     ["trace", "Make and check a trace of your traffic."],
   ] },
@@ -1064,6 +1066,29 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
     ["report", "Read the last local CLI fault report."],
   ] },
 ];
+/**
+ * WHERE THE TABLE, THE HELP AND THE SETTINGS NAME THE ROAD OF A PERSON'S OWN PROGRAM. Without RightNow's word for it (own/ship.ts PROGRAM_DOOR) none of them does.
+ * main.ts calls it before it reads a line about that road and before it serves tools. Nothing else does, so a server keeps the tools that it listed.
+ */
+export function programPlaces(show: boolean): void {
+  if (!PROGRAM || !OWN || PROGRAM_DOOR.shown === show && COMMANDS.includes(PROGRAM.PROGRAM_COMMAND) === show) return;
+  PROGRAM_DOOR.shown = show;
+  put(COMMANDS, c => c === PROGRAM.PROGRAM_COMMAND, c => c.words[0] === "guide", show && PROGRAM.PROGRAM_COMMAND);
+  put(HELP_GROUPS.find(g => g.title === "Measure")!.items, ([name]) => name === "program", ([name]) => name === "bench", show && ["program", PROGRAM.LINE]);
+  if (show) EXAMPLES.program = PROGRAM.EXAMPLE; else delete EXAMPLES.program;
+  for (const check of [COMMANDS, REMOTE_COMMANDS].map(all => all.find(c => c.words.join(" ") === "check")!)) {
+    check.params = withProgram(check.params, show);
+    check.booleans = [...check.booleans!.filter(name => name !== "round-ends"), ...(show ? ["round-ends"] : [])];
+  }
+  OWN.connectShows();
+}
+/** One entry into a list before another one, or out of it. */
+function put<T>(list: T[], is: (one: T) => boolean, before: (one: T) => boolean, entry: T | false): void {
+  const at = list.findIndex(is);
+  if (at >= 0) list.splice(at, 1);
+  if (entry !== false) list.splice(list.findIndex(before), 0, entry);
+}
+programPlaces(programOpens());
 /** What may stand for RUN_ID: in the commands that read, and in those that end a run or fetch its kit. */
 const RUN_SAID = "RUN_ID can be an ID's first eight characters, or last for the newest run.";
 const RUN_SAID_ACTS = "RUN_ID can be an ID's first eight characters, or last for the newest run.\nOnly a person at their own terminal can use last here.";
@@ -1431,14 +1456,14 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       count: ["N", "Defaults to one for a named type. With here, the CLI reads the local count."],
       personal: ["", "Only for personal use on your own GPU, including one you rent."],
       agreed: ["CODE", "Only after a yes to the question in this answer."], watch: ["", "Wait for Start and follow the run."] },
-    more: "Read each question. Use the command shown only if you agree. Only the workspace owner authorizes, agrees, presses Start and pays. For a recorded call use rightnow check.",
+    more: "Read each question. Use the command shown only if you agree. Only a workspace owner authorizes. Only the owner who pays agrees and presses Start. For a recorded call use rightnow check.",
   },
   optimize: {
     also: "rightnow optimize ORG/NAME --gpu here",
     own: {
       says: ["Prepare a run for your model and GPU.",
         "Review At most on the Start page.",
-        "Only the workspace owner presses Start and pays. No charge before Start."],
+        "Only the owner who pays presses Start. No charge before Start."],
       usage: "optimize MODEL --gpu KIND [OPTIONS]",
       example: (model = "ORG/NAME") => ["optimize", model, "--gpu", "KIND"],
       groups: [["What you want:", {
@@ -1453,13 +1478,13 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       }], ...OWN_ORDER_MORE],
     },
     sections: { "target-ms": "Goals", "yours-today": "Your numbers today", workspace: "Workspace", own: "Where to run", "check-sha256": "Start and status" },
-    more: "Get ID and SLUG from rightnow whoami in JSON format.\nRun rightnow check for At most. It sends your model ID and settings to RightNow. It creates no order.\nIf Next offers the run you want, use it once with every flag.\nOpen the link once. Only the workspace owner pays or presses Start there.\nA coding agent starts a new run with rightnow prepare.",
+    more: "Get ID and SLUG from rightnow whoami in JSON format.\nRun rightnow check for At most. It sends your model ID and settings to RightNow. It creates no order.\nIf Next offers the run you want, use it once with every flag.\nOpen the link once. Only the owner who pays presses Start there.\nA coding agent starts a new run with rightnow prepare.",
     arg: "MODEL",
     flags: { ...ORDER_FLAGS, ...modelsDigestFlag(),
       "workspace-id": ["ID", "Keep the ID from check. Confirm it with\n  rightnow whoami --json\nThe browser link can use a different ID."],
       "check-sha256": ["SHA256", "Keep this command's value. The Start wait has its own."],
       "start-sha256": ["SHA256", "Check the original Start address."],
-      "start-only": ["", "Prepare the review page from check. Only the owner can press Start."],
+      "start-only": ["", "Prepare the review page from check. Only the owner who pays can press Start."],
       prepared: ["SHOWN", "Keep the value from check. Start shows that check's result."],
       "start-attempt": ["ATTEMPT", "Use only with the original status wait."],
       "payment-shown": ["", "Use only when the status wait returned it."],
@@ -1757,7 +1782,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       "The Service allows all clients. Use a NetworkPolicy to restrict access to trusted clients.\n" +
       "Keep the kit and model volumes read-only. Keep credentials out of the manifest.\n" +
       "A stalled rollout does not roll back automatically. Save the revision and preserve both volumes.\n" +
-      "This workflow has not been tested on a GPU.",
+      "Begin with one pod. Once it answers, print the file again with the number that you want in --replicas.",
     arg: "KIT_DIR",
     flags: {
       image: ["REF", "Use registry/repo@sha256:DIGEST with 64 lowercase hexadecimal digits."],
@@ -1936,20 +1961,20 @@ export function firstAnswer(offered = false, env: Record<string, string | undefi
 export const offerStands = (): boolean => offerShown(process.env) !== null;
 
 /** Only the display order changes. Command matching keeps its own order. */
-const agentCommands = [...HELP_GROUPS.flatMap(g => g.items.flatMap(([name]) => {
+const agentCommands = () => [...HELP_GROUPS.flatMap(g => g.items.flatMap(([name]) => {
   const hit = find([name]);
   return hit ? [hit.cmd] : groupInOrder(name);
 })), MCP_HELP as unknown as Command];
 
 /** Help as a result: the text for a person, the commands as JSON under --json. */
 export function helpResult(cmds: readonly Command[], text: string, selection?: Selection): Result {
-  return { command: "help", data: { ...(cmds.length === COMMANDS.length ? BEGIN : {}), version: VERSION, commands: cmds.length === COMMANDS.length ? agentCommands.map(briefEntry) : cmds.map(c => helpEntry(c, selection)), ...(cmds.length === COMMANDS.length ? { details: "rightnow COMMAND --help --json" } : {}), ...(cmds.length === COMMANDS.length ? { mcp: { words: ["mcp"], summary: MCP_SUMMARY } } : {}) }, text };
+  return { command: "help", data: { ...(cmds.length === COMMANDS.length ? BEGIN : {}), version: VERSION, commands: cmds.length === COMMANDS.length ? agentCommands().map(briefEntry) : cmds.map(c => helpEntry(c, selection)), ...(cmds.length === COMMANDS.length ? { details: "rightnow COMMAND --help --json" } : {}), ...(cmds.length === COMMANDS.length ? { mcp: { words: ["mcp"], summary: MCP_SUMMARY } } : {}) }, text };
 }
 
 /** `rightnow --help`: the first screen. An agent gets each command by its words and one line, and where the options stand. */
 export function topHelp(): Result {
   return { command: "help", text: firstHelp(), data: { ...BEGIN, version: VERSION,
-    commands: agentCommands.map(c => ({ words: [...c.words], summary: personLine(c) })),
+    commands: agentCommands().map(c => ({ words: [...c.words], summary: personLine(c) })),
     details: "rightnow COMMAND --help --json", all_commands_with_options: "rightnow help all --json", every_option_in_full: "rightnow help COMMAND --all --json", mcp: { words: ["mcp"], summary: MCP_SUMMARY } } };
 }
 
@@ -2129,7 +2154,7 @@ export function firstHelp(columns = helpWidth(), terminal = process.stdout.isTTY
     ...wrap("RightNow generates kernels for your model and your GPU.", columns - 2).map(l => "  " + l),
     ...labelled("  Prepare:  ", show("rightnow prepare MODEL --gpu here"), columns),
     ...labelled("  Check:    ", show(FIRST_CHECK), columns),
-    ...wrap("Runs use your GPUs. On that computer use --gpu here. Read each question and continue only if you agree. The workspace owner presses Start in the browser.", columns - 2).map(l => "  " + l),
+    ...wrap("Runs use your GPUs. On that computer use --gpu here. Read each question and continue only if you agree. The owner who pays presses Start in the browser.", columns - 2).map(l => "  " + l),
     ...labelled("  Set up:   ", show("rightnow setup"), columns),
     ...FIRST_GROUPS.flatMap(g => ["", `${g.title}:`,
       ...keyRows(g.lines.flatMap(name => known.has(name) ? [[name, known.get(name)!] as const] : []), columns, width, true)]),
@@ -2167,7 +2192,7 @@ export function helpText(columns = helpWidth(), terminal = process.stdout.isTTY 
       "Sends your model ID and settings to RightNow. Creates no order.",
     ].flatMap((line) => wrap(line, columns - notes.length).map((l) => notes + l)),
     ...[
-      "Runs use your GPUs. On that computer use --gpu here. The workspace owner presses Start in the browser.",
+      "Runs use your GPUs. On that computer use --gpu here. The owner who pays presses Start in the browser.",
     ].flatMap((line) => wrap(line, columns - 2).map((l) => "  " + l)),
     ...labelled("  Guide:   ", show("rightnow guide --help"), columns),
     ...labelled("  Plan:    ", show("rightnow guide --plan"), columns),

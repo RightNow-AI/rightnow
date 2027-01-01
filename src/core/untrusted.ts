@@ -130,6 +130,8 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "error.data.kit_folders",
   // The model that a packed copy was made from: a repository name that a stranger wrote and RightNow read.
   "packed_of.hf_repo",
+  // The model that the checked model's own page names as its source (one-face.ts).
+  "data.original",
   // A person also chooses the kit key's display name returned by whoami.
   "kit_key.name",
   // The accounts or groups that can write above RightNow's settings (profiles/store.ts parentShared): names this computer gives.

@@ -28,7 +28,8 @@ export interface Credentials {
   access_token: string;
   refresh_token: string;
   expires_utc: string;
-  workspace: { id: string; name: string };
+  /** `role` only where the sign-in's own answer said that it is an admin's: login tells its person, and nothing is decided by it. */
+  workspace: { id: string; name: string; role?: "admin" };
 }
 
 export interface DevicePending {
@@ -38,6 +39,8 @@ export interface DevicePending {
   verification_uri: string;
   verification_uri_complete: string | null;
   interval: number;
+  /** When this code was made (2.6.50). A record of an older CLI has none. */
+  started_utc?: string;
   expires_utc: string;
   /** The scope the code asks for (2.1.1); a code saved by an older CLI asks for the plain `optimizations`. */
   scope?: string;
@@ -74,11 +77,12 @@ export interface BrowserPending {
   expires_utc: string;
   /**
    * A keeper's last word after the wait: what ended it. Cleared once the sign-in finishes or the record is stale.
+   * owner_only: whoever opened the page may not approve it.
    * other_workspace and workspace_unverified: the Allow came from another workspace than --workspace names, or RightNow
    * did not say which one, so that sign-in was ended and never saved. The last three: a run began on this computer
    * since, or this computer was offered, and the new sign-in would have ended it, so it was never saved either.
    */
-  outcome?: "access_denied" | "expired" | "failed" | "other_workspace" | "workspace_unverified" | "run_stands_here" | "offer_stands_here" | "offer_unread";
+  outcome?: "access_denied" | "owner_only" | "expired" | "failed" | "other_workspace" | "workspace_unverified" | "run_stands_here" | "offer_stands_here" | "offer_unread";
   /**
    * The workspace the keeper's pair must be in, by its slug (login --workspace); none: any. A later login watches this
    * page only when it names the same one, else it starts a keeper of its own.

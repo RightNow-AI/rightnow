@@ -123,6 +123,14 @@ export function quietLines(quiet: Quiet | null, now: number, hour: "here" | "utc
 /** The same as one text, or null. */
 export const quietSays = (quiet: Quiet | null, now: number, hour: "here" | "utc" = "here"): string | null => quietLines(quiet, now, hour).join(" ") || null;
 
+/** A paid run whose computer is ready, while every place at RightNow is taken. The run's read and the lending window say the same. */
+export const PLACE_SAYS = "Your computer is ready. The run starts by itself when a place comes free.";
+/** Whether RightNow's own read of a run says so. For the window that lends the computer, which knows nothing else of the order. */
+export function waitsForPlace(b: { runs_on?: unknown; own_run?: unknown }): boolean {
+  const own = b.own_run as { state?: unknown; waits_for_place?: unknown } | null | undefined;
+  return b.runs_on === "theirs" && typeof own === "object" && (own?.state === "idle" || own?.state === "waiting") && own.waits_for_place === true;
+}
+
 /** A fresh sign counts only while the last event is a try that has stood for five minutes. */
 export function workingSays(lastSign: string | undefined, last: RunSaid | undefined, now: number): string | null {
   if (!lastSign || !last || NO_TRY.includes(last.word) || last.word === "measures_again") return null;

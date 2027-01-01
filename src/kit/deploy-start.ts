@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { closeSync, constants, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { endianness } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -10,7 +10,7 @@ import { containerFacts } from "../core/container.ts";
 import { CliError, localWriteReason, runPage, usage } from "../core/errors.ts";
 import { nextLine, nextStep, type Human, type Io, type Next, type Result } from "../core/output.ts";
 import { servesKits } from "../core/agent.ts";
-import { INTERACTIVE, screensAsked } from "../interactive.ts";
+import { INTERACTIVE } from "../interactive.ts";
 import { editorTerminal, personHere } from "../profiles/profiles.ts";
 import { nowUtc } from "../trace/trace.ts";
 import { dropBytecode, ensurePrivateCaches, gpuEnv, gpuGuard, selectionChanged, openKit, stepEnv } from "./local.ts";
@@ -87,6 +87,8 @@ export interface StartSystem {
   bootId(): string | null;
   pidSpace?(): string | null;
   members?(leader: number, start: string): number[] | null;
+  /** The folder that a process works in. null: it cannot be read. */
+  cwd?(pid: number): string | null;
   /** The launch's listening socket, false for another owner, null when unknown. */
   listener?(port: number, leader: number, start: string): string | false | null;
   stopGroup(pid: number): void;
@@ -337,6 +339,7 @@ export const REAL_SYSTEM: StartSystem = {
     } catch { return null; }
   },
   members: groupMembers,
+  cwd: pid => { try { return readlinkSync(`/proc/${pid}/cwd`); } catch { return null; } },
   listener: launchListener,
   stopGroup: (pid) => process.kill(-pid, "SIGTERM"),
   inContainer: () => containerFacts(),
@@ -576,6 +579,49 @@ export function relatedStart(dir: string, kitDir: string, model: string, run: st
 }
 
 /**
+ * Why the kit folder `kitDir` stays where it is: a server that deploy started for this run runs from it, or may. null: none does.
+ * Its record lies in that folder or in the one above it, where its Stop line finds it. Reading only.
+ */
+export function servedFrom(kitDir: string, run: string, sys: StartSystem = REAL_SYSTEM): CliError | null {
+  const as = (message: string, hint: string, data: Record<string, unknown> = {}) =>
+    new CliError("already_started", message, "refused", `The kit folder is unchanged. ${hint}`, { data: { run, pid: null, port: null, ...data } });
+  const again = "Then run the same line again.", above = dirname(kitDir);
+  for (const dir of [kitDir, above]) for (const name of [deployRecord(run), DEPLOY_RECORD]) {
+    const path = join(dir, name), held = sys.readRecord(path);
+    if (held === null) continue;
+    if ("foreign" in held) {
+      // The older name is one record for the whole folder, so an unread one need not be of this run.
+      if (name === DEPLOY_RECORD) continue;
+      return as("A server may still run from this kit folder.", `Its record ${path} is not this user's alone, so it is not read. Once no server of this kit runs, remove that file. ${again}`);
+    }
+    const rec = recordOf(held.text, run);
+    if (rec === null || otherBoot(rec, sys)) continue;
+    const reserved = rec.state === "starting", cli = reserved && typeof rec.cli_pid === "number" ? sys.proc(rec.cli_pid) : null;
+    if (!sameSpace(rec, sys)) return as("A server may still run from this kit folder, and it cannot be seen from here.", `Stop it on the computer and in the same container where it was started. If that container was restarted or is gone, its server has ended, and the file ${path} can be removed. ${again}`);
+    if (reserved) {
+      if (cli === null || rec.cli_start === null || cli.start !== rec.cli_start || rec.boot_id !== sys.bootId()) continue;
+      return as("A start of this kit is under way in this folder.", `Wait for it to end. ${again}`);
+    }
+    // One whose record is above the kit's folder can serve another kit of this run, which its working folder says.
+    const elsewhere = (pid: number): boolean => {
+      const at = dir === above ? sys.cwd?.(pid) ?? null : null;
+      return at !== null && dirname(at) === realOf(above) && at !== realOf(kitDir);
+    };
+    if (sameProcess(rec, sys)) {
+      if (elsewhere(rec.pid!)) continue;
+      const port = managedPort(rec.port);
+      return as("A server that deploy started runs from this kit folder.", `It has pid ${rec.pid}${port === null ? "" : ` and port ${port}`}. To stop it, in your own shell: ${nextLine(stopLine(run, dir, instanceOf(rec)))}\n${again}`, { pid: rec.pid, port });
+    }
+    if (typeof rec.pid !== "number" || !Number.isSafeInteger(rec.pid) || rec.pid <= 1 || sys.proc(rec.pid) !== null) continue;
+    const workers = groupNow(rec, sys);
+    if (workers === null) return as("The kit's server may still be stopping.", `Wait until it has ended. ${again}`);
+    if (workers.length && !elsewhere(workers[0]!)) return as(`${stillRun(workers)} here: ${workers.join(", ")}.`, endThem(workers, "the same line"), { processes: workers });
+  }
+  return null;
+}
+const realOf = (path: string): string => { try { return realpathSync(path); } catch { return resolve(path); } };
+
+/**
  * Refuse a start, reading only, while a kit deploy started for this run from this folder still runs (this run's record,
  * or the one record an older CLI kept for the whole folder when it names this run), or while another start of it is
  * under way. Run before the port is read, so the same start typed twice is told its kit runs, never that its port is
@@ -686,7 +732,7 @@ export async function startKit(o: {
   // get the exact line to hand to the person instead: the agent never starts their server itself.
   if (sys.person !== undefined && !sys.person(o.io)) {
     const line = o.startLine;
-    if (screensAsked() && editorTerminal(o.io, process.env)) throw new CliError("start_refused", INTERACTIVE.yes, "refused", line, { data: { line } });
+    if (editorTerminal(o.io, process.env)) throw new CliError("start_refused", INTERACTIVE.yes, "refused", line, { data: { line } });
     throw new CliError("start_refused", "Starting a kit needs the person at a terminal of their own, outside an editor or a coding agent.", "refused", `Nothing was started. Show the person this line to run in their own terminal: ${line}`, { data: { line } });
   }
   if (sys.platform !== "linux") throw refuse("start_refused", "deploy starts a kit on Linux only.", o.serveLine);

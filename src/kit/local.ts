@@ -30,7 +30,7 @@ import { runtimeSays } from "../machine/driver-files.ts";
 import { withProfile } from "../profiles/context.ts";
 import { HOME_FILE, kitFolder, pullBeside, resolveKitDir } from "./home.ts";
 import { LOG_MAX, type KitWatch } from "./on.ts";
-import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, privateFolder, SELF, type Entry, type Owner } from "./owner.ts";
+import { asOwner, foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, privateFolder, SELF, type Entry, type Owner } from "./owner.ts";
 import { MANIFEST_FILE, passingRefusal, sha256File, SIGNATURE_FILE } from "./pull.ts";
 import { verifyCrashed } from "./report.ts";
 import { ensureServeCache, ensureVerifyWork, KIT_SCHEMAS, KIT_SCHEMA_V2, PROGRAM_FILES, readUkKit, RESULT_NAMES, serveCache, UK_MANIFEST, verifyRoot, verifyWork, verifyWorkPrivate, type ServeCache, type UkKit, type VerifyRef } from "./uk.ts";
@@ -437,7 +437,7 @@ function openList(dir: string, keys: Readonly<Record<string, string>>, owner: Ow
   } catch {
     throw noList(root, target !== given);
   }
-  if (!onlyMine(top, owner)) throw kitFolderUnsafe();
+  if (!onlyMine(top, owner)) throw kitFolderUnsafe(undefined, undefined, asOwner(top, owner));
   // Another account that can rename the kit folder could put its own in its place after the check below.
   if (!foldersAboveSafe(dirname(root), owner)) throw kitAboveUnsafe();
   if (regular(mPath, MANIFEST_FILE, owner, root, THE_LIST) > MAX_MANIFEST) throw changed(`${THE_LIST} is too large`, root, { file: MANIFEST_FILE, what: "too_large" });

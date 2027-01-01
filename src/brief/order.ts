@@ -3,6 +3,7 @@ import { focusLoad, parseFocus } from "../focus.ts";
 import { sizesTaken } from "../own-sizes.ts";
 import type { Catalog } from "../remote.ts";
 import { sizesList, sizesText, type Size } from "../sizes.ts";
+import { splitWishes } from "../wishes.ts";
 import form from "./brief.json" with { type: "json" };
 import type { SpeedRow } from "./command.ts";
 
@@ -104,7 +105,7 @@ export function offeredSettings(all: Proposal[], flags: ReadonlyMap<string, stri
       if (!list.focus?.some(g => g.goal === p.value)) { skipped.push("The catalog does not offer the suggested goal."); continue; }
     } else if (p.flag === "usual-load") {
       const focus = flags.get("focus");
-      if (flags.has("at-load") || typeof focus === "string" && focusLoad(parseFocus(focus)) !== null) continue;
+      if (flags.has("at-load") || typeof focus === "string" && focusLoad(parseFocus(splitWishes(focus).goals)) !== null) continue;
       const answer = flags.get("answers"), exact = list.outputs?.find(o => o.outputs === answer);
       const offered = exact ? [exact] : list.outputs?.filter(o => !answer || rulesOf(o.outputs).some(r => r === answer));
       if (!offered?.some(o => (o.kinds === undefined || o.kinds.length > 0) && (o.max_load === null || o.max_load >= Number(p.value)))) {

@@ -12,6 +12,8 @@ export const FIRST_THERE = "Each new version starts on a GPU of the same kind th
 /** Set by a release that carries no run on own GPUs (own/road.ts): it says nothing of that road. */
 declare const OWN_ROAD_LEFT_OUT: true | undefined;
 export const AGAIN_SOON = typeof OWN_ROAD_LEFT_OUT === "undefined" ? "Run rightnow connect right away with the same GPUs and the same Python." : "";
+/** Why an unused offer goes back where the program itself ends it, as after a day without a Start. Without it, whoever ends one counts as the person. */
+export const NOBODY_STOPPED = "nobody_stopped";
 /** A saved offer alone tells neither window whether the run is still there. */
 export class RunEndUnknown extends CliError {}
 /** For how many hours a run needs their GPUs whole, by RightNow's own word for this very model: at the longest, and as a rule where that is known. */

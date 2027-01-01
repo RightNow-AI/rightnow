@@ -2,6 +2,7 @@ import { apiBase, askedS, isLoopback, pauseAfter, spreadMs, watchReads } from ".
 import { startOpener, openerArgv, browserHere } from "./auth/browser.ts";
 import { store } from "./auth/store.ts";
 import { HERE_SENDS } from "./ask-first.ts";
+import { typedSlug } from "./core/workspace-words.ts";
 import { hasMemory, hasNo, specificFit, type CheckedRow } from "./checked.ts";
 import { bool, nearest, parse, str, type Parsed } from "./core/args.ts";
 import { CliError, MissingStep, runPage, SIGNED_OUT, usage } from "./core/errors.ts";
@@ -14,18 +15,20 @@ import { openingWatch, passing } from "./logs/logs.ts";
 import { beside, liveLine } from "./core/live.ts";
 import { BREAKS, kitMadeFor, NO_KIT_LINES, usd } from "./core/money.ts";
 import { paysAtStart, type PaysAtStart } from "./pay-ways.ts";
-import { checkedLines, fitHint, narrowed, nextLine, nextStep, ownLine, scopedLine, unreadSignIn, type Io, type Next, type Result } from "./core/output.ts";
+import { checkedLines, fitHint, narrowed, nextLine, nextStep, ownLine, scopedLine, shellQuote, unreadSignIn, type Io, type Next, type Result } from "./core/output.ts";
+import { LENT_ELSE, linesThere } from "./core/packages.ts";
 import { cutWords, type RunLive } from "./run-live.ts";
 import { onBalance, type Withheld } from "./money-back.ts";
 import { colourOn, dimLine, marks, paintLines } from "./core/style.ts";
 import { linesAgain } from "./models/road.ts";
 import { COPY_ENDED, COPY_QUESTION, copyFlags, copyIsGone, copyOffered, copyPair, recordCopy, recordCopyStep, type MeasuredCopy } from "./converted-copy.ts";
-import { answeredYes, quietEnter, quietKeys } from "./core/yes.ts";
+import { answeredYes, questionLine, quietEnter, quietKeys } from "./core/yes.ts";
+import { LEVEL_ASK, levelAnswer, levelRow, levelRows, LEVEL_TYPE, levelTyped, ULTRA_COST, ULTRA_LOAD, ULTRA_MS, type LevelChoice, type Longer } from "./level.ts";
 import { goalWords, reachedRows, type Goal, type Reached } from "./focus.ts";
 import { INTERACTIVE } from "./interactive.ts";
 import { modelOfLink } from "./machine/hf.ts";
 import { hubNameLine, sameModel } from "./model-check.ts";
-import { closedToday, ownNeeds, rootCanLend, sharedGpuFile, systemHere, type Place } from "./own/able.ts";
+import { closedToday, ownNeeds, rootCanLend, sharedGpuFile, systemHeld, systemHere, type Place } from "./own/able.ts";
 import { atLoad, callLoad, measuredLoad } from "./core/load.ts";
 import { cutTimes, HOLDS_ON_SAYS, timesFast } from "./core/times.ts";
 import { resolvedRevision } from "./core/read-workspace.ts";
@@ -51,7 +54,7 @@ import { endedSay, endedWhy, OPENING_PAGE, openingSay, PAGE_OPENED, PAYMENT_PAGE
 import { changedSay, type Changed } from "./start-review.ts";
 import { answersFor, answersHeldSay, answersIn, answersName, type AnswerRule, type AnswersHeld, type AnswersOffer } from "./answers.ts";
 import { gpuName, targetOf, targetSaidWords, targetWords, type Target, type TargetSaid } from "./one-job.ts";
-import { copyParsed, editorTerminal, personHere, screensHere } from "./profiles/profiles.ts";
+import { copyParsed, editorTerminal, personHere, sendsHere } from "./profiles/profiles.ts";
 import { activeProfile, typedProfile } from "./profiles/context.ts";
 
 /**
@@ -86,6 +89,8 @@ export interface PersonDeps {
   sure?: (question: string, signal?: AbortSignal) => Promise<boolean | null>;
   /** Whether the kit of a run is for a GPU like the one in this computer. */
   fits?: (r: Result) => Promise<boolean>;
+  /** An answer in words. Nothing: no keyboard is there. */
+  line?: (question: string, signal?: AbortSignal) => Promise<string | null | undefined>;
   ask?: (question: string, signal?: AbortSignal) => Promise<boolean | null>; open?: (url: string) => boolean; now?: () => number; pause?: (ms: number, signal?: AbortSignal) => Promise<void>; /** Between two looks for a run that was started elsewhere, `ms` long. */ minute?: (signal: AbortSignal, ms: number) => Promise<void>;
   /** The Start page that this sign-in prepared last, kept beside it. */
   keep?: { read(): Kept | null; write(k: Kept | null): void };
@@ -150,7 +155,7 @@ const STEPS = ["check-sha256", "start-sha256", "start-only", "prepared", "start-
  * (profiles.ts personHere).
  */
 export const forPerson = (p: Parsed, io: Io, d: Pick<PersonDeps, "person" | "env">): boolean =>
-  p.words[1] !== undefined && !STEPS.some(f => p.flags.has(f)) && !(d.env ?? process.env).RIGHTNOW_TOKEN && (d.person ?? screensHere(io, d.env ?? process.env));
+  p.words[1] !== undefined && !STEPS.some(f => p.flags.has(f)) && !(d.env ?? process.env).RIGHTNOW_TOKEN && (d.person ?? sendsHere(io, d.env ?? process.env));
 
 /** One GPU is what nearly everybody means, and the card says it before anything is asked. */
 const meansOne = (p: Parsed): boolean => { const gpu = p.flags.get("gpu"); return !p.flags.has("count") && typeof gpu === "string" && !/[:,]/.test(gpu) && gpu !== "here"; };
@@ -215,6 +220,10 @@ const openStart = (url: string, env: Record<string, string | undefined>): boolea
 interface Way { where: string; open?: boolean; at_most_cents?: number | null; /** The same run for a person's own use, where RightNow says it beside a company's total. */ personal_at_most_cents?: number; why?: string; /** Closed for the disk alone. */ disk?: unknown }
 interface Checked { /** Where the finished kit starts for the last time (core/last-start.ts). */ last_start?: KitLastStart; model_revision?: string; requested_revision?: string; /** For how many hours a run needs their GPUs, by RightNow's own word. */ card_hours?: CardHours; /** Their computer is lent already, and for less time than that. */ lent_too_short?: LentShort; /** What the model takes in, where it writes no text. */ reads?: Reads[]; /** Its licence limits business use, beside a company's run. No page asks for it, so it is said here. */ licence_note?: LicenceNote; kit_covers?: string; open_page?: { link: string; says: string }; focus?: { goals: Goal[] }; sizes?: SizesSaid; measured_says?: string; /** This run on their own GPUs takes sizes. */ own_sizes_most?: number; shared_card?: CardWord; half_precision?: HalfWord; /** This computer has more GPUs than were asked about, and nobody named a number. */ gpus_here?: { here: number; asked: number }; answers?: AnswersOffer; wish?: AnswerRule; places?: Way[]; model: string; gpu: string; count: number; at_most_cents?: number | null; compiled_kit_included?: boolean; no_kit?: boolean; kit_payment?: string; answers_with?: string; no_token_target?: boolean; open_order_id?: string | null; before_start?: string; start_open?: boolean; start_pending?: { expires_utc?: string; waiting_for?: string; opened_at?: string }; earlier?: { kit?: "ready"; says: string };
   start_unconfirmed?: boolean;
+  /** How long our agent may work, where that is not the default, with its time where nothing else here says it. */
+  level?: Longer; level_hours?: CardHours;
+  /** The levels of this very order, where nobody has chosen one yet. */
+  levels?: LevelChoice;
   /** Whose GPUs were asked about. The total is that place's own. */
   runs_on?: Spot["runs_on"];
   checked?: CheckedRow[];
@@ -232,7 +241,7 @@ interface Checked { /** Where the finished kit starts for the last time (core/la
   /** The names in RightNow's list that are near the one that was typed, or the listed name that it stood for. */
   gpu_near?: string[]; gpu_says?: string }
 /** A company as this person knows it: the name that they or a colleague typed, if it is a plain one, else its address. */
-const company = (w: { name?: unknown; slug?: string }): string => typeof w.name === "string" && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .,&'()+-]{0,59}$/u.test(w.name) ? w.name : w.slug ?? "";
+const company = (w: { name?: unknown; slug?: string }): string => typeof w.name === "string" && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .,&'()+-]{0,59}$/u.test(w.name) ? w.name : typedSlug(w.slug) ?? (w.slug ? "your workspace" : "");
 const row = (name: string, says: string): string => `  ${name.padEnd(11)}${says}`;
 /** The usual load just as the Start page gets it: out of the link that stands already, else out of the step that makes one. */
 const usualLoad = (start?: Next, link?: string): number | undefined =>
@@ -323,7 +332,8 @@ export function card(c: Checked, workspace: string, m = marks(), kit: Next | nul
     ...(c.target ? [] : writesNoText(c) ? callRows(f.usual_load, !!c.sizes || saysSeveral(c.measured_says), !!c.no_kit || (!!c.sizes?.kit_says && !namesMore(c.sizes.sent)), c.runs_on === "theirs", !!c.own_sizes_most) : f.usual_load ? [row("Usual load", `${f.usual_load} at once`)] : []),
     ...(f.shared ? [row("Card", cardSays(f.shared)), ...(f.shared === "alone" ? [row("", "Other programs on it too: --shared-card yes")] : [])] : []),
     ...(typeof c.half_precision === "boolean" ? fold(halfSays(c.half_precision)!, 68).map((line, i) => row(i === 0 ? "Beside" : "", line.trim())) : []),
-    ...(c.runs_on === "theirs" && c.card_hours ? [hoursRow(c.card_hours), ...(c.lends_here ? ["Keep this window open"] : ["That computer stays on, and so does the window that", `lends it. Lend it for at least ${c.card_hours.longest} hours`])]
+    ...(c.level ? [levelRow(c.level, false)!, ...(c.level === "ultra" ? [ULTRA_COST] : [])].map((line, i) => row(i === 0 ? "Level" : "", line)) : []),
+    ...(c.level_hours && !(c.runs_on === "theirs" && c.card_hours) ? [hoursRow(c.level_hours), c.lends_here ? "Keep this window open" : c.runs_on === "theirs" ? "That computer and its lending window stay on" : "It goes on without this window"] : c.runs_on === "theirs" && c.card_hours ? [hoursRow(c.card_hours), ...(c.lends_here ? ["Keep this window open"] : ["That computer stays on, and so does the window that", `lends it. Lend it for at least ${c.card_hours.longest} hours`])]
       : c.lends_here ? [HOW_LONG_HERE] : c.runs_on === "theirs" ? HOW_LONG_THEIRS : [HOW_LONG]).map((line, i) => row(i === 0 ? "Time" : "", line)),
     // A window that lends this computer itself makes a new offer, so what another one leaves is not said there.
     ...(c.runs_on === "theirs" && !c.lends_here && c.lent_press_by && Date.parse(c.lent_press_by) > Date.now() ? fold(lentPressSay(c.lent_press_by)) : []),
@@ -447,7 +457,7 @@ async function withCopy(p: Parsed, io: Io, d: Pick<PersonDeps, "sure" | "ask">, 
 
 /** A pinned check or a recorded call keeps its own workflow. Only its copy question is interactive. */
 export function copyAtTerminal(p: Parsed, io: Io, first: Promise<Result>, run: PersonDeps["run"]): Promise<Result> {
-  if (io.copyAsked || !screensHere(io, process.env)) return first;
+  if (io.copyAsked || !sendsHere(io, process.env)) return first;
   return withCopy(p, io, {}, (_, yes) => yes ? run(yes.argv.slice(1, -1), { ...io, copyAsked: true }) : first);
 }
 
@@ -496,7 +506,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
   const stopped = (what: string, started: false | null = false): Result => ({ command: "optimize", data: { started }, text: `${m.going} ${what}`, exit: "stopped" });
 
   // A word for this command alone: the check and the page know nothing of it.
-  const here = p.flags.get("gpu") === "here", noLend = p.flags.has("no-lend");
+  const wholeLine = p, here = p.flags.get("gpu") === "here", noLend = p.flags.has("no-lend");
   if (noLend && !here) throw usage("--no-lend goes with --gpu here.", "Leave it out. Nothing was sent.");
   p = copyParsed(p, { flags: new Map([...p.flags].filter(([k]) => k !== "no-lend")) });
   const typedLine = p;
@@ -513,7 +523,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
     const { reason, says } = shut;
     say(marked(m.going, says));
     return { command: "optimize", data: { started: false, this_computer: shut }, exit: "refused",
-      text: told(["root_user", "root"].includes(reason) && (!rootCanLend() || says.includes("ordinary user")) ? ROOT_NEXT : MENDED.includes(reason) ? MEND_NEXT : SAYS.another) };
+      text: told(["root_user", "root"].includes(reason) && !systemHeld(says) && (!rootCanLend() || says.includes("ordinary user")) ? ROOT_NEXT : MENDED.includes(reason) ? MEND_NEXT : SAYS.another) };
   };
   // Known before a sign-in and before RightNow hears of the model. What stands here goes on.
   const root = here && !noLend && typedSpot(p).runs_on === "theirs" ? await rootFirst(d.system, env, io.signal) : undefined;
@@ -538,7 +548,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
   const typed = [...p.flags].flatMap(([k, v]) => k === "workspace" ? [] : v === true ? [`--${k}`] : [`--${k}`, v]);
   const slug = p.flags.get("workspace");
   // They typed the GPU and the target themselves, and the page may say so. This computer's own GPUs name themselves. Who wrote the reason out has said it.
-  // In an editor's terminal nobody knows who typed (interactive.ts), so nothing is said of a person there.
+  // In an editor's terminal nobody knows who typed (profiles.ts editorTerminal), so nothing is said of a person there.
   const sits = d.here ?? d.person ?? personHere(io, env), why = !sits ? [] : [...(p.flags.get("gpu") === "here" ? [] : ["gpu:named_by_person"]), ...(p.flags.has("target-ms") ? ["target:named_by_person"] : [])];
   // A page or a pinned commit resolves a name that is also a folder. Leave the page's query behind.
   const modelPage = !p.flags.has("made-from") && !p.flags.has("revision") && modelOfLink(given, true);
@@ -579,7 +589,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
     mute();
     say(marked(m.wait, says));
     io.err("");
-    const lent = lending((mine, heard) => road.start({ workspace_id: w.id, ...(count !== undefined && { count }), ...(typeof between === "string" ? { between } : c.card_hours && { longest: c.card_hours.longest }), model, ...(folder ? { folder } : revision && { revision }), ...(waits && { resumes: true as const }) }, mine, heard), io, say, waits);
+    const lent = lending((mine, heard) => road.start({ workspace_id: w.id, ...(count !== undefined && { count }), ...(typeof between === "string" ? { between } : c.card_hours && { longest: c.card_hours.longest, ...(c.level && { long: true as const }) }), model, ...(folder ? { folder } : revision && { revision }), ...(waits && { resumes: true as const }) }, mine, heard), io, say, waits);
     opened.lent = { lent, shared };
     return lent;
   };
@@ -659,6 +669,32 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
     if (c.checked) say(checkedLines(c.checked, undefined, m).join("\n"));
     return notThis(c.this_computer);
   }
+  // How long our agent may work changes the total and the page, so it is asked before both. Enter is the default, which was checked already.
+  if (c.levels && !before && !p.flags.has("level")) {
+    const line = d.line ?? questionLine, offered = c.levels.offered, other = offered.flatMap(one => one.level === "default" ? [] : [one.level]);
+    if (c.checked) say(checkedLines(c.checked, undefined, m).join("\n"));
+    say([LEVEL_ASK, "", ...levelRows(offered).flatMap(([name, means]) => [`  ${name}`, ...fold(means, 74).map(l => `  ${l}`)]), ""].join("\n"));
+    let word = levelAnswer(await line(LEVEL_TYPE, io.signal), other);
+    while (word === undefined) { say(levelTyped(other)); word = levelAnswer(await line(LEVEL_TYPE, io.signal), other); }
+    if (word === null || io.signal?.aborted) return stopped("Stopped. Nothing was ordered.");
+    if (word !== "default") {
+      const flags = new Map(wholeLine.flags).set("level", word);
+      // The yes to an original model was for the settings that were shown with it.
+      flags.delete("body-sha256");
+      // Ultra ends at a target, so it is asked for here and never filled in.
+      for (let read = word !== "ultra" || !!targetOf(p); !read;) {
+        for (const [name, question] of [["target-ms", ULTRA_MS], ["at-load", ULTRA_LOAD]] as const) {
+          const said = (await line(question, io.signal))?.trim();
+          if (!said || io.signal?.aborted) return stopped("Stopped. Nothing was ordered.");
+          flags.set(name, said);
+        }
+        try { read = !!targetOf(copyParsed(p, { flags: new Map(flags) })); } catch (e) { if (!(e instanceof CliError)) throw e; say(e.message); }
+      }
+      io.err("");
+      return ordered(copyParsed(wholeLine, { flags }), io, d, opened, copyWorkspace);
+    }
+    io.err("");
+  }
   const display = withTyped(c, p, usualLoad(start, before?.link));
   if (model !== typedModel) say(hubNameLine(model));
   const named = checked.next?.find(n => n.argv[1] === "connect")?.arguments.gpus;
@@ -683,7 +719,9 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
   const few = allOnly ? null : typeof named === "string" ? named : !road && here && theirs && p.flags.has("count") && typeof c.count === "number" ? await (d.few ?? gpusToLend)(c.count, env).catch(() => gpuForm(c.count)) : null;
   const count = c.gpus_here?.asked ?? c.count, choice = allOnly ? null : few ?? (c.gpus_here ? gpuForm(count) : null);
   const choose = choice?.startsWith("N") ? chooseGpus(count) : "";
-  const connects = ownLine("connect", ...(typeof between === "string" ? ["--between", between] : []), ...(choice === null ? [] : ["--gpus", choice]), ...(folder ? ["--model", folder, "--made-from", model] : ["--fetch-model", model, ...(revision ? ["--revision", revision] : [])])), lent = road && lendNow(road, SAYS.first, count), otherComputer = [choose, SAYS.page(connects)].filter(Boolean).join(" ");
+  const connects = ["connect", ...(typeof between === "string" ? ["--between", between] : []), ...(choice === null ? [] : ["--gpus", choice]), ...(folder ? ["--model", folder, "--made-from", model] : ["--fetch-model", model, ...(revision ? ["--revision", revision] : [])])];
+  // This copy's own place means nothing on another computer, which may not have the program yet: the line that gets it stands first.
+  const overThat = linesThere(...connects.map(shellQuote)), lent = road && lendNow(road, SAYS.first, count), otherComputer = [choose, SAYS.page(overThat)].filter(Boolean).join(" ");
   if (lent && road) {
     await moving(shared, lent, SAYS.getting, lent.shown);
     // Start was pressed on an offer of before, which this start goes on with.
@@ -696,7 +734,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
   else if (theirs) {
     if (choose) say(told(choose));
     say(`${m.wait} ${here && !sits && editorTerminal(io, env) ? INTERACTIVE.yes : SAYS.there}`);
-    quiet(`  ${connects}`);
+    for (const line of here && !noLend ? [ownLine(...connects)] : [...overThat, LENT_ELSE]) quiet(`  ${line}`);
   }
   // The line that lends that computer names the model, so the yes there covers its files too. Where this window lends it, the person has just read that.
   if (theirs) {

@@ -1,3 +1,5 @@
+import { closeSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { firstOnPath, outsideProject, systemProgram } from "./programs.ts";
 /**
@@ -88,6 +90,80 @@ export async function runChild(argv: readonly string[], o: { timeoutMs: number; 
     clearTimeout(timer);
     o.signal?.removeEventListener("abort", halt);
   }
+}
+
+/** What is heard of a program of the person's: what it printed, and its exit code. */
+export interface Heard { text: string; code: number | null }
+/**
+ * What a program that was started elsewhere prints, to its end. It can leave another one running that holds its output open for as long
+ * as it likes, as a start file of a Python can. So once the program itself has ended, what it had printed has `graceMs` to arrive, and
+ * nobody waits longer. `signal` ends the wait at once, with its reason. `part`: each piece as it comes.
+ */
+export async function heardOut(p: Pick<Bun.Subprocess<"ignore", "pipe", "ignore">, "stdout" | "exited" | "unref">, o: { signal?: AbortSignal | undefined; part?: (piece: Uint8Array) => void; graceMs?: number } = {}): Promise<Heard> {
+  const reader = p.stdout.getReader(), pieces: Uint8Array[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined, over = false, halt = () => {};
+  const read = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || over) return;
+      if (o.part) o.part(value); else pieces.push(value);
+    }
+  })();
+  const enough = new Promise<void>((done, fail) => {
+    halt = () => fail(o.signal!.reason);
+    if (o.signal?.aborted) halt(); else o.signal?.addEventListener("abort", halt, { once: true });
+    void p.exited.then(() => { if (!over) timer = setTimeout(done, o.graceMs ?? 2_000); });
+  });
+  try {
+    await Promise.race([Promise.all([read, p.exited]), enough]);
+    return { text: Buffer.concat(pieces).toString("utf8"), code: await p.exited };
+  } finally {
+    over = true;
+    clearTimeout(timer);
+    o.signal?.removeEventListener("abort", halt);
+    read.catch(() => {});
+    reader.cancel().catch(() => {});
+    p.unref();
+  }
+}
+
+/** Enough for every short answer, and nothing for a disk that has room. */
+const ROOM = 1 << 18;
+/**
+ * A file for one short answer. No other user of this computer can read it or put another in its place: where the system allows it, it has
+ * no name any more before anything writes into it. null: this computer has no folder for it, or no room in it. A full disk takes a new
+ * file and then none of its bytes, so the room is tried first.
+ */
+function passing(): { fd: number; away(): void } | null {
+  let dir: string | undefined, fd: number | undefined;
+  const rid = () => { if (dir !== undefined) try { rmSync(dir, { recursive: true, force: true }); } catch { /* On Windows one that stayed can hold it. The system clears its own folder. */ } };
+  const away = () => { if (fd !== undefined) try { closeSync(fd); } catch { /* shut already */ } rid(); };
+  try {
+    dir = mkdtempSync(join(tmpdir(), "rightnow-heard-"));
+    const room = join(dir, "room");
+    writeFileSync(room, Buffer.alloc(ROOM, 1), { flag: "wx", mode: 0o600 });
+    rmSync(room);
+    fd = openSync(join(dir, "said"), "wx+", 0o600);
+    if (process.platform !== "win32") rid();
+    return { fd, away };
+  } catch { away(); return null; }
+}
+
+/**
+ * The same for a short question that holds up this whole program. Nothing could end such a wait, so the answer goes into a file and not
+ * through a pipe: then the end of the program that was asked is the end of it, whatever it left running. Where this computer has no place
+ * for a file, the pipe is the way that is left.
+ */
+export function heardNow(argv: string[], o: { env: Record<string, string>; timeoutMs: number; cwd?: string }): Heard {
+  const how = { env: o.env, ...(o.cwd !== undefined && { cwd: o.cwd }), stdin: "ignore", stderr: "ignore", timeout: o.timeoutMs } as const, place = passing();
+  if (!place) {
+    const p = Bun.spawnSync(argv, { ...how, stdout: "pipe", windowsHide: true });
+    return { text: p.stdout.toString(), code: p.exitCode };
+  }
+  try {
+    const { exitCode: code } = Bun.spawnSync(argv, { ...how, stdout: place.fd, windowsHide: true }), said = Buffer.alloc(fstatSync(place.fd).size);
+    return { text: said.toString("utf8", 0, said.length && readSync(place.fd, said, 0, said.length, 0)), code };
+  } finally { place.away(); }
 }
 
 /** Windows ends one program and leaves what it started. This ends the whole tree below it, while the program at its top still stands. False: it could not. */

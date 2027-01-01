@@ -236,6 +236,7 @@ export function approveLines(link: string, code?: string | null, more: readonly 
     : [`${m.wait} Press Authorize in your browser to sign in this terminal`, ...rows([["Link", link], ["Where", "this computer, in the browser where you use RightNow"], ["Who", "the workspace owner"], ...more])];
 }
 
+import { MCP_RUN_WAIT_MAX_S } from "./waits.ts";
 export { MCP_CALL_WAIT_S } from "./waits.ts";
 
 export interface Result {
@@ -471,8 +472,15 @@ const waits = (n: Next): boolean => n.argv.some((w) => /^--(?:wait|watch|follow)
  * pressed and walked away needs no way back into the chat. Nothing else in `next` may hold the agent.
  */
 const watchesStart = (n: Next): boolean => n.argv[1] === "optimize" && n.argv.includes("--start-attempt") && n.argv.includes("--until");
-/** What the agent promises its person beside the link, for the two kinds of host. Each is true only where it stands. */
+/**
+ * The short read of the same page, where no background task can hold it: an agent that has the tools alone. It sees the press
+ * as well, so it is called right behind the message, and the person never has to come back and say that they pressed.
+ */
+const readsStart = (n: Next | undefined): boolean => n?.argv[1] === "optimize" && n.argv.includes("--start-attempt") && n.argv.includes("--wait") && !n.argv.includes("--until");
+const LOOKS_MIN = MCP_RUN_WAIT_MAX_S / 60;
+/** What the agent promises its person beside the link, for each kind of host. Each is true only where it stands. */
 const I_WATCH = "I watch for your press and follow the run while this session stays open, so you need not come back to tell me. I send stage updates at most once every 15 minutes. I tell you right away when the run ends or needs you.";
+const I_LOOK = `I look for your press now, for up to ${LOOKS_MIN} minutes. After that, write to me and I look again.`;
 const I_CANNOT_WATCH = "I cannot watch for your press from here. Tell me once you pressed Start, and I look the run up.";
 /** How show_first ends: the turn ends with the message, and the next command waits for the person's word. */
 const endTurn = (said: string, then: string): string => `Write this to your person and end your turn. When they say that ${said}, ${then}`;
@@ -482,7 +490,7 @@ const READ_FIRST = "Before you run anything else, your person has to read this:"
  * What the agent reads before anything else: the message its person needs now, and what comes after their answer.
  * `byName`: the two lines of a Start page are not written out here, only where they stand in the same answer.
  */
-function showFirst(h: Human, said: string, after: AfterPress | undefined, watch: Next | undefined, data: unknown, byName = false): string {
+function showFirst(h: Human, said: string, after: AfterPress | undefined, watch: Next | undefined, data: unknown, byName = false, looks = false): string {
   const most = (data as { at_most_cents?: unknown } | null | undefined)?.at_most_cents;
   const checked = checkedOf(data), signature = h.action === "sign_model" && hasNo(checked);
   const warning = h.action === "approve_terminal" && (data as { warning?: unknown } | null)?.warning;
@@ -494,13 +502,18 @@ function showFirst(h: Human, said: string, after: AfterPress | undefined, watch:
     ...(signature ? [] : [h.action === "start_run" ? typedInCode(h.say) : h.say]),
     ...(h.link && !h.say.includes(h.link) ? [`Link: ${h.link}`] : []),
     ...(h.code && !h.say.includes(h.code) ? [`Code: ${h.code}`] : []),
-    ...(h.action === "start_run" && after ? [watch ? I_WATCH : I_CANNOT_WATCH] : []),
+    ...(h.action === "start_run" && after ? [watch ? I_WATCH : looks ? I_LOOK : I_CANNOT_WATCH] : []),
   ].join("\n");
+  if (looks) return [
+    "Do these two, in this order.",
+    `1. Write this to your person now:\n\n${message}`,
+    `2. Then call next in the same turn. It only reads: it never presses Start and never orders. While data.start_state is pending call it again, for at most ${LOOKS_MIN} minutes in all. Then write them that you stopped looking, with the link once more, and end your turn. When they write, call it again.`,
+  ].join("\n\n");
   if (watch && after) return [
     "Do these two, in this order.",
     `1. If you can run a command in the background, start ${byName ? "the one in next" : "this one"} there now. It waits for their press, then follows the run, and ends by itself. It only reads: it never presses Start and never orders.${byName ? "" : `\n${nextLine(asTask(watch), true)}`}`,
     `2. Write this to your person as the last message of your turn:\n\n${message}`,
-    `Without background tasks start nothing now, and write this in place of the last line: ${I_CANNOT_WATCH}\nWhen they say that ${said}, run${byName ? " human.after_they_pressed.command." : `:\n${after.command}`}`,
+    `Without background tasks write that message first, with this in place of its last line: ${I_LOOK}\nThen run ${byName ? "human.after_they_pressed.command" : "this"} in the same turn, with a tool limit above ${LOOKS_MIN} minutes. It only reads${byName ? "." : `:\n${after.command}`}`,
   ].join("\n\n");
   return `${READ_FIRST}\n\n${message}\n\n${endTurn(said, after ? `run:\n${after.command}` : "go on.")}`;
 }
@@ -582,6 +595,10 @@ function personFirst(human: Human | undefined, next: Next[] | undefined, data: u
   if (said === null) return { first: {}, steps: { human: command ? { ...human, wait_command: asTaskLine(command, step) } : human, ...nextMember(next) } };
   const after: AfterPress | undefined = command ? { command: asTaskLine(command, step), ...(step ? waitFor(step).then : then) } : undefined;
   const watch = human.action === "start_run" ? next?.find(watchesStart) : undefined;
+  if (!watch && step && human.action === "start_run" && readsStart(step)) return {
+    first: { show_first: showFirst(human, said, after, undefined, data, false, true) },
+    steps: { human: block, ...nextMember([step, ...(next ?? []).filter(n => !own(n) && !waits(n))]) },
+  };
   const { say: _say, ...unsaid } = block;
   const left = next?.filter((n) => n === watch || (!own(n) && !waits(n))).map((n) => once && n === watch && n.tool === null ? { ...n, arguments: {} } : n);
   return {

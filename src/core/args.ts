@@ -277,17 +277,18 @@ export class SlippedFlag extends CliError {
 const LIKELY = 4;
 
 /** Refuse the first unknown flag. A mode can give a specific hint for that flag alone. */
-export function only(p: Parsed, allowed: readonly string[], correction?: (name: string) => string | undefined): void {
+export function only(p: Parsed, allowed: readonly string[], correction?: (name: string) => string | { /** For a coding agent. */ hint: string; /** What a person reads in its place. */ person: string } | undefined): void {
   const ok = new Set([...allowed, "json", "help"]);
   for (const name of p.flags.keys()) {
     if (!ok.has(name)) {
       const hint = allowed.length ? `Flags of this command: ${[...allowed, "json"].map((f) => `--${f}`).join(", ")}.` : "This command takes no flags but --json.";
       const shown = flagShown(`--${name}`);
-      const fix = correction?.(name);
+      const told = correction?.(name), fix = typeof told === "object" ? told.hint : told;
       // Whoever mistyped one flag reads that flag, never the whole list.
       const meant = fix === undefined && shown !== null ? meantOption(name, allowed) : undefined;
       if (meant !== undefined) throw new SlippedFlag(name, meant);
       const e = usage(shown === null ? "A flag given is not one this command reads." : `${shown} is not a flag of this command.`, fix ?? hint), person = personsScreen() && fix === undefined;
+      if (typeof told === "object") Object.assign(e, { person: told.person });
       // Nothing is near: a few flags that it may be, and the command's help has the rest (personWords in output.ts).
       const own = allowed.filter(f => f !== "json");
       throw person && own.length > LIKELY ? Object.assign(e, { likely: nearest(name, own, LIKELY).map(f => `--${f}`) }) : e;

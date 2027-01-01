@@ -11,12 +11,12 @@ import { allWorking, gpuLines, gpuList, NONE_FREE, readGpus, unreadAdvice } from
 import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { gpuNote } from "./machine/ready.ts";
 import { IN_WINDOWS, RENT_GPU, nameOf, needsHere, ownNeeds, rootCanLend, shutHere, systemHere, WALL_CHECK, WSL_UNREAD } from "./own/able.ts";
-import { getsReady, ownCommand, ownLine as lendLine, ownRefusesToday, seenHere } from "./own/road.ts";
+import { type Ask, getsReady, ownCommand, ownLine as lendLine, ownRefusesToday, seenHere } from "./own/road.ts";
 import { keepOnDisk, keptWords } from "./person-order.ts";
 import { activeProfile } from "./profiles/context.ts";
-import { BRANCH_LEFT_OUT, doctorCounts, folderAdvice, modelPath, signInWaits } from "./remote.ts";
-import { foldersTaken } from "./their-files.ts";
+import { BRANCH_LEFT_OUT, doctorCounts, folderSays, modelPath, signInWaits } from "./remote.ts";
 import { whoHere, type Who } from "./today.ts";
+declare const OWN_ROAD_LEFT_OUT: true | undefined;
 
 /** Every sentence of this screen. What a person's GPU is called and how much of it is in use comes from rightnow doctor. */
 const SAYS = {
@@ -31,7 +31,7 @@ const SAYS = {
   offered: "Offered", lent_to: "Lent to", offer_works: "in another window", itself: "goes on by itself", gets_ready: "not yet. This computer gets ready by itself", offer_waits: "to a run, but no window holds the offer open", until: (at: string) => `, until ${at}`,
   computer: "Computer", in_windows: IN_WINDOWS, gpu: "GPU", reading: "reading", gpu_unread: "not read",
   from_here: "From here", works: "check a model, order a run, onboard your agent",
-  can_lend: "Can be lent", can: WALL_CHECK, no_gpu: "No GPU that a run could use was found here. Run rightnow doctor to check this computer.",
+  can_lend: "Can be lent", can: WALL_CHECK, check: "check with rightnow doctor", asks: typeof OWN_ROAD_LEFT_OUT === "undefined" ? "check with rightnow connect" : "check with rightnow doctor", no_gpu: "No GPU that a run could use was found here. Run rightnow doctor to check this computer.",
   // The entries.
   go_on_run: "Go on with the run here", go_on_offer: "Go on lending this computer", follow: "Follow the run here", take_back: "Take this computer back", changed: "Nothing was taken back. This changed while the list stood here:", nothing_here: "nothing is offered, and no run works here", back: "Go back to your Start page",
   runs: "See your runs", optimize: "Optimize a model", catalog: "See what you can order", lend: "Lend this computer to a run", login: "Sign in", finish: "Finish your sign-in",
@@ -67,11 +67,13 @@ export interface Facts {
   warning?: string | null;
   /** What a run on their own GPU needs, in one sentence, where this computer has it not. */
   needs: string | null;
+  /** RightNow could not be asked whether its word opens this computer. So it is not said that no run starts here: the next command asks again. */
+  unheard?: true;
 }
 const read = <T, U>(does: () => T, or: U): T | U => { try { return does(); } catch { return or; } };
 
-export function factsHere(env: Record<string, string | undefined> = process.env, now = Date.now(), here = systemHere(undefined, env)): Facts {
-  const { who, saved } = whoHere(env), profile = activeProfile(), line = lendLine(), shut = line === null ? null : shutHere(here);
+export function factsHere(env: Record<string, string | undefined> = process.env, now = Date.now(), here = systemHere(undefined, env), unread = false): Facts {
+  const { who, saved } = whoHere(env), profile = activeProfile(), line = lendLine(), no = line === null ? null : shutHere(here), unheard = unread && no !== null && no !== "no_gpu" && ownCommand()?.mayLift(no.reason, here) === true, shut = unheard ? null : no;
   const lent = read(() => seenHere(env), null), ready = !lent && read(() => getsReady(env), false);
   return {
     who, waits: !env.RIGHTNOW_TOKEN && signInWaits(env),
@@ -79,7 +81,7 @@ export function factsHere(env: Record<string, string | undefined> = process.env,
     here: lent, ...(ready && { gets_ready: true as const, preparing: ownCommand()?.lendingForDoctor(env)?.says }), computer: here.inWindows || here.system === "wsl" ? SAYS.in_windows : nameOf(here.system),
     lend: line !== null && shut === null ? line.split(" ").slice(1) : null,
     shut: shut === null ? null : shut === "no_gpu" ? SAYS.no_gpu : shut.reason.startsWith("root_") ? shut.says.join(" ") : shut.says[0]!,
-    ...(line !== null && shut === null && { warning: ownCommand()?.wallBefore(env, here) ?? null }), needs: line === null ? null : here.inWindows && shut === "no_gpu" ? WSL_UNREAD : needsHere(shut),
+    ...(unheard && { unheard: true as const }), ...(line !== null && shut === null && !unheard && { warning: ownCommand()?.wallBefore(env, here) ?? null }), needs: line === null ? null : here.inWindows && shut === "no_gpu" ? WSL_UNREAD : needsHere(shut),
   };
 }
 
@@ -149,29 +151,32 @@ export interface HomeDeps extends Drawn {
   run?: (argv: readonly string[], io: Io) => Promise<Result>;
 }
 /** `name`: "2x" and the chip's own name, or null where none was read. `busy`: something uses one of them, which may be their own server. */
-interface GpuRead { name: string | null; note: string; cards?: string[]; hint?: string; busy?: boolean; /** What rightnow connect refuses this computer for now, with the step. */ refuses?: string; /** Where none was read: the step that rightnow doctor and rightnow connect give for it. */ step?: string }
+interface GpuRead { name: string | null; note: string; cards?: string[]; hint?: string; busy?: boolean; /** What rightnow connect refuses this computer for now, with the step. */ refuses?: string; /** Nothing but the GPU is known yet. */ waits?: true; /** Where none was read: the step that rightnow doctor and rightnow connect give for it. */ step?: string }
 
-/** The GPUs as rightnow doctor names them. */
-async function gpuHere(): Promise<GpuRead> {
-  const r = { os: process.platform, ...await readGpus() };
+/** The GPUs as rightnow doctor names them. `word`: what RightNow's words open here is known by then. `ask`: the same question, for what hangs on the GPU's driver.
+ *  `first` gets the GPU alone where those words take a moment: its row waits for nobody. */
+async function gpuHere(word: Promise<unknown>, ask?: Ask, first?: (seen: GpuRead) => void): Promise<GpuRead> {
+  const r = { os: process.platform, ...await readGpus() }, { gpu, gpus } = r, cards = gpu?.mixed ? gpuList(gpu) : null;
+  const seen = { name: gpu && (gpu.mixed ? `${gpu.count} GPUs` : `${gpu.count}x ${gpu.name}`), note: gpuNote(r, true), ...(cards && { cards: gpuLines(cards) }) };
+  const moment = setTimeout(() => first?.({ ...seen, waits: true }), A_MOMENT_MS);
+  let refuses: Awaited<ReturnType<typeof ownRefusesToday>>[number] | undefined;
   // From files, once the GPU is known: no program is started for it.
-  const [refuses] = await ownRefusesToday(process.env, r.gpu, { asks_nobody: true });
-  const { gpu, gpus } = r, cards = gpu?.mixed ? gpuList(gpu) : null;
-  const why = refuses?.says ?? (gpu && allWorking(gpu, gpus) ? NONE_FREE : undefined);
+  try { await word; [refuses] = await ownRefusesToday(process.env, r.gpu, { asks_nobody: true, ...(ask && { ask }) }); } finally { clearTimeout(moment); }
+  const why = refuses?.unheard ? SAYS.asks : refuses?.says ?? (gpu && allWorking(gpu, gpus) ? NONE_FREE : undefined);
   const hint = !why ? doctorCounts(gpu, true, gpus).hint : undefined;
-  return { name: gpu && (gpu.mixed ? `${gpu.count} GPUs` : `${gpu.count}x ${gpu.name}`), note: gpuNote(r, true),
-    ...(cards && { cards: gpuLines(cards) }), hint, busy: !hint && gpus?.some(g => g.busy) === true, refuses: why, step: gpu ? undefined : unreadAdvice(r)?.[1] };
+  return { ...seen, hint, busy: !hint && gpus?.some(g => g.busy) === true, refuses: why, step: gpu ? undefined : unreadAdvice(r)?.[1] };
 }
+const A_MOMENT_MS = 150;
 /** How long a terminal that draws nothing twice waits for the GPUs, whose row could not be filled in later. */
 const GPU_WAIT_MS = 3_000;
-/** The most that the first screen waits for RightNow's word on a Linux inside Windows. Not heard by then: it says what it said before. */
+/** The most that the first screen gives RightNow's words, beside what it reads anyway. Not heard by then, it says of no computer that a word could open that no run starts on it. */
 const WORD_WAIT_MS = 2_000;
 
 /**
  * What `rightnow optimize` needs to know, asked in its order: the model, the GPU, and on the person's own GPU who the run is
  * for. An answer starts nothing and pays nothing. It gives back the whole line, or null for the list again, or the exit code.
  */
-async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: string[]) => void, how: Drawn): Promise<readonly string[] | number | null> {
+async function askOrder(io: Io, known: () => Promise<Facts>, gpu: GpuRead | null, say: (...lines: string[]) => void, how: Drawn, others?: () => Promise<unknown>): Promise<readonly string[] | number | null> {
   const term = how.term, leaves = (p: Exclude<Picked, number>, ...lines: string[]): number => {
     if (p === "unanswered") say("", SAYS.unanswered, ...lines.map(SAYS.go_on));
     return p === "stopped" || p === "unanswered" ? EXIT.stopped : EXIT.ok;
@@ -187,7 +192,7 @@ async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: s
     page = !!link && said !== `${link.model}/`;
     const folder = !page && modelPath(said, false);
     if (folder) {
-      const advice = folderAdvice(said, foldersTaken(), undefined, folder === "unread");
+      const advice = await folderSays(said, io.signal, folder === "unread");
       say(advice.message, personHint(advice), SAYS.which_model);
       continue;
     }
@@ -197,6 +202,8 @@ async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: s
   // The line that comes of it names the model alone, so what the link said besides is said here.
   if (model.left_out) say(BRANCH_LEFT_OUT);
 
+  // What other computers need is asked beside the next two questions. Nobody waits for it unless one of those is meant.
+  const heard = others?.(), f = await known();
   // Keep an explicit page link unambiguous when optimize checks the name again.
   const name = page && modelPath(model.model, !!model.revision) ? `https://huggingface.co/${model.model}` : model.model;
   const words = ["optimize", name, "--gpu", "here", ...(model.revision ? ["--revision", model.revision] : [])];
@@ -212,6 +219,7 @@ async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: s
   if (who === 0) words.push("--personal");
   // Nothing more happens here: the sign-in, the check, the yes to lend and the Start page are asked for on that computer.
   if (there) {
+    await heard;
     const needs = ownNeeds();
     say("", rootCanLend() ? "On that computer:" : SAYS.there, "", ...linesThere(...words).map(line => `  ${line}`), "", ...[RENT_GPU, LENT_ELSE, needs, SAYS.there_needs].flatMap(s => (s ? [fitHint(s, 78)] : [])));
     return EXIT.ok;
@@ -229,37 +237,43 @@ const drawnOn = (term: LiveTerminal): NodeJS.WritableStream => new Writable({ wr
  * exactly as if it had been typed, or the exit code where none was. A pipe, --json and a coding agent never come here (main.ts).
  */
 export async function homeHere(io: Io, d: HomeDeps = {}): Promise<readonly string[] | number> {
-  const { facts, gpu: reads = gpuHere, latest = () => facts ?? factsHere(how.env), ...how } = d;
-  // Inside Windows only RightNow's word says whether a run can start here. The public list is read for it, with nothing of this computer, and no longer than a moment.
-  if (!facts && systemHere(undefined, how.env).system === "wsl") await ownCommand()?.askOpens(how.env ?? process.env, AbortSignal.any([AbortSignal.timeout(WORD_WAIT_MS), ...(io.signal ? [io.signal] : [])])).catch(() => {});
-  let f = facts ?? factsHere(how.env);
+  // The public list is read for RightNow's words, with nothing of this computer, where one of them could open it, and no longer than a moment.
+  const env = d.env ?? process.env, cli = d.facts ? null : ownCommand(), ask = cli?.asksOnce(env, io.signal, () => WORD_WAIT_MS);
+  let unread = false, asking = false;
+  const { facts, latest = () => facts ?? factsHere(how.env, undefined, undefined, unread), gpu: reads = () => gpuHere(word, ask, seen => { gpu = seen; first.resolve(); }), ...how } = d, first = Promise.withResolvers<void>();
+  const hear = async (): Promise<void> => { unread = (await cli?.askOpens(env, io.signal, undefined, ask).catch(() => null))?.unread === true; };
+  // Inside Windows only the word says which system this is, so nothing is read before it. Everywhere else it comes beside what is read anyway.
+  if (cli && systemHere(undefined, how.env).system === "wsl") await hear();
+  else asking = cli?.mayOpen(env) === true;
+  let f = facts ?? latest();
+  const word = asking ? hear().then(() => { asking = false; f = latest(); }) : Promise.resolve();
   const fits = (lines: readonly string[]): string[] => narrowed(lines.join("\n"), io.tty?.errColumns).split("\n"), say = (...lines: string[]): void => io.err(fits(lines).join("\n") + "\n");
   say(...homeHead(f));
   let gpu: GpuRead | null = null;
-  const late = reads().then(read => { gpu = read; }, () => { gpu = { name: null, note: SAYS.gpu_unread }; });
+  const late = Promise.all([reads().then(read => { gpu = read; if (asking) first.resolve(); }, () => { gpu = { name: null, note: SAYS.gpu_unread }; }), word]);
   // Whether it can be lent is said from the files, and from the same read of the GPU that fills its row. A run or an offer that stands here has its own row.
   const lendRows = (says: string): string[] => fitHint(says, 64).split("\n").map((line, i) => row(i ? "" : SAYS.can_lend, line));
-  const lent = (g: GpuRead | null): string[] => f.lend === null || f.here !== null || f.gets_ready ? [] : lendRows(g === null ? SAYS.reading : g.refuses ?? (g.name ? [f.warning ?? SAYS.can, g.hint].filter(Boolean).join(" ") : g.step ?? "check with rightnow doctor"));
-  const cannot = f.lend ? [] : [row(SAYS.from_here, SAYS.works)];
+  const lent = (g: GpuRead | null): string[] => (f.lend === null && !asking) || f.here !== null || f.gets_ready ? [] : lendRows(g === null || g.waits || asking ? SAYS.reading : f.unheard && g.name ? SAYS.asks : g.refuses ?? (g.name ? [f.warning ?? SAYS.can, g.hint].filter(Boolean).join(" ") : g.step ?? SAYS.check));
+  const cannot = (ends = true): string[] => f.lend || (asking && !ends) ? [] : [row(SAYS.from_here, SAYS.works)];
   if (!motionOn(io, how.env, how.term)) await Promise.race([late, Bun.sleep(GPU_WAIT_MS)]);
   let entries = homeEntries(f);
   const gpuRows = (g: GpuRead): string[] => [row(SAYS.gpu, g.name ? `${g.name}, ${g.note}` : g.note), ...(g.cards ?? []).map(line => row("", line))];
   // One that was not read by the end is left out: it would say "reading" for ever.
-  const above = (ends: boolean): string[] => (ends ? fits([...(gpu === null ? [] : gpuRows(gpu)), ...(gpu === null && f.lend ? [] : lent(gpu)), ...cannot]) : [...(gpu === null ? [row(SAYS.gpu, SAYS.reading)] : gpuRows(gpu)), ...lent(gpu), ...cannot]);
+  const above = (ends: boolean): string[] => (ends ? fits([...(gpu === null ? [] : gpuRows(gpu)), ...(asking || gpu?.waits || (gpu === null && f.lend) ? [] : lent(gpu)), ...cannot()]) : [...(gpu === null ? [row(SAYS.gpu, SAYS.reading)] : gpuRows(gpu)), ...lent(gpu), ...cannot(false)]);
   // Whoever comes back to the list has those rows above it already.
   for (let again = false; ; again = true) {
-    const p = await pick(io, { ...how, title: SAYS.title, entries, signal: io.signal, ...(!again && { late, above }) });
+    if (again) entries = homeEntries(f);
+    const p = await pick(io, { ...how, title: SAYS.title, entries, signal: io.signal, ...(!again && { late: [first.promise, late], above, renewed: () => (entries = homeEntries(f)) }) });
     if (p === "unanswered") say("", SAYS.unanswered, SAYS.again(lineFor([])));
     if (typeof p !== "number") return p === "stopped" || p === "unanswered" ? EXIT.stopped : EXIT.ok;
     const { argv, asks, unused: takes } = entries[p]!;
     // The list can have stood here for a while. A run that somebody pays for since then ends only by its own typed line.
     if (takes && !unused(f = latest())) {
-      entries = homeEntries(f);
       say("", SAYS.changed, ...(hereRows(f).length ? hereRows(f) : [row(SAYS.computer, SAYS.nothing_here)]));
       continue;
     }
     TAKES_UNUSED.picked = takes === true;
-    const words = asks ? await askOrder(io, f, gpu, say, how) : argv;
+    const words = asks ? await askOrder(io, async () => { await word; return f; }, gpu, say, how, cli && ask ? () => cli.askOthers(env, io.signal, ask) : undefined) : argv;
     if (words === null) continue;
     if (typeof words !== "number") say("");
     return words;

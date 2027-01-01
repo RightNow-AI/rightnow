@@ -872,7 +872,7 @@ describe("a Mac", () => {
   const fallback = "Check this computer's GPU with rightnow check ORG/NAME --gpu here.";
   // Where a trial on the GPU decides, no maker is named.
   const elsewhere = `On Linux with ${ANY_MAKER.open ? "a" : "an NVIDIA"} GPU, run rightnow prepare ORG/NAME --gpu here.`;
-  const today = ownRunsOpen() ? `This computer runs macOS, and no run starts on it yet. ${elsewhere}` : fallback;
+  const today = ownRunsOpen() ? `This computer runs macOS. RightNow has no closed space for a run there yet. ${elsewhere}` : fallback;
   const read = (run: Run) => doctor(run, () => false, undefined, "darwin");
   const gpuOf = (r: Report) => r.checks.find(c => c.id === "gpu")!;
 
@@ -940,7 +940,8 @@ describe("a Mac", () => {
         expect(yes.says.join("\n") + JSON.stringify(yes.r)).not.toContain("no run starts");
         for (const no of [others, [...others, { ...mine, maker: "newmaker" }], [...others, { ...mine, arch: "riscv" }], [...others, { ...mine, kernel: "999.0", since: "macOS 99" }]]) {
           const { r, says } = await at(no);
-          expect([r.own_run?.open, gpuOf(r).why]).toEqual([false, `32 GB shared with the computer. ${r.own_run!.says}`]);
+          // Only a kernel that is too old for this release is a no that RightNow's answer could take away, and nobody was asked here.
+          expect([r.own_run?.open, gpuOf(r).why]).toEqual([on && "kernel" in no.at(-1)! ? null : false, `32 GB shared with the computer. ${r.own_run!.says}`]);
           expect(says.join(" ")).toContain(r.own_run!.says.split(". ")[0]!);
         }
         // This release has no row for a trial, so its one maker is named, whatever the switch says.

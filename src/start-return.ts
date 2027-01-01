@@ -8,6 +8,7 @@ import type { Candidate, Target } from "./one-job.ts";
 import { OURS, saysSpot, type Spot } from "./place.ts";
 import { RECORD } from "./models/road.ts";
 import { ownLine } from "./own/road.ts";
+import { levelOf } from "./level.ts";
 
 const ATTEMPT = /^[0-9a-f]{32}$/;
 const ORDER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -75,6 +76,8 @@ export function startAskDigest(o: PublicSelection, check: PublicCheck | null, sp
     hf_repo: check.model,
     ...(revision && { hf_revision: revision }),
     kind: spot.kind,
+    // A press at another level is not the run that was approved. The default has no member, here as in the ask.
+    ...((level => level && { level })(levelOf(o.body.level))),
     ...RECORD.asked(o.body),
     runs_on: spot.runs_on,
     ...(target && { target: { at_load: target.at_load, metric: target.metric, value_tenths_ms: tenths } }),

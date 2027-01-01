@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { Command } from "../commands.ts";
 import { bool, only, str, type Parsed } from "../core/args.ts";
 import { runnerEnv } from "../core/child-env.ts";
+import { heardOut } from "../core/child.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { outFile } from "../core/files.ts";
 import { nextLine, nextStep, type Io, type Result } from "../core/output.ts";
@@ -51,8 +52,7 @@ export async function readShape(folder: string, o: { python: string; env: Env; c
     // Only what finds the libraries is handed on: no key, no sign-in. The library is told to stay offline as well.
     const env = { ...runnerEnv(o.env), ...(o.env.APPDATA && { APPDATA: o.env.APPDATA }), HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1", HF_HUB_DISABLE_TELEMETRY: "1", CUDA_VISIBLE_DEVICES: "", PYTHONDONTWRITEBYTECODE: "1", PYTHONUTF8: "1" };
     const p = Bun.spawn([o.python, file, folder], { cwd: place, env, stdin: new TextEncoder().encode(o.classes), stdout: "pipe", stderr: "ignore", signal: o.signal, timeout: o.timeoutMs ?? 300_000, windowsHide: true });
-    const said = await new Response(p.stdout).text();
-    await p.exited;
+    const { text: said } = await heardOut(p, { signal: o.signal });
     o.signal?.throwIfAborted();
     return answerOf(said);
   } finally {

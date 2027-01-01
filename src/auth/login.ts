@@ -111,6 +111,7 @@ function recheck(prior: Pending, base: string): DevicePending | null {
       verification_uri: codePage(prior.verification_uri, base, prior.user_code),
       verification_uri_complete: complete === undefined || complete === null ? null : page(complete, base),
       interval: prior.interval,
+      ...(typeof prior.started_utc === "string" && !Number.isNaN(Date.parse(prior.started_utc)) ? { started_utc: prior.started_utc } : {}),
       expires_utc: prior.expires_utc,
       scope,
       ...(prior.why === "device_flag" || prior.why === "no_browser" || prior.why === "fallback" ? { why: prior.why } : {}),
@@ -204,6 +205,7 @@ export async function start(base: string, env: Env, label: string | undefined, n
     verification_uri: codePage(a.verification_uri, base, a.user_code),
     verification_uri_complete: a.verification_uri_complete === undefined || a.verification_uri_complete === null ? null : page(a.verification_uri_complete, base),
     interval,
+    started_utc: new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z"),
     expires_utc: new Date(now + a.expires_in * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
     scope,
     ...(why !== undefined ? { why } : {}),
@@ -298,7 +300,8 @@ export interface LoginChoice {
   renew?: boolean;
   method?: "device" | "no-browser";
 }
-type PollOptions = LoginChoice & { admit?: Admit; workspace?: string | null; onPending?: () => void | Promise<void> };
+/** `onOther`: once in a wait, when RightNow says that somebody opened this code's page who cannot approve it. Who that was is never said. */
+type PollOptions = LoginChoice & { admit?: Admit; workspace?: string | null; onPending?: () => void | Promise<void>; onOther?: () => void | Promise<void> };
 
 /** Build a fresh login only after approval. Never reuse a pending page's timer or label. */
 export function loginRetry({ method, renew }: LoginChoice, request: boolean, workspace?: string | null) {
@@ -354,6 +357,7 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
   let lostBefore = false;
   let reached = false;
   let lastLost: unknown;
+  let opened = false, told = false;
   /**
    * One poll of the server: this code's sign-in once it is approved, saved with the code's hash beside it (so a second
    * terminal on this code finds it), else the server's error word. It is saved only while the pending record still
@@ -397,6 +401,7 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
       if (r.status !== 200) {
         const word = errorWord(r.body);
         lostAnswer = lost && word === "invalid_grant";
+        if (r.body?.opened_by_other === true) opened = true;
         return word;
       }
       const creds = toCredentials(base, r.body, clock.now());
@@ -500,7 +505,13 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
       continue;
     }
     if (typeof a !== "string") return a;
-    if ((a === "authorization_pending" || a === "slow_down") && clock.now() < expires - 1000) await o.onPending?.();
+    if ((a === "authorization_pending" || a === "slow_down") && clock.now() < expires - 1000) {
+      await o.onPending?.();
+      if (opened && !told) {
+        told = true;
+        await o.onOther?.();
+      }
+    }
     if (a === "authorization_pending") continue;
     if (a === "slow_down") {
       interval = Math.min(60, interval + 5);

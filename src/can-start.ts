@@ -6,6 +6,7 @@
  */
 import type { Place, Way } from "./one-job.ts";
 import { ownCountWords } from "./offer.ts";
+import { gatedWay } from "./why-exact.ts";
 
 export const CHECK_REASONS = ["model", "kind", "gpu", "count", "load", "size", "engine", "goal", "own_gpus", "access", "open_order", "open_start", "shop", "funds", "choice", "sign_in", "unknown"] as const;
 export type CheckReason = (typeof CHECK_REASONS)[number];
@@ -102,7 +103,7 @@ export function nothingToday(why: CheckReason, of: ShutSetup): string {
     const both = of.places?.length === 2 && of.places.every(p => !p.open && p.why === "in_development" && !p.fact && !p.disk);
     return `This model cannot start on ${of.on ?? "these GPUs"} today. ${both ? "Check another model." : CATALOG_STEP}`;
   }
-  return "This model cannot start a run today. Check another version of it, or another model.";
+  return "This model cannot start a run today. Check another model.";
 }
 
 /** The same for the person's own GPUs, in a release that can use them. */
@@ -135,6 +136,7 @@ export const SAYS_WHAT_STARTS: ReadonlySet<unknown> = new Set<CheckReason>(["mod
 
 /** What the step beside one of RightNow's reasons leaves out: what somebody can do, and what does not help today. */
 export const MORE: Readonly<Record<string, string>> = {
-  gated_model: "No run of a gated model starts today, also with access at Hugging Face. Check one that is open to everybody.",
+  /** Said where the step beside it names no way for such a model. */
+  get gated_model() { return gatedWay() ? "" : "No run of a gated model starts today, also with access at Hugging Face. Check one that is open to everybody."; },
   size_unknown: "Hugging Face states no size for its weights. Check another repository of the model that states it, or another model.",
 };

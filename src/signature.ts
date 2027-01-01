@@ -102,7 +102,7 @@ export const gatedWords = (open: boolean) => open ? {
   unread: { line: "We could not open this model. It is private, your access to it ended, or this revision does not exist.", next: "Check it again. The check says what is missing." },
   lost: LOST,
   notRead: { fact: "It can be private, or spelled another way on its Hugging Face page.", step: "Compare the name there." },
-  guide: "- A run reads public Hugging Face models, and one that wants a signature once the person signed for it. Theirs is private or only on their disk: ask for its folder and for the public model that it is made from, and run rightnow check DIR --made-from ORG/NAME --gpu here on that computer. The check says whether a run on it can start. Its files stay there. Never upload a model or make one public for this.",
+  guide: "- A run reads public Hugging Face models, and one that wants a signature once the person signed for it. Theirs is private or only on their disk: ask for the public model it is made from, and run rightnow check ORG/PRIVATE --made-from ORG/PUBLIC --gpu here on the computer with their GPU. After their yes it downloads a private one with their own Hugging Face sign-in. A folder goes in place of ORG/PRIVATE. The check says whether a run on it can start. Its files stay there. Never upload a model, make one public or ask for a token.",
 } : {
   exact: { fact: "This model is gated.", step: "Choose an open one." },
   reads: "A run reads public models. For one that wants a signature, the check says whether it can start.",
@@ -111,6 +111,6 @@ export const gatedWords = (open: boolean) => open ? {
   unread: { line: "We could not open this model. It is private or gated, or this revision does not exist.", next: "Try a public model." },
   lost: LOST,
   notRead: { fact: "It can be private, gated, or spelled another way on its Hugging Face page.", step: "Compare the name there, or choose an open model." },
-  guide: "- A run reads public Hugging Face models. For one that wants a signature the check says whether it can start and what is missing. Theirs is private or only on their disk: ask for its folder and for the public model that it is made from, and run rightnow check DIR --made-from ORG/NAME --gpu here on that computer. The check says whether a run on it can start. Its files stay there. Never upload a model or make one public for this.",
+  guide: "- A run reads public Hugging Face models. For one that wants a signature the check says whether it can start and what is missing. Theirs is private or only on their disk: ask for the public model it is made from, and run rightnow check ORG/PRIVATE --made-from ORG/PUBLIC --gpu here on the computer with their GPU. After their yes it downloads a private one with their own Hugging Face sign-in. A folder goes in place of ORG/PRIVATE. The check says whether a run on it can start. Its files stay there. Never upload a model, make one public or ask for a token.",
 };
 export const GATED = gatedWords(GATED_MODELS_OPEN);

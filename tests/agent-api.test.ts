@@ -152,7 +152,7 @@ describe("sign-in an agent can finish", () => {
     expect(first.doc.next).toBeUndefined();
     expect(human.link).not.toContain("code=");
     expect(human.code).toBe("BCDF-GHJK");
-    expect(human.say).toStartWith(`Open ${human.link}, enter the code BCDF-GHJK, press Continue, then Authorize. Only the workspace owner can authorize this terminal.`);
+    expect(human.say).toStartWith(`Open ${human.link}, enter the code BCDF-GHJK, press Continue, then Authorize. An owner of the workspace can authorize this terminal.`);
     // Nothing about servers and keys here: it means nothing to a person who signs in for the first time.
     expect(human.say).not.toMatch(/RIGHTNOW_TOKEN|server key/);
     expect(first.out).not.toContain("the workspace owner, on this computer");

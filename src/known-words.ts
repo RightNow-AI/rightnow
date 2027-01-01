@@ -2,12 +2,13 @@ import { near } from "./core/args.ts";
 import { ERRORS } from "./core/codes.ts";
 import { usage, CliError } from "./core/errors.ts";
 import { requestLoad } from "./core/load.ts";
-import { GOALS, goalMeant, GOALS_TODAY, holdFocus, holdShape, type Goal } from "./focus.ts";
+import { focusText, GOALS, goalMeant, GOALS_TODAY, holdFocus, holdShape, wishRefused, type Goal, type GoalOffer } from "./focus.ts";
 import { PREFERENCES } from "./job/job.ts";
 import { dropListWords, keepListWords, type GpuNames } from "./list-words.ts";
 import { countWords, loadToday, offerOf } from "./offer.ts";
 import { gpuName, utcWords, type Candidate } from "./one-job.ts";
 import type { Catalog } from "./remote.ts";
+import { wishOf } from "./wishes.ts";
 
 /**
  * The words of a check that RightNow takes from a list: one preference, and the goals of --focus. Which of them a run
@@ -49,6 +50,9 @@ export const rememberList = (list: Catalog, at = Date.now(), workspace?: string)
 export const forgetList = (): void => { last = null; dropListWords(); };
 export const seenList = (now = Date.now(), most = FRESH_MS): Seen | null => (last && last.from === address() && now - last.at >= 0 && now - last.at < most ? last : null);
 
+/** The goals that a list read a short while ago offers: none where it names none, undefined where no list was read. */
+export const goalsOffered = (list: Catalog | null | undefined = seenList()?.list): readonly GoalOffer[] | undefined => list ? list.focus ?? [] : undefined;
+
 export interface Words { preference: string; focus?: readonly Goal[] | undefined }
 /** The first word of a check that neither this version nor RightNow's list has. */
 export function unknownWord(words: Words, list?: Catalog | null): { flag: Flag; given: string } | null {
@@ -66,14 +70,21 @@ function meant(given: string, words: readonly string[]): string | undefined {
 }
 const didYouMean = (word: string | undefined): string => (word ? `Did you mean ${word}? ` : "");
 
+const asTyped = (words: Words, given: string): string => focusText((words.focus ?? []).filter(g => g.goal === given).slice(0, 1));
+
 /** Said by this version alone, where RightNow cannot be asked: in a preview, and with nobody signed in. */
 export function refuseUnknown(words: Words, list: Catalog | null | undefined = seenList()?.list): void {
   const word = unknownWord(words, list);
   if (!word) return void (words.focus && holdShape(words.focus));
+  const wish = word.flag === "focus" ? wishOf(asTyped(words, word.given)) : undefined;
+  if (wish) throw wishRefused(wish, goalsOffered(list));
   const { flag, given } = word, known = [...new Set([...OURS[flag], ...listed(flag, list)])], close = meant(given, known) ?? (flag === "focus" ? goalMeant(given) : undefined);
-  throw new CliError("usage", `This version of rightnow knows no ${NOUN[flag]} named ${given}.`, "usage",
+  const error = new CliError("usage", `This version of rightnow knows no ${NOUN[flag]} named ${given}.`, "usage",
     `${didYouMean(close)}It knows ${known.join(", ")}. ${flag === "focus" ? GOALS_TODAY : "RightNow may take a newer one: rightnow catalog lists today's."} Nothing was sent.`,
     { data: { flag, given, known, ...(close && { nearest: close }), sent: false } });
+  // The words above about the list are for a coding agent. A person reads the goal that was meant, with their number.
+  if (flag === "focus") Object.assign(error, { person: `${close ? `Did you mean --focus ${asTyped(words, given).replace(given, close)}?` : `It knows ${known.join(", ")}.`} Nothing was sent.` });
+  throw error;
 }
 
 /** With RightNow's own list read for such a word. One that it holds goes on, and a list that names none leaves it to the check. */

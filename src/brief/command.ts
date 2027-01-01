@@ -11,6 +11,7 @@ import { outFile, pathArg, writeOutFile } from "../core/files.ts";
 import { fitHint, nextLine, nextStep, typedAgain, type Io, type Result } from "../core/output.ts";
 import { checkedWorkspaceId, expectedWorkspace, pinOf, SLUG } from "../core/read-workspace.ts";
 import { marks, rows } from "../core/style.ts";
+import { typedSlug } from "../core/workspace-words.ts";
 import { isModelId } from "../machine/hf.ts";
 import { GPU_KIND, MAX_GPUS } from "../one-job.ts";
 import { upstreamBase } from "../trace/record.ts";
@@ -145,7 +146,7 @@ export function briefRows(brief: Brief): [string, string][] {
 
 const inMinutes = (m: number): string => `${m} minute${m === 1 ? "" : "s"}`;
 interface Workspace { id: string; slug: string | null }
-const nameOf = (w: Workspace): string => w.slug === null ? w.id : `${w.slug} (${w.id})`;
+const nameOf = (w: Workspace): string => typedSlug(w.slug) === undefined ? w.id : `${w.slug} (${w.id})`;
 /** The question holds every number itself, so whoever says yes to it has them all in front of them. */
 const SEND_ASK = (file: string, to: Workspace, shown: readonly [string, string][]): string => `May I send RightNow these numbers about your server, into the workspace ${nameOf(to)}?\n${shown.map(([name, says]) => `  ${name}: ${says}`).join("\n")}\nThat is all of it. I would send exactly the file ${file}, as you just read it: numbers and words from a fixed list. No prompt, no answer, no address and no name is in it, and nothing in it is named after your computer, your files or the people who use your server. If one number changes, I ask you again. Your run then measures at your load, and its result shows your server beside it. RightNow deletes the file within 24 hours if no run starts with it, and otherwise 28 days after that run has ended. The load and the lengths that your run was measured with stay with the order.`;
 
