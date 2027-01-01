@@ -21,4 +21,6 @@ export const codeOf = (asking: string, question: string): string => createHash("
 export const stillOpen = (file: string, asking: string): boolean => { try { return readFileSync(file, "utf8") === asking; } catch { return false; } };
 /** When that number was drawn, so no yes with it is older. Null: none is open. A number that was moved keeps its moment. */
 export const askedWhen = (file: string): number | null => { try { return statSync(file).mtimeMs; } catch { return null; } };
+/** The same, and null also where that asking is over by its age. */
+export const askedSince = (file: string, now: number = Date.now()): number | null => { const at = askedWhen(file); return at !== null && Math.abs(now - at) < OPEN_MS ? at : null; };
 export const usedUp = (file: string): void => rmSync(file, { force: true });

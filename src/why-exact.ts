@@ -7,7 +7,12 @@ import { GATED } from "./signature.ts";
  */
 export const MISSING_MODEL = "Model not found on Hugging Face, or private.";
 export const COMPARE_MODEL = "Compare the name with its Hugging Face page. To open a private page, sign in to Hugging Face.";
-export const MODEL_STEP = MISSING_MODEL + " " + COMPARE_MODEL;
+let ifPrivate = (): string => "";
+/** Who says it: their-files.ts, which reads today's list. This file stands below that one, so it is told here and imports nothing of it. */
+export const privateSaidBy = (says: () => string): void => { ifPrivate = says; };
+/** These words, and behind them the way of a private model where a run takes one from its folder today. */
+export const orPrivate = (words: string): string => [words, ifPrivate()].filter(Boolean).join(" ");
+export const modelStep = (): string => orPrivate(`${MISSING_MODEL} ${COMPARE_MODEL}`);
 
 const WORDS = {
   gpu_kind_not_offered: { fact: "This run needs another GPU type.", step: "Choose another GPU type." },
@@ -50,7 +55,7 @@ export type WhyExact = keyof typeof WORDS;
 export const WHY_EXACT = Object.keys(WORDS) as WhyExact[];
 export const whyExact = (v: unknown): WhyExact | null => (typeof v === "string" && Object.hasOwn(WORDS, v) ? (v as WhyExact) : null);
 export const exactFact = (w: WhyExact): string => WORDS[w].fact;
-export const exactStep = (w: WhyExact): string => WORDS[w].step;
+export const exactStep = (w: WhyExact): string => WORDS[w].step === COMPARE_MODEL ? orPrivate(COMPARE_MODEL) : WORDS[w].step;
 /** The fact inside another sentence: its own words, with no full stop. */
 export const clauseOf = (fact: string): string => {
   const f = fact.slice(0, -1);

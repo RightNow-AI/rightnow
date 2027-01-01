@@ -3,7 +3,7 @@ import type { KitWaits } from "./one-face.ts";
 import { atLoad, requestLoad } from "./core/load.ts";
 import { NO_KIT_LINES } from "./core/money.ts";
 import { timesFast, timesOnTop } from "./core/times.ts";
-import { chargedFor, usableUntil } from "./money-back.ts";
+import { chargedFor, onBalance, readWithheld, usableUntil, type Withheld } from "./money-back.ts";
 import { rows } from "./core/style.ts";
 import { usd, utcWords } from "./one-job.ts";
 import { settingsSay } from "./better-settings.ts";
@@ -20,7 +20,7 @@ import { readOurEnd, type OurEnd } from "./run-look.ts";
 import { beyondNow, checksUsed, timeWords, triedRows, whyPairs, whyRows, whySay, type AgentWhy } from "./run-why.ts";
 import { realClock, shortTime } from "./core/clock.ts";
 import { fitHint } from "./core/output.ts";
-import { readLastSign, readSign, silentLines, silentSays, thinksSays, workingSays, type RunSaid, type RunSign } from "./run-said.ts";
+import { quietLines, quietOf, quietSays, readLastSign, readSign, thinksSays, workingSays, type RunSaid, type RunSign } from "./run-said.ts";
 
 /**
  * A run as its buyer watches it (optimization-run-live.v1, the `live` member of GET /optimizations/{id}/detail): what the
@@ -101,7 +101,7 @@ export interface RunLive {
     returned_cents: number | null;
     return_reason: (typeof LIVE_RETURN_REASONS)[number] | null;
     usable_until?: string;
-  } | null;
+  } & Withheld | null;
   /**
    * keeps_most: a stop now would keep most of the amount. charge_about_cents: about what a stop now would charge.
    * RightNow says both to the payer alone, while Stop can be pressed. The figure grows as the run works, so it stands
@@ -192,10 +192,11 @@ function readMoney(v: unknown, ended: boolean): RunLive["money"] {
   const returned = intIn(m.returned_cents, 0, CENTS_MAX);
   const settled = charged !== null && returned !== null && charged + returned === held;
   const day = m.usable_until;
-  const dated = ended && settled && returned > 0 && typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day) &&
+  const took = readWithheld(m.balance_withheld_cents, settled ? returned : null), rest = took.balance_withheld_cents;
+  const dated = ended && settled && returned > 0 && rest !== null && rest !== returned && typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day) &&
     Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day;
   return { ...(dated && { usable_until: day }), at_most_cents: atMost, held_cents: held, charged_cents: settled ? charged : null, returned_cents: settled ? returned : null,
-    return_reason: settled ? oneOf(m.return_reason, LIVE_RETURN_REASONS) : null };
+    ...took, return_reason: settled ? oneOf(m.return_reason, LIVE_RETURN_REASONS) : null };
 }
 
 /**
@@ -607,6 +608,8 @@ export interface LiveSay {
   settings?: "result" | "kit" | "other";
   /** The run was on the customer's own machine: no judge of ours held a clock there. */
   theirClock?: boolean;
+  /** When the newest event of the run came, where whoever asks has read them. */
+  heardAt?: number;
   /** What happened last in the run (run-said.ts), the oldest first. Only the newest is said here. */
   events?: readonly RunSaid[] | undefined;
   /** The log has its own event lines. Only the age of the last try is needed above them. */
@@ -617,13 +620,14 @@ export interface LiveSay {
 
 /**
  * What happened last in a run that works, and how long ago, each fact on a line of its own. A run that RightNow has not
- * heard from says that alone. `over`: then no sentence says how long a step or a try usually takes. Nothing of it stands
- * beside a run that rests, waits, is held or was told to stop.
+ * heard from says that alone. `over`: then no sentence says how long a step or a try usually takes. `now`: what stands in place
+ * of what the run does just then, null where nothing does. Nothing of it stands beside a run that rests, waits, is held or was
+ * told to stop.
  */
-function heardLines(live: RunLive, said: LiveSay): { says: string[]; over: boolean; now?: string } {
+function heardLines(live: RunLive, said: LiveSay): { says: string[]; over: boolean; now?: string | null } {
   if (live.phase !== "running" || said.still || said.review === true || live.stop.requested_at !== null) return { says: [], over: false };
-  const now = said.now ?? realClock.now(), silent = silentLines(live.sign, now), last = said.events?.at(-1);
-  if (silent.length) return { says: silent, over: true };
+  const now = said.now ?? realClock.now(), last = said.events?.at(-1), quiet = quietOf(live, [last?.at, said.lastEvent?.at, said.heardAt], now);
+  if (quiet) return quiet.ours ? { says: quietLines(quiet, now), over: true, now: null } : { says: [], over: true, now: quietSays(quiet, now) };
   const says = last ? fitHint(`  ${shortTime(Date.parse(last.at), now)}: ${last.says}`, 80).split("\n").map(l => l.slice(2)) : [];
   if (live.agent_work?.state !== "working") return { says, over: false };
   const fresh = workingSays(live.last_sign_at, last ?? said.lastEvent, now);
@@ -632,10 +636,10 @@ function heardLines(live: RunLive, said: LiveSay): { says: string[]; over: boole
   if (thinks) says.push(thinks);
   return { says, over: thinks !== null };
 }
-/** The same for an agent's data: that we have not heard from the run, with the hour in UTC, or that our agent thinks. */
-export function quietNote(live: RunLive | null | undefined, events: readonly RunSaid[] | undefined, now: number): string | null {
+/** The same for an agent's data: that nothing moves in the run, with the hour in UTC, or that our agent thinks. */
+export function quietNote(live: RunLive | null | undefined, events: readonly RunSaid[] | undefined, now: number, heardAt?: number): string | null {
   if (live?.phase !== "running" || live.stop.requested_at !== null) return null;
-  return silentSays(live.sign, now, "utc") ?? (live.agent_work?.state === "working"
+  return quietSays(quietOf(live, [events?.at(-1)?.at, heardAt], now), now, "utc") ?? (live.agent_work?.state === "working"
     ? workingSays(live.last_sign_at, events?.at(-1), now) ?? thinksSays(live.sign, events, now) : null);
 }
 
@@ -647,8 +651,9 @@ const triesBeside = (live: RunLive, said: LiveSay, heading: string | null): stri
 export function wholeBack(live: RunLive): string | null {
   const m = live.money;
   if (live.phase !== "ended" || m === null || m.held_cents <= 0 || m.charged_cents !== 0 || m.returned_cents !== m.held_cents) return null;
-  return live.result === "no_gain" && (live.no_gain_why === "nothing_judged" || live.no_gain_why === "kernel_work_cut")
-    ? "Nothing was charged. Everything you paid for this run is back on your balance." : "The whole amount is back on your balance.";
+  const free = live.result === "no_gain" && (live.no_gain_why === "nothing_judged" || live.no_gain_why === "kernel_work_cut");
+  if (m.balance_withheld_cents !== undefined) return [...(free ? ["Nothing was charged."] : []), ...onBalance(m.held_cents, m.balance_withheld_cents)].join(" ");
+  return free ? "Nothing was charged. Everything you paid for this run is back on your balance." : "The whole amount is back on your balance.";
 }
 
 /** The gain came from settings that cannot be handed over, and nothing was charged for it. */
@@ -756,7 +761,7 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     said.review ? ["result", null] : ungraded ? ["result", "This run finished. The result is unconfirmed here."]
       : ended && said.headingShown && live.result !== null ? ["result", triesBeside(live, said, heading).slice(2) || null]
       : ended ? ["result", heading !== null ? heading + triesBeside(live, said, heading)
-      : settling ? "Settling" : "Not reported"] : [said.snapshot ? "snapshot" : "now", said.packedStop ? null : said.kitWaits ? liveNow(live, said.kitWaits) : said.still ?? heard.now ?? liveNow(live)],
+      : settling ? "Settling" : "Not reported"] : [said.snapshot ? "snapshot" : "now", said.packedStop ? null : said.kitWaits ? liveNow(live, said.kitWaits) : said.still ?? (heard.now === undefined ? liveNow(live) : heard.now)],
     // When RightNow wrote this view, while the run goes on: a view read once (logs reads it before the log, and a follow
     // does not read it again) never passes for what the run does later.
     ["as of", !ended && !review && live.updated_at !== null ? utcWords(live.updated_at) : null],
@@ -812,12 +817,14 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ...mostKept(live),
     ...oursFails(live),
     ...(pending ? ["The run has ended. The final amounts are still pending."] : []),
-    ...(said.specificFailure ? [] : refused ? ["Our engine could not run this model, so nothing was charged. Everything you paid for this run is back on your balance."]
+    ...(said.specificFailure ? [] : refused ? [`Our engine could not run this model, so nothing was charged. ${m!.balance_withheld_cents === undefined ? "Everything you paid for this run is back on your balance." : whole}`]
       : said.agentEnd?.face ? []
       : review || none ? [] : said.agentEnd && live.result === "ended_ours" ? [said.agentEnd.line] : live.result !== null && live.result !== "gain_confirmed" && live.result !== "no_gain" ? (said.endName === "before_end" && live.result === "ended_ours" ? [] : [RESULT_SAY[live.result]]) : []),
     ...(ended && !review && live.result !== null ? whyAtEnd(live, said, tried) : []),
     ...(ended && !review && live.result !== null ? originalSettings(live.agent_work ?? undefined, said.settings) : []),
     ...(whole !== null && !none && (!refused || said.specificFailure) ? [whole] : []),
+    // Beside the row of a return, where no sentence above says what of it is on the balance.
+    ...(ended && settled && !review && !said.costConflict && !fullReturn && said.moneyNote === undefined && m.balance_withheld_cents !== undefined ? [onBalance(m.returned_cents!, m.balance_withheld_cents).join(" ")] : []),
     ...(fullReturn && !none && day ? [day] : []),
     // Said only beside a stock figure the read holds: a run can end before stock was measured.
     ...((untested || cut || spent) && (rated ?? live.best)?.stock_ms_per_token ? ["The stock measurement is yours to keep."] : []),

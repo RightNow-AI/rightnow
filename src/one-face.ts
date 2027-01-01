@@ -25,6 +25,8 @@ const figure = (name: string, v: unknown): string | null =>
   typeof v !== "number" || !Number.isSafeInteger(v) || v < (name === "given_gb" ? 0 : 1) ? null
     : COUNTED.includes(name) ? v.toLocaleString("en-US") : SIZES.includes(name) ? String(v) : null;
 
+/** The most signs of one sentence. One that a reply's figures fill stays short, whatever they are. One of the table alone may say its whole fact. */
+const FILLED_MOST = 90, WHOLE_MOST = 160;
 /** The table is part of this command. Nothing in a reply can supply a template or a step. */
 export function faceOf(key: unknown, values?: unknown): Face | Line | null {
   if (typeof key !== "string" || key.length > 48 || !/^[a-z_]+\.[a-z_]+$/.test(key) || !Object.hasOwn(table.words, key)) return null;
@@ -35,7 +37,7 @@ export function faceOf(key: unknown, values?: unknown): Face | Line | null {
       const time = utcTime(numbers[name]), when = time && hourAndDay(time);
       return when ? when[name === "day_utc" ? "day" : "hour"] : hole;
     });
-    return result.length <= 90 && !/[{}]/.test(result) ? result : null;
+    return result.length <= (result === text ? WHOLE_MOST : FILLED_MOST) && !/[{}]/.test(result) ? result : null;
   };
   if ("line" in word) {
     const line = fill(word.line);
@@ -191,7 +193,9 @@ const inFile = (group: string): string[] => Object.keys(table.words).flatMap(key
 export const NO_KIT = inFile("no_kit");
 /** A word that only goes on from another one says whose GPU it is about. */
 export const WAITS = inFile("kit_waits").filter((word, _, all) => !all.some(other => word.startsWith(other + "_")));
-export type KitWaits = { for: string; line: string };
+export type KitWaits = { for: string; line: string; /** Until when that start can still happen on the customer's own machine. */ until?: string };
+/** RightNow starts it on a GPU of ours, and on theirs where none of ours comes. */
+const EITHER_GPU = "Your kit is made. It starts once more on our GPU, or on yours if none of ours is free.";
 export function noKit(input: unknown) {
   const why = NO_KIT.find(key => key === row(input).why), word = why && faceOf("no_kit." + why);
   return why && word && "line" in word ? { why, line: word.line } : null;
@@ -199,9 +203,10 @@ export function noKit(input: unknown) {
 /** An update is named only where a newer release is known to be out. Without one the kit is made, and that is all that is sure. */
 const NEWER = "newer_command", waitLine = (wait: string, line: string): KitWaits => ({ for: wait, line: wait === NEWER && !newerKnown() ? "Your kit is made." : line });
 export function kitWaits(order: Record<string, unknown>): KitWaits | null {
-  const given = row(order.kit_waits), where = row(order.kit_start).where;
+  const given = row(order.kit_waits), start = row(order.kit_start), where = start.where;
   const named = typeof given.face === "string" && given.face.startsWith("kit_waits.") ? given.face : null, own = named && faceOf(named, given.face_values);
   const wait = WAITS.find(key => key === given.for) ?? WAITS.find(key => named === "kit_waits." + key || named?.startsWith("kit_waits." + key + "_"));
+  if (wait === "last_start" && where === "ours" && start.else === "theirs") return { for: wait, line: EITHER_GPU };
   if (wait && own && "line" in own) return waitLine(wait, own.line);
   // Whose GPU it starts on is part of the sentence. Without that word neither of the two is sure.
   if (wait === "last_start" && where !== "ours" && where !== "theirs") return null;

@@ -16,6 +16,7 @@ import { BREAKS, kitMadeFor, NO_KIT_LINES, usd } from "./core/money.ts";
 import { paysAtStart, type PaysAtStart } from "./pay-ways.ts";
 import { checkedLines, fitHint, narrowed, nextLine, nextStep, ownLine, scopedLine, unreadSignIn, type Io, type Next, type Result } from "./core/output.ts";
 import { cutWords, type RunLive } from "./run-live.ts";
+import { onBalance, type Withheld } from "./money-back.ts";
 import { colourOn, dimLine, marks, paintLines } from "./core/style.ts";
 import { linesAgain } from "./models/road.ts";
 import { COPY_ENDED, COPY_QUESTION, copyFlags, copyIsGone, copyOffered, copyPair, recordCopy, recordCopyStep, type MeasuredCopy } from "./converted-copy.ts";
@@ -28,7 +29,7 @@ import { closedToday, ownNeeds, rootCanLend, sharedGpuFile, systemHere, type Pla
 import { atLoad, callLoad, measuredLoad } from "./core/load.ts";
 import { cutTimes, HOLDS_ON_SAYS, timesFast } from "./core/times.ts";
 import { resolvedRevision } from "./core/read-workspace.ts";
-import { foldersOpen, lentBeside, ownPythonToday, ownRefusesToday } from "./own/road.ts";
+import { foldersOpen, ownCommand, ownPythonToday, ownRefusesToday } from "./own/road.ts";
 import { gpuNamed } from "./kit/pull.ts";
 import { ID } from "./kit/manifest.ts";
 import { kitAfter, kitStep, sameDownload } from "./kit-after.ts";
@@ -37,7 +38,7 @@ import { kitInputsSaid, type KitInput } from "./kit-inputs.ts";
 import { allWorking, NONE_FREE, readGpus, typeOf } from "./machine/doctor.ts";
 import { writesNoText } from "./no-target.ts";
 import { examSays } from "./original-settings.ts";
-import { chooseGpus, gpuForm, ownRoadHere, placeSwitches, typedSpot, type Spot } from "./place.ts";
+import { chooseGpus, gpuForm, ownRoadHere, placeSwitches, rootFirst, typedSpot, type Spot } from "./place.ts";
 import { cardFacts, type CardFacts } from "./prepared.ts";
 import { asksThere, FILES_FIRST, systemShut, PATH_THERE, runThere, typedThere, type There } from "./ssh-there.ts";
 import { namesMore } from "./own-sizes.ts";
@@ -89,9 +90,9 @@ export interface PersonDeps {
   /** The Start page that this sign-in prepared last, kept beside it. */
   keep?: { read(): Kept | null; write(k: Kept | null): void };
 }
-export const START_PAGE = /^https:\/\/www\.rightnowai\.co\/dashboard\/[A-Za-z0-9_\/-]{1,200}\?[A-Za-z0-9%&=._~+:,@-]{0,900}#start_ref=[0-9a-f]{32}$/;
+export const START_PAGE = /^https:\/\/www\.rightnowai\.co\/dashboard\/[A-Za-z0-9_\/-]{1,200}\?[A-Za-z0-9%&=._~+:,@-]{0,900}#start_ref=[0-9a-f]{32}(?:&yours=[0-9a-f]{32}\.[0-9a-f]{64})?$/;
 /** The same page of a RightNow on this very machine, for a test. Never opened by itself. */
-const LOCAL_PAGE = /^http:\/\/127\.0\.0\.1:\d{1,5}\/dashboard\/[A-Za-z0-9_\/-]{1,200}\?[A-Za-z0-9%&=._~+:,@-]{0,900}#start_ref=[0-9a-f]{32}$/;
+const LOCAL_PAGE = /^http:\/\/127\.0\.0\.1:\d{1,5}\/dashboard\/[A-Za-z0-9_\/-]{1,200}\?[A-Za-z0-9%&=._~+:,@-]{0,900}#start_ref=[0-9a-f]{32}(?:&yours=[0-9a-f]{32}\.[0-9a-f]{64})?$/;
 /** `files=own` before the # and the digest of their own files behind it stand together or not at all. */
 const withFiles = (page: RegExp): RegExp => { const one = page.source.slice(1, -1); return new RegExp(`^(?:(?![^#]*[?&]files=)${one}|(?=[^#]*[?&]files=own[&#])(?![^#]*[?&]files=(?!own[&#]))${one.replace("#", "#files=[0-9a-f]{64}&")})$`); };
 const FOLDER_PAGE = withFiles(START_PAGE), LOCAL_FOLDER_PAGE = withFiles(LOCAL_PAGE);
@@ -504,8 +505,19 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
   p = asPerson(p);
   const given = p.words[1]?.trim() ?? "";
   d.typed?.(p);
+  if (here && !noLend) await ownCommand()?.askOpens(env, io.signal, d.system);
   const overThere = here && !noLend && d.there && (d.here ?? d.person ?? personHere(io, env)) ? await orderThere(typedLine, io, env, d.there, d.system) : null;
   if (overThere) return overThere;
+  /** This computer can't be lent: the fact, and the step that leads on. */
+  const notThis = (shut: { open?: boolean; reason: string; says: string }): Result => {
+    const { reason, says } = shut;
+    say(marked(m.going, says));
+    return { command: "optimize", data: { started: false, this_computer: shut }, exit: "refused",
+      text: told(["root_user", "root"].includes(reason) && (!rootCanLend() || says.includes("ordinary user")) ? ROOT_NEXT : MENDED.includes(reason) ? MEND_NEXT : SAYS.another) };
+  };
+  // Known before a sign-in and before RightNow hears of the model. What stands here goes on.
+  const root = here && !noLend && typedSpot(p).runs_on === "theirs" ? await rootFirst(d.system, env, io.signal) : undefined;
+  if (root && !await d.lend?.stands().catch(() => null)) return notThis({ open: false, reason: root.reason, says: root.says.join(" ") });
   let who: Result;
   try { who = await during("Signing in", () => d.run(["whoami"], inner)); } catch (e) {
     if (!(e instanceof CliError) || !SIGNED_OUT.includes(e.code) || unreadSignIn(e)) throw e;
@@ -599,7 +611,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
   }
   // Another run has this computer. That is said before a page is made that could not be used here.
   if (stands?.what === "run" && stands.run !== null) return { command: "optimize", data: { started: false, run_id: stands.run }, exit: "refused",
-    text: [...checkedLines(c.checked, undefined, m), ...(stands.works ? [marked(m.wait, SAYS.works(stands.run, stands.away ?? (stands.itself && SAYS.by_itself)))] : [marked(m.wait, stands.stopped ? SAYS.unsaid(stands.run) : SAYS.waits(stands.run, stands.waits)), "", `  ${ownLine("connect", ...(stands.stopped ? ["--stop"] : []))}`, ""]), told(SAYS.another)].join("\n") };
+    text: [...checkedLines(c.checked, undefined, m), ...(stands.works ? [marked(m.wait, stands.unsure ? SAYS.unsure(stands.run, stands.unsure) : SAYS.works(stands.run, stands.away ?? (stands.itself && SAYS.by_itself)))] : [marked(m.wait, stands.stopped ? SAYS.unsaid(stands.run) : SAYS.waits(stands.run, stands.waits)), "", `  ${ownLine("connect", ...(stands.stopped ? ["--stop"] : []))}`, ""]), told(SAYS.another)].join("\n") };
   const wish = p.flags.get("answers") as AnswerRule | undefined;
   const key = JSON.stringify([w.id, p.words[1], ...typed, ...(ownFiles ? [ownFiles.files_sha256] : [])]), kept = c.start_pending ? d.keep?.read() ?? null : null, same = kept?.key === key && kept.until_ms > now() &&
     samePagePlace(kept.link, typedSpot(p)) ? kept : null;
@@ -644,11 +656,8 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
   const lacks = await during("Looking at this computer", async () => await lacking ?? []);
   // A model can fit even when this computer cannot be lent. Give the local reason before any invitation to Start.
   if (road && c.this_computer) {
-    const { reason, says } = c.this_computer;
     if (c.checked) say(checkedLines(c.checked, undefined, m).join("\n"));
-    say(marked(m.going, lentBeside(says)));
-    return { command: "optimize", data: { started: false, this_computer: c.this_computer }, exit: "refused",
-      text: told(["root_user", "root"].includes(reason) && !rootCanLend() ? ROOT_NEXT : MENDED.includes(reason) ? MEND_NEXT : SAYS.another) };
+    return notThis(c.this_computer);
   }
   const display = withTyped(c, p, usualLoad(start, before?.link));
   if (model !== typedModel) say(hubNameLine(model));
@@ -682,7 +691,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open, copyWorks
     if (lent.ended()) return await notLent(shared, lent, road, otherComputer);
     say(`${m.done} ${SAYS.lent(shortTime(lent.until(), now()))}`);
     io.err("");
-  } else if (lend) say(marked(m.wait, stands?.itself ? SAYS.itself : SAYS.window));
+  } else if (lend) say(marked(m.wait, stands?.unsure ?? (stands?.itself ? SAYS.itself : SAYS.window)));
   // The page asks for a computer by its code. In an editor's terminal its agent could type that yes too, so it needs another one.
   else if (theirs) {
     if (choose) say(told(choose));
@@ -952,7 +961,7 @@ export function checkedHere(r: Result, p: Parsed, m = marks()): Result {
   return { ...r, text: `${notice}${card(display, company(c.workspace ?? {}), m, kit)}\n\n  Nothing was ordered. ${kit ? "For a new run" : "To go on"}:\n\n  ${line}` };
 }
 
-interface Money { held_cents?: number | null; charged_cents?: number | null; returned_cents?: number | null }
+interface Money extends Withheld { held_cents?: number | null; charged_cents?: number | null; returned_cents?: number | null }
 /** Each has sentences of its own in the long words, and a person has to read them. */
 const SAYS_MORE = ["measurement_review", "gain_note", "failure_note", "kit_note", "last_look_note", "own_note", "cancel_note", "report_note", "money_note"] as const;
 interface Ended extends Partial<Record<(typeof SAYS_MORE)[number], unknown>> { converted_copy?: MeasuredCopy; id?: string; state?: string; kit_state?: string; review_required?: boolean; under_review?: boolean; question?: unknown; run_url?: string; order?: { gpu_count?: number | null };
@@ -1013,7 +1022,7 @@ export function endedHere(r: Result, m = marks()): Result {
   // Somebody who may not read the amounts gets no row of them. Amounts in one place alone, or two that differ, are no plain end.
   const unread = !!d.agent_gain && !paid && !cost && d.settled !== false;
   if (!unread && (!amount(paid?.charged_cents) || !amount(paid?.returned_cents) || cost?.charged_cents !== paid!.charged_cents || cost?.returned_cents !== paid!.returned_cents)) return r;
-  const money = unread ? null : `${usd(paid!.charged_cents!)}${paid!.returned_cents! > 0 ? `. ${usd(paid!.returned_cents!)} is back on your balance` : ""}`;
+  const money = unread ? null : `${usd(paid!.charged_cents!)}${paid!.returned_cents! > 0 ? `. ${onBalance(paid!.returned_cents!, paid!.balance_withheld_cents).join(" ").slice(0, -1)}` : ""}`;
   const ready = `ready, for Linux with ${d.order?.gpu_count ? `${d.order.gpu_count}x ` : ""}${gpuName(kit[0]!.gpu_kind)}`, get = [...(d.converted_copy ? [d.converted_copy.says, ""] : []), ...(r.cardNote ? [fitHint(`  ${r.cardNote}`, 80), ""] : []), "  Get the kit:", "", `  ${line}`];
   if (d.agent_gain) {
     const made = agentCard(d);
@@ -1028,7 +1037,7 @@ export function endedHere(r: Result, m = marks()): Result {
   const ms = (x: number) => `${cutWords(x)} ms per token`, load = b.at_load === 1 ? "one request at a time" : `${b.at_load} requests at once`;
   return { ...r, text: [`${m.done} ${b.gain_pct}% faster`, "",
     row("Original", ms(b.stock_ms_per_token!)), row("Yours", `${ms(b.best_ms_per_token!)}, ${load}`), row("Outputs", "identical on the tested requests"), ...(target ? [row("Target", target)] : []),
-    row("Paid", money!), row("Kit", ready), "", ...get, ...(d.run_url ? ["", `  ${d.run_url}`] : [])].join("\n") };
+    ...(paid?.balance_withheld_cents === undefined ? [row("Paid", money!)] : fitHint(money!, 67).split("\n").map((line, i) => row(i ? "" : "Paid", line))), row("Kit", ready), "", ...get, ...(d.run_url ? ["", `  ${d.run_url}`] : [])].join("\n") };
 }
 
 /** By the name that this computer's own driver gives its GPU. Not read is no. */

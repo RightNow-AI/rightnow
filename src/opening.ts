@@ -22,4 +22,4 @@ export interface Opening {
 }
 /** The local program command and its Python helper enter a release together (own/road.ts, scripts/left-out.ts). */
 export const THEIR_PROGRAM = false;
-export const OPENING: Opening | null = {"program":{"version":"0.5.7","sha256":"3f1eed16994605b3d758861c9f225deab5af2cf0193a22b4e023bb205bb5bc66"},"keys":{"work-2027-01-a":"89DsNBLoHBIVAFFUcfJ2UAh3TYP4PH8Ba7pnngmvKSQ="},"terms":"2026-12-25.1"};
+export const OPENING: Opening | null = {"program":{"version":"0.5.10","sha256":"243cdab0b4da1fc469cab62c85403d5e433d6d8585c821b72c5b5bc83d652c38"},"keys":{"work-2027-01-a":"89DsNBLoHBIVAFFUcfJ2UAh3TYP4PH8Ba7pnngmvKSQ="},"terms":"2026-12-25.1"};

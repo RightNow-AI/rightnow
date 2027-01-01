@@ -322,7 +322,15 @@ const modelHere = {
 };
 
 /** What rightnow connect answers with. Only a release whose road to their own GPUs is open has that command, so only its list names it. */
-export const connectData = data({ workspace_choice,
+/** With a question whose no goes on too (own/command.ts asksCompiler): what is missing on this computer, and the line for the no. */
+const goesOnWithout = {
+  missing: { type: "object", required: ["what", "for", "without", "install", "from"], additionalProperties: false,
+    properties: { what: { ...string, enum: ["compiler_host"] }, for: { ...string, enum: ["settings"] }, without: { ...string, enum: ["goes_on"] }, install: string, from: string },
+    description: "With a question about something that this computer lacks. The run works without it. install is the person's own step, and RightNow never runs it." },
+  if_no: { ...ifYes, description: "Only beside missing: the line after the person's no. Use it only after that answer." },
+};
+export const connectData = data({ workspace_choice, ...goesOnWithout,
+  ask: { ...string, description: "Beside missing: the same words as data.question." },
   recover_until_utc: recoverUntil,
   model_here: modelHere,
   state: { ...string, enum: ["for_reading", "asks", "said_no", "time_up", "taken_back", "ended", "ran", "stopped", "stop_unconfirmed", "none", "resting", "goes_on", "removed", "left",
@@ -531,7 +539,7 @@ export const dataSchemas: Record<string, ReturnType<typeof data> & { oneOf?: { r
     start_needs: { type: "string", enum: ["hardware", "target"], description: "Stop and ask for one GPU type and count, or a target and simultaneous request count. Check the revised selection only with approval." },
     model_public: { ...flag, description: "Only true permits a model name in a Start link. With false, use a supplied review page exactly as given and stop." },
     record_may_go: { ...flag, description: "Only true permits a record of a real call of this model. Not there: it stays on this computer." } }),
-  prepare: data({ workspace_choice, checked, ...refusalWords, kit_waits: kitWaits, live: liveWords, converted_copy: convertedCopy, ask: { const: COPY_QUESTION },
+  prepare: data({ workspace_choice, checked, ...refusalWords, kit_waits: kitWaits, live: liveWords, converted_copy: convertedCopy, ...goesOnWithout, ask: { ...string, description: "The question for the person, word for word. Beside missing it equals data.question." },
     places: { type: "array", items: object, description: "With record, the rows from the check when present. Follow next to preview a matching record or make the recorder." },
     state: { ...string, description: `Before Start: waiting (use only the returned step), ask, authorize, ${ownRunsOpen() ? "lend, " : ""}record (a recording comes first), ready or stopped. If stopped, explain why and wait.${ownRunsOpen() ? " At getting_ready follow next to check the same connection." : ""} A watch returns the Start status or the run's own state and outcome.` },
     if_yes: { ...ifYes, description: "Show data.say and any data.question in full. Use this step only after the person's yes. A read-only next can also be present. It does not grant approval." },
@@ -716,6 +724,7 @@ export const dataSchemas: Record<string, ReturnType<typeof data> & { oneOf?: { r
     verdict: { ...string, description: "With examples of the person's own: passed, failed, too_few or not_comparable. For the kit's own check: verified, faster_here, below_our_measure, failed or not_comparable." },
     says: { ...string, description: "Only with examples of the person's own: the result as one sentence." },
     requests: { ...object, description: "Only with examples of the person's own: how many there are, were compared, held the kit's rule (inside) and did not (outside), and the numbers of the first ones that did not, counted in the order of their names. handed_on: how many the kit does not take itself, so that the original answers them in its place. A pass is not for those. different: how many of the compared ones differ from each other as the model gets them. judges: how many of those a pass needs. With fewer the verdict is too_few, which is no failure: says is what so many show, and next_step how many to add. rule: what the answers together are held to. speed: for these examples alone, with a pass." },
+    model_note: { ...string, description: "With --last, only where the model's folder of that check is gone or holds other files now: where it was, and that --model names the one it has now. Say it." },
     own_examples: { description: "With --last: the counts of the last check with examples of the person's own, beside the kit's own check. For a check in the background: how many examples it has, or true." },
     table: { ...nullableObject, description: "Only with examples of the person's own: where the table was written, its rows, and whether the examples' names are in it. It stays on this machine." },
     table_written: { ...flag, description: "The table was written where --table said, and this answer does not repeat the place." },

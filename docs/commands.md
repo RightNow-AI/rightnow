@@ -597,7 +597,7 @@ Download and unpack a run's kit in its kit home. Check its signature and every f
 | --- | --- | --- | --- | --- |
 | `<id>` | string | Required | Required | The run id, or its first 8 characters. |
 | `--dir` | string | Optional | Required | Download into this folder (default: the current folder). Use data.kit_dir for this exact kit and data.home for updates when available. |
-| `--gpu` | string | Optional | Optional | The GPU type whose kit to pull, one kit per GPU type (default: the run's best fit). |
+| `--gpu` | string | Optional | Optional | The GPU type whose kit to pull, or here for this computer's GPU (default: the run's best fit). |
 | `--expect-kit` | string | Optional | Optional | Use only the kit ID selected on the run. If it changed, stop and review the same run again. |
 | `--refresh` | boolean | Optional | Optional | Ask RightNow for the current kit even with a checked local copy. Workspace checks and keys for servers always ask. |
 | `--post` | boolean | Optional | Optional | Send RightNow the error code for a refused kit. Incompatible with --no-send, --workspace and --workspace-id. |
@@ -907,7 +907,7 @@ Lend this computer's GPU to one RightNow run, for as long as you say. A coding a
 | `--model` | string | no | The folder with the model's files, where they do not lie in Hugging Face's own cache. Read on this computer only. |
 | `--fetch-model` | string | no | The model of the run, as ORG/NAME. The same yes then lets Hugging Face's own tool download its files that are missing here, or not as Hugging Face has them, with the sign-in that this computer has. They stay in Hugging Face's own folder. For any other model nothing is downloaded. |
 | `--revision` | string | no | With --fetch-model, the full 40-character lowercase commit from the check. |
-| `--disk-gb` | number | no | The most room on this disk that a run may take. The finished kit can start here once more at the end, and that needs most of it. Default: half of what is free, up to 100000 GB. |
+| `--disk-gb` | number | no | The most room on this disk that a run may take. Default: half of what is free, or the least that a run needs where that is more. Up to 100000 GB. |
 | `--gpus` | string | no | Only these GPUs of this computer, by the numbers that rightnow doctor gives them: 2,3. Default: all of them, or as many as a run starts on today. |
 | `--ask-each` | boolean | no | Only for a person at their own terminal: every piece of work and every result is shown first and waits for a yes. |
 | `--not-now` | boolean | no | Request a pause until --go. This can interrupt the kit's last start. Check that the GPU is free before using it. |
@@ -916,6 +916,7 @@ Lend this computer's GPU to one RightNow run, for as long as you say. A coding a
 | `--watch` | boolean | no | Only read what the lending on this computer does, as it goes on by itself: the code, the run, a question. An agent gets the next change. Ending it ends the view alone. |
 | `--status` | boolean | no | The same once, without waiting. |
 | `--show` | boolean | no | Only read what the question before a lend says: what runs, what leaves, what stays and what a test version could still see. Offline, on any computer, without a sign-in. It asks nothing and agrees to nothing. |
+| `--rightnow-python` | boolean | no | Use RightNow's own Python for this run, so that each new version starts on a GPU of RightNow first where it has one. It asks before it makes that Python. The kit is made for its framework. |
 | `--remove-python` | boolean | no | Take away the Python that rightnow connect made here in a folder of its own. It names the folder first. The person's own Python is never touched. |
 | `--force` | boolean | no | With --remove-python, take it away even if a kit needs it. |
 | `--agreed` | string | no | Only for a coding agent, after its person said yes to the question of the first call: data.agreed of that call. It is good for one offer, within 24 hours. |

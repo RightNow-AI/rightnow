@@ -101,14 +101,16 @@ export const gatedWords = (open: boolean) => open ? {
   repository: "this model again, once you signed for it on Hugging Face",
   unread: { line: "We could not open this model. It is private, your access to it ended, or this revision does not exist.", next: "Check it again. The check says what is missing." },
   lost: LOST,
-  guide: "- A run reads public Hugging Face models, and one that wants a signature once the person signed for it. Theirs is private or only on their disk: say so and ask whether it is made from a public one. That one can run, but its kit never runs theirs: say this before the check. Never upload a model or make one public for this.",
+  notRead: { fact: "It can be private, or spelled another way on its Hugging Face page.", step: "Compare the name there." },
+  guide: "- A run reads public Hugging Face models, and one that wants a signature once the person signed for it. Theirs is private or only on their disk: ask for its folder and for the public model that it is made from, and run rightnow check DIR --made-from ORG/NAME --gpu here on that computer. The check says whether a run on it can start. Its files stay there. Never upload a model or make one public for this.",
 } : {
   exact: { fact: "This model is gated.", step: "Choose an open one." },
-  reads: "A run reads public models only.",
+  reads: "A run reads public models. For one that wants a signature, the check says whether it can start.",
   refused: "A run needs a public model, and this one is gated on Hugging Face. Check a public model with rightnow check.",
   repository: "a model that is not gated",
   unread: { line: "We could not open this model. It is private or gated, or this revision does not exist.", next: "Try a public model." },
   lost: LOST,
-  guide: "- A run reads public Hugging Face models only. Theirs is private, gated or only on their disk: say so and ask whether it is made from a public one. That one can run, but its kit never runs theirs: say this before the check. Never upload a model or make one public for this.",
+  notRead: { fact: "It can be private, gated, or spelled another way on its Hugging Face page.", step: "Compare the name there, or choose an open model." },
+  guide: "- A run reads public Hugging Face models. For one that wants a signature the check says whether it can start and what is missing. Theirs is private or only on their disk: ask for its folder and for the public model that it is made from, and run rightnow check DIR --made-from ORG/NAME --gpu here on that computer. The check says whether a run on it can start. Its files stay there. Never upload a model or make one public for this.",
 };
 export const GATED = gatedWords(GATED_MODELS_OPEN);

@@ -70,6 +70,11 @@ export function gpuNamed(name: string, kind: string): boolean {
   return label !== "" && asked !== "" && !halfNamed(asked) &&
     writtenAlike(asked, [name, label, ...withoutLine(label.replace(/-gpu$/, "")).slice(0, 1)]).length > 0;
 }
+/** What --gpu here stands for: this computer's GPU as --gpu names it, and the whole name that its driver gives. */
+export interface GpuHere { kind: string; name: string }
+/** Whether a kit for the GPU `name` is the one that --gpu asked for. A driver's name that only adds a word can be a sister card, so it has to be the same whole. */
+export const kitForGpu = (name: string, asked: string, here?: GpuHere): boolean =>
+  here === undefined ? gpuNamed(name, asked) : gpuNamed(name, here.kind) || deviceLabel(name) === deviceLabel(here.name);
 
 /** A download's size as a person reads it: kB under a megabyte, then MB, then GB, one decimal. */
 function sizeText(bytes: number): string {
@@ -289,6 +294,8 @@ export interface PullOptions {
    * RightNow serves a run's kit by its id alone today.
    */
   gpu?: string;
+  /** With `--gpu here`: what was read for it. The word itself stays in `gpu`, so that a line handed on says it again. */
+  gpu_here?: GpuHere;
   /** Tests only: who this process is (kit/owner.ts), as openKit takes it. */
   owner?: Owner;
   /** Tests only: how long a rename or a remove that another program holds up (Windows) is tried again (5 s). */
@@ -1293,7 +1300,7 @@ function preparePullFolder(dir: string, shared: boolean | undefined, owner: Owne
 /** For an ordinary kit pull only. Explicit workspace, profile, update, deploy,
  * server-key and refresh requests must obtain their own server answer. */
 export async function reuseOrPull(
-  o: Pick<PullOptions, "dir" | "id" | "shared" | "keys" | "gpu" | "signal">,
+  o: Pick<PullOptions, "dir" | "id" | "shared" | "keys" | "gpu" | "gpu_here" | "signal">,
   request: () => Promise<Pulled>,
 ): Promise<Pulled> {
   if (!ID.test(o.id)) throw usage("That is not a run id.");
@@ -1311,7 +1318,7 @@ export async function reuseOrPull(
     if (o.signal?.aborted) throw pullStopped();
     if (!kit) return null;
     const m = kit.manifest;
-    if (o.gpu !== undefined && !gpuNamed(m.order.gpu_name, o.gpu)) {
+    if (o.gpu !== undefined && !kitForGpu(m.order.gpu_name, o.gpu, o.gpu_here)) {
       throw new CliError("kit_not_offered", "The checked local kit is for a different GPU type.", "refused",
         `Nothing was downloaded. The kit in this folder needs ${m.order.gpu_count}x ${m.order.gpu_name} on Linux. Review --gpu and --dir, or add --refresh to ask RightNow for this run's current kit.`,
         { data: { run: o.id, gpu: o.gpu, kit_gpu: m.order.gpu_name, kit_gpu_count: m.order.gpu_count } });
@@ -1392,7 +1399,7 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
   if (o.signal?.aborted) throw pullStopped();
   // A kit for another GPU type than --gpu asked for is never installed in its place: checked on the signed list, before
   // anything downloads or a folder is made.
-  if (o.gpu !== undefined && !gpuNamed(m.order.gpu_name, o.gpu)) {
+  if (o.gpu !== undefined && !kitForGpu(m.order.gpu_name, o.gpu, o.gpu_here)) {
     throw new CliError("kit_not_offered", `RightNow sent this run's kit for ${m.order.gpu_name}, not a kit for the GPU type --gpu names, so nothing was downloaded.`, "refused",
       `This kit needs ${m.order.gpu_count}x ${m.order.gpu_name} on Linux. Review the original --gpu and --dir before trying again.${o.post && !isKitKey(o.session) ? "" : " Keep --no-send."}`,
       { data: { run: o.id, gpu: o.gpu, kit_gpu: m.order.gpu_name, kit_gpu_count: m.order.gpu_count } });

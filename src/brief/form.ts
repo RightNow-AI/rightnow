@@ -6,6 +6,7 @@ import { day, samples, type Evidence } from "./order.ts";
 import { canonical } from "../job/job.ts";
 import formJson from "./brief.json" with { type: "json" };
 import { reader, type Assumed, type Brief, type Problem } from "./reader.mjs";
+import { SENDS } from "./sent.ts";
 
 /**
  * What a buyer's own server does today, as one short form of numbers and closed words. The form itself is data (brief.json):
@@ -72,6 +73,9 @@ export const localText = ({ brief, of, at, evidence, bench }: LocalBrief): strin
   return canonical({ ...content, checksum: briefSha(canonical(content)) });
 };
 export const LOCAL_BYTES = FORM.bytes + 8192;
+/** The file that a person sends is no local one, and making it again would give the very same. */
+const forSending = () => new CliError("brief_refused", "This file is for sending, so --from-brief does not read it.", "refused",
+  "Send it after the person's yes: rightnow brief --send FILE. Then give data.brief to --brief here. Or leave out --from-brief. Nothing was sent.", { data: { reason: "for_sending", sent: false } });
 export const newBrief = () => new CliError("brief_refused", "This file is old, incomplete, changed or for another model.",
   "refused", "Make a new file with rightnow brief --model ORG/NAME --url URL --out FILE. Ask first with --dry-run.", { data: { reason: "not_as_written", sent: false } });
 
@@ -97,9 +101,11 @@ export function forOrder(path: string, model: string): LocalBrief {
   try {
     const { full, size } = regularFile(path, "brief");
     if (!size || size > LOCAL_BYTES) throw newBrief();
-    const file = localBrief(readFileSync(full));
+    const raw = readFileSync(full);
+    if (SENDS.open && readBrief(raw).ok) throw forSending();
+    const file = localBrief(raw);
     if (file.of === modelSha(model)) return file;
-  } catch { /* No path or file contents in a refusal. */ }
+  } catch (e) { if (e instanceof CliError && e.data?.reason === "for_sending") throw e; /* No path or file contents in a refusal. */ }
   throw newBrief();
 }
 

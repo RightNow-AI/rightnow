@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import LACKS from "./step-lacks.py" with { type: "text" };
 import type { StepKit } from "./local.ts";
-import { checkEnv, inNewEnv, neededWords, NO_ENSUREPIP, packageLines, PACKAGES, pipInstall, pythonOf, pythonWord, type StepAnswer } from "./step-check.ts";
+import { checkEnv, inNewEnv, intoActive, neededWords, NO_ENSUREPIP, packageLines, PACKAGES, pipInstall, pythonOf, type StepAnswer } from "./step-check.ts";
 
 /**
  * What the person's Python lacks for a kit, and the one line that mends it. A kit's check that ends at a missing package
@@ -93,7 +93,7 @@ export async function papersOf(names: string[], env: Env, places: string[] = [],
   const python = pythonOf(env);
   if (python === null) return null;
   try {
-    const p = Bun.spawn([python, "-I", "-c", LACKS], { env: checkEnv(env, ""), stdin: new Blob([JSON.stringify({ names, places })]), stdout: "pipe", stderr: "ignore", windowsHide: true, signal: AbortSignal.timeout(timeoutMs) });
+    const p = Bun.spawn([python, "-I", "-B", "-c", LACKS], { env: checkEnv(env, ""), stdin: new Blob([JSON.stringify({ names, places })]), stdout: "pipe", stderr: "ignore", windowsHide: true, signal: AbortSignal.timeout(timeoutMs) });
     const [text, code] = [await new Response(p.stdout).text(), await p.exited], v = code === 0 && text.length < 1 << 23 ? JSON.parse(text) as Partial<Papers> | null : null;
     if (!v?.found || !v.marks || names.some(n => !Object.hasOwn(v.found!, n))) return null;
     return { marks: v.marks, found: v.found, ...(Array.isArray(v.user_only) && { user_only: v.user_only.filter(n => typeof n === "string") }) };
@@ -151,9 +151,9 @@ function frameLines(kit: StepKit, known: Lacked[], listed: Set<string>, imported
   const { runtime } = kit.step, frame = plain(runtime.name), others = known.some(l => plain(l.name) !== frame && listed.has(plain(l.name))), p = others ? packageLines(kit, env) : null;
   if (frameLine(runtime, "python3") === null || (others && p === null)) return null;
   // In an active environment they go into that one. packageLines has its one line for it, and three around it for a new one.
-  const active = Boolean(env.VIRTUAL_ENV || env.CONDA_PREFIX), beside = known.filter(l => !listed.has(plain(l.name))).map(l => l.name);
+  const active = intoActive(env), beside = known.filter(l => !listed.has(plain(l.name))).map(l => l.name);
   const all = (python: string): string[] => [frameLine(runtime, python)!, ...(p ? [p.lines[active ? 0 : 1]!] : []), ...(beside.length > 0 ? [`${pipInstall(python)} ${BUILT_ONLY} ${runtime.name}==${PUBLIC.exec(runtime.version)![0]} ${beside.join(" ")}`] : [])];
-  const install = active ? all(pythonWord(env)) : inNewEnv(env, python => all(python).join("\n")).flatMap(l => l.split("\n"));
+  const install = active ? all("python3") : inNewEnv(env, python => all(python).join("\n")).flatMap(l => l.split("\n"));
   const it = imported.length > 0 ? listWords(known.map(l => l.name)) : known.length === 1 ? "it" : "them", bare = [runtime.name, ...beside];
   return mend(install, `\n${!active ? `These lines install ${it} in an environment of its own,\nand leave your Python as it is:` : `${install.length === 1 ? "This line adds" : "These lines add"} ${it} to the Python environment\nthat is active in this shell:`}\n${install.map(l => `  ${l}`).join("\n")}\n`
     + `${NOT_BUILT}The kit's list does not name ${listWords(bare)},\nso no digest is checked for ${bare.length === 1 ? "it" : "them"}.\n${imported.length === 0 ? "" : `${importWords(imported, false)} too.\n`}Then run the same check again${active ? "." : ` in that shell.\n${NO_ENSUREPIP}`}`);
@@ -201,12 +201,12 @@ export function mendWords(kit: StepKit, all: Lacked[], version: string | null, e
   if (own && p === null) return mend([], ` Activate the Python environment that has ${neededWords(kit)}, then run the same check again.`);
   if (p !== null) {
     // Where the lines above made an environment and switched to it, its Python is the one that counts from there on.
-    const last = line(env.VIRTUAL_ENV || env.CONDA_PREFIX ? pythonWord(env) : "python3"), install = [...p.lines, ...last];
+    const last = line("python3"), install = [...p.lines, ...last];
     return mend(install, ` ${p.say}\n${install.map(l => `  ${l}`).join("\n")}\n${last.length > 0 ? `${NOT_BUILT}The last line checks no digest, since the kit's list does not name ${rest.length === 1 ? "it" : "them"}.\n` : ""}${too}Then run the same check again in that shell. ${p.then}`);
   }
   if (known.length === 0) return mend([], `\n${importWords(imported, true)} without changing its ${runtime.name},\nthen run the same check again.`);
   // With no environment active, pip would put it where a kit's programs do not look, or be refused by the system's Python.
-  const fresh = !env.VIRTUAL_ENV && !env.CONDA_PREFIX && pythonWord(env) === "python3", install = fresh && rest.length > 0 && pinned ? inNewEnv(env, one) : line(pythonWord(env)), it = imported.length > 0 ? listWords(rest) : rest.length === 1 ? "it" : "them";
+  const fresh = !intoActive(env), install = fresh && rest.length > 0 && pinned ? inNewEnv(env, one) : line("python3"), it = imported.length > 0 ? listWords(rest) : rest.length === 1 ? "it" : "them";
   const undigested = `${NOT_BUILT}The kit's list does not name ${rest.length === 1 ? "it" : "them"}, so no digest is checked.\n`;
   return install.length === 0 ? mend([], too === "" ? ` Install ${it} there ${kept}` : `\n${too}Install ${it} there ${kept}`)
     : fresh ? mend(install, `\nThese lines install ${it} in an environment of its own,\nand leave your Python as it is:\n${install.map(l => `  ${l}`).join("\n")}\n${undigested}${too}Then run the same check again in that shell.\n${NO_ENSUREPIP}`)
@@ -217,7 +217,8 @@ export function mendWords(kit: StepKit, all: Lacked[], version: string | null, e
 const BEHIND: readonly string[] = ["no_runtime", "check_failed", "stock_failed"], BEHIND_BESIDE: readonly string[] = ["no_runtime", "check_failed"];
 /** `saved`: the answer is one from before, so a package that came since is no longer missing. */
 export async function mendOf(kit: StepKit, a: StepAnswer, env: Env, saved = false): Promise<Mend | null> {
-  if (!(a.beside ? BEHIND_BESIDE : BEHIND).includes(a.word)) return null;
+  // The papers of a kit for a program of theirs name no package, so there is none to look for or to install.
+  if (kit.step.model.theirs !== undefined || !(a.beside ? BEHIND_BESIDE : BEHIND).includes(a.word)) return null;
   const listed = listedNames(kit), told = a.missing ?? [];
   // Only a kit for the person's own engine is checked with their path (kit/step-check.ts, runCheck).
   const places = kit.step.engine && env.PYTHONPATH ? env.PYTHONPATH.split(delimiter).filter(isAbsolute) : [];

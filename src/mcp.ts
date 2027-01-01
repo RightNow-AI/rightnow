@@ -29,6 +29,7 @@ import { CATALOG_LISTS } from "./known-words.ts";
 import { shellLines, toolCalls, type ToolForm } from "./mcp-words.ts";
 import { stopBackground, windowCall, type WindowState } from "./trace/background.ts";
 import { WarmSession } from "./kit/warm-session.ts";
+import { SENDING_OPEN } from "./brief/sent.ts";
 import { longerThanTold, PAST, timeWords, type CheckTime } from "./kit/step-time.ts";
 
 /**
@@ -165,6 +166,7 @@ const EXPECT_KIT = "Run's kit ID. Stop and review any change.";
 const COMPARISON = {
   model: "Hugging Face ORG/NAME.",
   "from-brief": "Local file, never sent. Typed values win.",
+  ...(SENDING_OPEN && { brief: "data.brief of the send." }),
   gpu: "With permission, here reads local GPUs and sends type and count. For unlisted GPUs it also sends maker, name, type, memory, free memory and free disk. Alone with dry-run it sends nothing. Or list up to four types as rightnow_catalog names them, comma separated, with count or as kind:N.",
   count: "Default 1 for one type, local count for here.",
   revision: "Commit, 40 lowercase hex digits.",
@@ -706,6 +708,9 @@ function toolParams(c: Command): readonly Param[] {
   return params;
 }
 
+/** Those of them that the tool's list shows. The others work where they are known, and no answer offers them. */
+const listedParams = (c: Command): readonly Param[] => toolParams(c).filter((p) => !p.waits && !MCP_OVERRIDES[toolName(c)]?.unlisted?.includes(p.name));
+
 /** The params a tool call must give: the command's own required ones, and the tool's (MCP_OVERRIDES). */
 function requiredOf(c: Command, args?: unknown): string[] {
   const more = MCP_OVERRIDES[toolName(c)]?.required ?? [];
@@ -726,11 +731,37 @@ function paramOf(flag: string, shown: Shown, ...first: Command[]): Param | undef
   return undefined;
 }
 
+/** A flag that only the shell takes, by its bare name. Another program's flag stays as it is. */
+const shellFlag = (flag: string, m: string): string => COMMANDS.some((c) => c.params.some((p) => p.name === flag)) ? flag : m;
+
 /** A flag as its tool argument says it: the argument's name, and a switch as that name set true. */
 const flagWords = (flag: string, m: string, shown: Shown, ...first: Command[]): string => {
   const p = paramOf(flag, shown, ...first);
-  return p === undefined ? m : p.type === "boolean" ? `${argName(p)} true` : argName(p);
+  return p === undefined ? shellFlag(flag, m) : p.type === "boolean" ? `${argName(p)} true` : argName(p);
 };
+
+/** How this program is renewed, as a shell reads it. A tool renews nothing: the person does, in their own terminal, and a host that runs keeps the copy it started. */
+const RENEW = /(?:Run rightnow upgrade for the line\. )?For steps, see rightnow version --human on the same copy\./g;
+const RENEWS = "rightnow_version names this copy. Ask the person to run rightnow upgrade in their own terminal and then to start this host again.";
+const NO_ARGUMENTS = "Call it without arguments.";
+/** Where a shell opens a command's help, a host has the arguments beside each tool. */
+const HELP = /\bRun rightnow COMMAND --help for its flags\./g, SCHEMA = "tools/list names each tool's arguments.";
+
+/** A shell's list of flags as the tool's own arguments: what only a shell takes is no way on for a tool call. */
+function ofTool(text: string, shown: Shown, ...first: Command[]): string {
+  const taken = (flag: string): Param | undefined => first.length ? first.flatMap(listedParams).find((p) => p.name === flag) : paramOf(flag, shown);
+  return text
+    .replace(HELP, SCHEMA)
+    // A key never goes through a tool call, so no argument of one is named for it.
+    .replace(/(?: and use|, using) --api-key-env for (?:the key|keys)\./g, ". A server that needs a key is measured by the person, in their own terminal.")
+    .replace(/\bFlags of this command: (--[a-z][a-z0-9-]*(?:, --[a-z][a-z0-9-]*)*)\./g, (_m, list: string) => {
+      const own = list.split(", ").flatMap((f) => taken(f.slice(2)) ?? []).map(argName);
+      return own.length ? `Arguments of this call: ${own.join(", ")}.` : NO_ARGUMENTS;
+    })
+    .replace(/\bThis command takes no flags but --json\./g, NO_ARGUMENTS)
+    .replace(/--([a-z][a-z0-9-]*) is not a flag of this command\./g, "$1 does not go with this call.")
+    .replace(/ ?\bDid you mean --([a-z][a-z0-9-]*)\?/g, (m, flag: string) => taken(flag) ? m : "");
+}
 
 const forms = new Map<Shown, readonly ToolForm[]>();
 /** Every command's words, the longest first, with its tool and the arguments that tool takes. A tool that the host does not list keeps its line. */
@@ -749,7 +780,8 @@ function toolForms(shown: Shown): readonly ToolForm[] {
 }
 
 /** A text for the tools of this host: a command line is its call, and what the host does not list is a line for a shell. */
-function hostWords(text: string, shown: Shown, prose?: (text: string) => string): string {
+function hostWords(said: string, shown: Shown, prose?: (text: string) => string): string {
+  const text = said.replace(RENEW, RENEWS).replace(/(?<![\w/.-])rightnow version --human(?![\w-])/g, "rightnow_version");
   if (shown === undefined) return toolCalls(text, toolForms(shown), prose);
   const own = SESSION_WARM.reduce((t, s) => t.replace(s, ""), text);
   return shellLines(toolCalls(own, toolForms(shown), prose), toolForms(shown));
@@ -759,9 +791,9 @@ const FLAG = /--([a-z][a-z0-9-]*)/g;
 
 /** A refusal's sentence as a tool reads it: a flag is named as its tool argument (--count is count). */
 export function argWords(text: string, c: Command, shown?: Shown): string {
-  return hostWords(text, shown, (t) => t.replace(FLAG, (m, f: string) => {
+  return hostWords(ofTool(text, shown, c), shown, (t) => t.replace(FLAG, (m, f: string) => {
     const p = paramOf(f, shown, c);
-    return p === undefined ? m : argName(p);
+    return p === undefined ? shellFlag(f, m) : argName(p);
   }));
 }
 
@@ -769,7 +801,7 @@ export function argWords(text: string, c: Command, shown?: Shown): string {
 export const callWords = (text: string, ...c: Command[]): string => callWordsFor(undefined, text, ...c);
 /** The same for a host that is shown some of the tools. */
 export const callWordsFor = (shown: Shown, text: string, ...c: Command[]): string =>
-  hostWords(text, shown, (t) => t.replace(FLAG, (m, f: string) => flagWords(f, m, shown, ...c)));
+  hostWords(ofTool(text, shown, ...c), shown, (t) => t.replace(FLAG, (m, f: string) => flagWords(f, m, shown, ...c)));
 
 /** The bare words of a command with its flags after them, as a description names one: kit verify --last --post. */
 const bareLine = (): RegExp => new RegExp(`(?<![a-z_-]|rightnow )(${toolForms(undefined).filter((f) => f.tool).map((f) => f.words).join("|")})(?= --[a-z])`, "g");
@@ -975,8 +1007,7 @@ function inputSchema(c: Command, o: McpOverride, shown: Shown): Json {
   const order = ordersOrChecks(c);
   const local = previewOnly(c);
   const properties: Record<string, Json> = {};
-  for (const p of toolParams(c)) {
-    if (p.waits || o.unlisted?.includes(p.name)) continue;
+  for (const p of listedParams(c)) {
     const name = argName(p);
     const words = p.name === "ours" ? "" : local ? p.description : o.params?.[p.name] ?? (o.window && p.name === "seconds" ? windowWords(o.window) : p.description);
     const { integer, ...limits } = p.numeric ?? {};

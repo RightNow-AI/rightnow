@@ -4,7 +4,8 @@ import { isMainThread, parentPort, Worker, workerData } from "node:worker_thread
 import { homeFolder } from "../core/files.ts";
 import { hfSeen, hfStart, type HfStart } from "../hf-line.ts";
 import { cacheRoot } from "../kit/uk.ts";
-import { ownRoot, systemHere, WSL_ROAD } from "../own/able.ts";
+import { GB } from "../core/size.ts";
+import { keepOpened, openedNow, ownRoot, systemHere, type Opened } from "../own/able.ts";
 import { hostFree, ownCommand, ownPythonToday, ownRefusesToday } from "../own/road.ts";
 import { allWorking, doctor, doctorReader, doctorVersions, driverNotice, ENGINE_START_MS, gradeOf, LOCAL_COMPUTE, readLibrary, rememberGpuNumbers, runLocal, runNamed, typeOf, type Report, type Run, type VersionRead } from "./doctor.ts";
 import { hfRoots } from "./hf.ts";
@@ -33,9 +34,9 @@ async function localWarnings(machine: Machine, pending: (partial: Machine) => vo
   const command = ownCommand();
   if (!command || !machine.gpu || machine.own_run || machine.own_wall) return;
   // The no-start form checks for a compiler file. Only connect does the build.
-  const refuses = await ownRefusesToday(process.env, machine.gpu);
-  const compiler = refuses.find(r => r.reason === "no_compiler");
-  if (compiler) {
+  // Where a run goes on without a compiler, a missing one refuses nothing. It stays a line of this check.
+  const lacks: { reason: string; says: string }[] = [], refuses = await ownRefusesToday(process.env, machine.gpu, { asks_nobody: true, note: what => { lacks.push(what); } });
+  for (const compiler of [...lacks, ...refuses].filter(r => r.reason === "no_compiler")) {
     const row = { id: "compiler", state: "false" as const, value: "missing", why: compiler.says };
     machine.checks.push({ ...row, result: gradeOf(row, machine.gpus !== null, 0) });
   }
@@ -71,7 +72,7 @@ async function blocking(request: Request, send: (reply: Reply) => void) {
   const run = doctorReader(request.systemOnly ? runLocal : runNamed, request.until, () => send({ timedOut: true }), hardware);
   if (request.look === "model") {
     const model = readModel(request.id, request.roots, request.revision);
-    const windows = WSL_ROAD.open && systemHere().inWindows ? hostFree(process.env) : undefined;
+    const windows = systemHere().inWindows ? hostFree(process.env) : undefined;
     send({ model: { ...model, windows } });
     if (model.library) send({ version: await readLibrary(model.library, run) });
     return;
@@ -91,6 +92,8 @@ async function blocking(request: Request, send: (reply: Reply) => void) {
 
 if (!isMainThread && workerData?.rightnowSetup && parentPort) {
   const send = (reply: Reply) => parentPort!.postMessage(reply);
+  // What RightNow's word opened here was asked by the thread that began this one.
+  keepOpened((workerData.opened as Opened | undefined) ?? {});
   void blocking(workerData.rightnowSetup, send).then(() => send({ done: true }), () => send({ done: false }));
 }
 
@@ -98,7 +101,7 @@ async function isolated(f: Reads, request: Request, receive: (reply: Reply) => v
   let child: Worker | undefined;
   try {
     return await f.get(() => new Promise<boolean>(done => {
-      child = new Worker(new URL(import.meta.url), { workerData: { rightnowSetup: request } });
+      child = new Worker(new URL(import.meta.url), { workerData: { rightnowSetup: request, opened: openedNow() } });
       if (hardware) void hardware.then(system => {
         if (!f.late) child?.postMessage(system);
       }).catch(() => done(false));
@@ -121,7 +124,7 @@ interface Options {
   /** A fixture tree replaces the entire host, including its tools, home, caches and mount points. */
   root?: string; places?: Partial<Places>; run?: Run; space?: Room; budgetMs?: number; report?: Report;
   /** For how long a GPU that stands here may let its driver's tool wait. 0: no second reading. */ patientMs?: number;
-  /** Hears that a second reading begins. */ waits?: () => void;
+  /** Hears that a second reading begins, and whether it waits for Windows. */ waits?: (inWindows: boolean) => void;
   download?: () => Promise<HfStart>; windows?: number | null;
 }
 
@@ -186,10 +189,10 @@ function fallbackCards(machine: Report) {
  * a late answer is never told as no GPU.
  */
 export async function readSetup(o: Options = {}) {
-  const { slow, ...first } = await readOnce(o), patient = o.patientMs ?? (o.root || o.budgetMs ? 0 : PATIENT);
+  const { slow, inWindows, ...first } = await readOnce(o), patient = o.patientMs ?? (o.root || o.budgetMs ? 0 : PATIENT);
   if (!patient || first.machine.gpu || !slow) return first;
-  o.waits?.();
-  const { slow: _, ...second } = await readOnce(o, patient);
+  o.waits?.(inWindows);
+  const { slow: _, inWindows: __, ...second } = await readOnce(o, patient);
   return second;
 }
 async function readOnce(o: Options, patient = 0) {
@@ -207,9 +210,9 @@ async function readOnce(o: Options, patient = 0) {
     if (o.places?.hub) roots[0]!.path = places.hub;
     if (o.kitDir !== undefined) places.kit = kitDestination(o.kitDir, () => true);
     const directory = o.kitDir === undefined ? true : f.get(async () => (await stat(places.kit).catch(() => null))?.isDirectory() ?? false);
-    const linux = os === "linux";
+    const linux = os === "linux", inWindows = fixture ? o.windows !== undefined : linux && !!systemHere().inWindows;
     const table = linux ? f.text("/proc/self/mountinfo").then(mounts) : Promise.resolve([]);
-    const hardware: Promise<SystemDevices> = linux ? systemDevices(f) : Promise.resolve({ observations: [], known: false });
+    const hardware: Promise<SystemDevices> = linux ? systemDevices(f, inWindows) : Promise.resolve({ observations: [], known: false });
     if (linux) view.hardware = hardware;
     const limits = table.then(all => readLimits(f, all, linux));
     let version: string | null | undefined;
@@ -225,11 +228,13 @@ async function readOnce(o: Options, patient = 0) {
       });
       model.resolve(null);
     })();
-    const storage = table.then(all => readVolumes(f, all, places, model.promise, o.space));
     const look = fixture ? f.get(async () => {
       if (o.run) await toolCards(doctorReader(o.run, until, () => { view.timedOut = true; }), os, group => remember(view, structuredClone(group)));
       return o.report;
     }) : doctor(view);
+    // The check of the home disk has asked Windows already. Unread there, no disk of this Linux is told by its own figure alone.
+    const drive = inWindows ? Promise.resolve(look).then(r => { const gb = r?.checks.find(c => c.id === "disk")?.value; return fixture ? o.windows ?? null : typeof gb === "number" ? gb * GB : null; }) : undefined;
+    const storage = table.then(all => readVolumes(f, all, places, model.promise, o.space, drive));
     const [system, { incomplete, ...resources }, disks, snapshot, valid, result] = await Promise.all([hardware, limits, storage, model.promise, directory, look, metadata]);
     if (valid === false) kitDestination(places.kit, () => false);
     let machine: Machine = result ?? o.report ?? unknown(os);
@@ -290,9 +295,10 @@ async function readOnce(o: Options, patient = 0) {
     }
     // A timed-out model worker may never return a snapshot. Keep the approved arguments for the local retry.
     const retry = !setup.readings_complete ? { model: o.model, revision: o.revision, kitDir: o.kitDir } : undefined;
-    // Where even the list of devices broke off or can't be read, nobody knows yet that none stands here.
-    const slow = inventoryTimedOut && (system.observations.length > 0 || cards.length > 0 || !system.known);
-    return { machine, setup, ready, working, retry, slow };
+    // Where even the list of devices broke off or can't be read, nobody knows yet that none stands here. Inside Windows that list names
+    // no GPU, and both its tool and the drive answer through Windows, which takes seconds the first time.
+    const slow = inventoryTimedOut && (inWindows || system.observations.length > 0 || cards.length > 0 || !system.known);
+    return { machine, setup, ready, working, retry, slow, inWindows };
   } finally { f.stop(); view.versions?.files.stop(); }
 }
 

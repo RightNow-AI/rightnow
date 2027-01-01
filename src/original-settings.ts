@@ -21,6 +21,9 @@ const SETTINGS = new RegExp(`^(?=.{3,400}$)${ONE}(?:, ${ONE}){0,15}$`);
 /** Why a setting does not count where no count of answers says it: they broke the rule together, or at the first look already. */
 const WHY = ["together", "too_far"] as const;
 export const CONSIDERED = ["best", "slower", "outside", "no_answer", "not_timed", "left_out"] as const;
+/** The setting did not start on that computer, for no C compiler works there. Only a sender that knows this word counts it in `more`. */
+const BARE = "no_compiler", WORDS = [...CONSIDERED, BARE] as const;
+type Counts = Record<(typeof CONSIDERED)[number], number> & { [BARE]?: number };
 
 /**
  * A setting that made the original faster by `gain_pct` while its answers broke the rule: `outside` of `asked`, or `why`.
@@ -28,7 +31,7 @@ export const CONSIDERED = ["best", "slower", "outside", "no_answer", "not_timed"
  * with this setting is the kit, and it may be under 1.
  */
 export interface SetAside { settings: string; outside?: number; asked?: number; why?: (typeof WHY)[number]; still?: true; gain_pct: number; times_kit?: number }
-export interface Considered { rows: { settings: string; word: (typeof CONSIDERED)[number]; instead?: string }[]; more: Record<(typeof CONSIDERED)[number], number>; says?: string }
+export interface Considered { rows: { settings: string; word: (typeof WORDS)[number]; instead?: string }[]; more: Counts; says?: string }
 /** The final exam's own counts. `aside`: faster, and its answers broke the rule. The opening's tries stand in none of them. */
 export interface SettingsJudged { tried: number; measured: number; aside: number; not_measured: string[]; says?: string }
 
@@ -59,18 +62,18 @@ export function readSetAside(v: unknown, kit: boolean): SetAside[] | null {
 
 /** `aside`: the rows of `set_aside` beside it. One setting never has two words. */
 export function readConsidered(v: unknown, aside: readonly SetAside[] | null | undefined): Considered | null {
-  const o = closed(v, ["rows", "more"]), more = closed(o?.more, CONSIDERED);
-  if (!o || !more || !Array.isArray(o.rows) || o.rows.length > 16 || !CONSIDERED.every(w => whole(more[w], 0, 4096))) return null;
+  const o = closed(v, ["rows", "more"]), more = closed(o?.more, CONSIDERED, [BARE]);
+  if (!o || !more || !Array.isArray(o.rows) || o.rows.length > 16 || !CONSIDERED.every(w => whole(more[w], 0, 4096)) || (Object.hasOwn(more, BARE) && !whole(more[BARE], 0, 4096))) return null;
   const rows: Considered["rows"] = [];
   for (const row of o.rows) {
     const x = closed(row, ["settings", "word"], ["instead"]), other = x !== null && Object.hasOwn(x, "instead");
-    if (!x || !setting(x.settings) || !CONSIDERED.includes(x.word as never) || (other && (x.word !== "left_out" || !setting(x.instead)))) return null;
+    if (!x || !setting(x.settings) || !WORDS.includes(x.word as never) || (other && (x.word !== "left_out" || !setting(x.instead)))) return null;
     if (x.word !== "outside" && aside?.some(a => a.settings === x.settings)) return null;
     rows.push({ settings: x.settings, word: x.word as Considered["rows"][number]["word"], ...(other && { instead: x.instead as string }) });
   }
   if (rows.reduce((n, r) => n + r.settings.length + (r.instead?.length ?? 0), 0) > 4096 || rows.filter(r => r.word === "best").length + (more.best as number) > 1) return null;
   const says = consideredSay(rows, aside);
-  return { rows, more: Object.fromEntries(CONSIDERED.map(w => [w, more[w] as number])) as Considered["more"], ...(says.length > 0 && { says: says.join(" ") }) };
+  return { rows, more: Object.fromEntries(WORDS.filter(w => Object.hasOwn(more, w)).map(w => [w, more[w] as number])) as Counts, ...(says.length > 0 && { says: says.join(" ") }) };
 }
 
 /** `least`: the fewest that this place can say were tried. `whose`: a kit's papers speak of the rule, a run's page of the person's own. */
@@ -116,7 +119,9 @@ export function asideSays(rows: readonly SetAside[], whose: Whose): string[] {
 /** The ones that broke the rule and have no row of their own in `set_aside`, which says it of the others with a figure. Then each one that another stood in for. */
 function consideredSay(rows: Considered["rows"], aside: readonly SetAside[] | null | undefined): string[] {
   const broke = rows.filter(r => r.word === "outside" && !aside?.some(a => a.settings === r.settings)).map(r => `\`${r.settings}\``);
+  const bare = rows.filter(r => r.word === BARE).map(r => `\`${r.settings}\``);
   return [...(broke.length > 0 ? [`Tried too, but the answers lay outside the rule for the answers: ${broke.join(", ")}.`] : []),
+    ...(bare.length > 0 ? [`${bare.join(", ")} could not start there: no C compiler.`] : []),
     ...rows.flatMap(r => r.instead === undefined ? [] : [`Not asked: \`${r.settings}\`, since its shorter form was the slower of two here. We asked \`${r.instead}\` in its place.`])];
 }
 /**

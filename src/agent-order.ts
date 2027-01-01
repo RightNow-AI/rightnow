@@ -19,7 +19,7 @@ import { CliError, SIGNED_OUT, usage } from "./core/errors.ts";
 import { lastStartWords, saysLastStart, withoutLastStart, type LastSaid } from "./core/last-start.ts";
 import { ONCE_PRESSED, signInSay, startPageSay, unseenSay } from "./core/human.ts";
 import { usd } from "./core/money.ts";
-import { awayLine, awayStep, carriesYes, event, fitsAnswer, humanWaitLine, nextLine, nextStep, ownLine, runnable, waitFor, type AgentEvent, unreadSignIn, type Io, type Next, type PlainPage, type Result } from "./core/output.ts";
+import { asTask, awayLine, awayStep, carriesYes, event, fitsAnswer, humanWaitLine, nextLine, nextStep, ownLine, runnable, waitFor, type AgentEvent, unreadSignIn, type Io, type Next, type PlainPage, type Result } from "./core/output.ts";
 import { LENT_GET } from "./core/packages.ts";
 import { checkedWorkspaceId, expectedWorkspace, pinOf, selectedRunModel, SLUG } from "./core/read-workspace.ts";
 import { typedKind } from "./gpu-spelling.ts";
@@ -29,7 +29,7 @@ import { hubName, hubNameLine, sameModel } from "./model-check.ts";
 import { modelsCommand } from "./models/road.ts";
 import { RECORD_PAIR } from "./one-face.ts";
 import { candidateWords, fitWords, GPU_KIND, type CandidateAnswer } from "./one-job.ts";
-import { placeSwitches, typedSpot, unplaced } from "./place.ts";
+import { placeSwitches, rootFirst, typedSpot, unplaced } from "./place.ts";
 import { hereLine, RENT_GPU } from "./own/able.ts";
 import { foldersOpen, ownCommand } from "./own/road.ts";
 import { asPerson, type inProcess } from "./person-order.ts";
@@ -39,7 +39,7 @@ import { CARD_DIFFERENCE, checkLine, ESTIMATE_TEXT, holdsBoard, JSON_BROWSER_WAI
 import { newStartAttempt, PAGE_OPENED, validStartAttempt } from "./start-return.ts";
 
 // Opt in by name. No future option on check, connect or optimize becomes an input here.
-const SETTINGS = ["gpu", "count", "revision", "converted-copy-of", "target-ms", "at-load", "usual-load", "answers", "focus", "sizes",
+const SETTINGS = ["gpu", "count", "revision", "converted-copy-of", "target-ms", "at-load", "usual-load", "brief", "answers", "focus", "sizes",
   "preference", "half-precision", "shared-card", "personal", "own", "ours", "between", "workspace", "workspace-id"];
 /**
  * Everything that preparing may ask RightNow for, in every option and every state: who is signed in and the sign-in itself, the
@@ -79,8 +79,8 @@ export function prepareCommand(check: Command, run: ReturnType<typeof inProcess>
 /** A person sees the question and its exact command, never the agent's JSON instructions.
  * The terminal already prints the browser link, code and follow-up for a human action. */
 function inTerminal(result: Result, io: Io): Result {
-  const { state, reason, warns, card, say, question, resume } = result.data as {
-    state?: string; reason?: string; warns?: string; card?: string; say?: string; question?: string; resume?: Next;
+  const { state, reason, warns, card, say, question, resume, missing, if_no } = result.data as {
+    state?: string; reason?: string; warns?: string; card?: string; say?: string; question?: string; resume?: Next; missing?: object; if_no?: Next;
   };
   if (result.human) return result.text !== undefined ? result : { ...result, text: state === "ready" ? result.human.say : "" };
   // A recording can be reviewed in a second shell. Do not shorten its workspace ID away.
@@ -89,13 +89,15 @@ function inTerminal(result: Result, io: Io): Result {
   if ((!text && !question) || (result.text !== undefined && state !== "record" && state !== "stopped")) return result;
   const next = result.next?.[0], yes = result.ifYes ?? (state === "record" && next?.argv[1] === "models" ? next : undefined), record = (result.data as Check).record;
   const lines = [warns, card, state === "waiting" ? text?.replace("Use next to keep watching.", "Run the command below to keep watching.") : text, question];
-  if (yes && runnable(yes)) {
+  // What is missing here is installed first, and a run goes on without it too: each answer has its own line.
+  if (yes && missing && if_no) lines.push("Once it is installed, run:", line(yes), "To go on without it, run:", line(if_no));
+  else if (yes && runnable(yes)) {
     const connect = yes.argv[1] === "connect" && resume;
     lines.push(connect && state === "lend" ? "Only if you agree to connect these GPUs, run:" : "Only if you agree, run:", line(yes));
     if (yes.argv[1] === "models") lines.push(modelsCommand()!.RECORD_HERE,
       "This checks availability online and writes a Python recorder here. It sends no model name or recording.",
       "For your own Python program, use --program theirs. For an example, use --program example instead.");
-    if (resume && !resume.run_on && runnable(resume)) lines.push(connect
+    if (resume && !resume.run_on && runnable(resume) && line(resume) !== line(yes)) lines.push(connect
       ? "When the computer is getting ready or shows a code, continue in another terminal on this computer. If the first command is still running, keep it open."
       : "Then continue with:", line(resume));
   } else if (state === "record" && resume?.argv[1] === "check" && resume.arguments["dry-run"] && runnable(resume)) {
@@ -119,7 +121,7 @@ type Preview = {
   link_says?: string;
   for_start_page?: { answers?: string; usual_load?: number; between?: string };
 };
-type Check = Partial<CheckData> & { requested_revision?: string; candidates?: CandidateAnswer[]; gpu_says?: string; this_computer?: { says: string }; review_required?: boolean; start_unconfirmed?: boolean };
+type Check = Partial<CheckData> & { requested_revision?: string; candidates?: CandidateAnswer[]; gpu_says?: string; this_computer?: { reason: string; says: string }; review_required?: boolean; start_unconfirmed?: boolean };
 const forPerson = (c?: Check) => typeof c?.says?.fact === "string" ? { says: c.says, ...(c.record && { record: c.record }), ...(c.also && { also: c.also }), ...(c.also_left_out && { also_left_out: c.also_left_out }) } : {};
 
 /**
@@ -173,9 +175,11 @@ function stopped(reason: string, say: string, r?: Result): Result {
 const AFTER_LEND = "Show the person data.card and data.say, where given, then data.question whole, word for word, and end your turn. Never answer for them. Only with their yes run data.if_yes.argv on the GPU computer. " +
   "With no shell there, give them that command and wait for them to confirm its status. Keep a running call open. Show any new question and wait for its own yes. Use data.resume at getting_ready or offered, even before a code appears.";
 /** The program that lends this computer still gets ready, so the same line looks again. Or it ended with an answer of its own: a question of it is shown like the one before the lend. */
-function lendComes(r: Result, line: Next): Result {
-  const { state, says = "", card, question, until_utc, reason, next_step } = r.data as { state?: string; says?: string; card?: string; question?: string; until_utc?: string; reason?: string; next_step?: string };
+function lendComes(r: Result, line: Next, again: Lines["again"]): Result {
+  const { state, says = "", card, question, until_utc, reason, next_step, missing, agreed } = r.data as { state?: string; says?: string; card?: string; question?: string; until_utc?: string; reason?: string; next_step?: string; missing?: object; agreed?: string };
   const say = says.replace(/\r?\n+/g, " ");
+  // A run goes on without what is missing, so this question has a line for each answer, and both are lines of this command.
+  if (missing && question && agreed) return { command: "prepare", data: { state: "ask", ask: question, question, say, missing, if_no: asTask(again(agreed)), resume: again(), next_step }, ifYes: again() };
   if (state === "getting_ready") return { command: "prepare", data: { state, say }, next: [line] };
   if (question && r.ifYes) return { command: "prepare", data: { state: card ? "lend" : "ask", ...(card && { card }), question, say, until_utc, resume: line, next_step: AFTER_LEND }, ifYes: r.ifYes };
   const detail = say || r.text || "This computer is not offered.";
@@ -357,7 +361,8 @@ async function watchPage(book: Book, io: Io, run: Run, lines: Lines, progress = 
   if (lines.whose && typeof progress.run?.id === "string") ORDERED_FOR.set(progress.run.id, lines.whose);
   // The local deadline ends the wait, not a run started just before it. Read that same registered page once more.
   const left = !progress.run && progress.until !== undefined ? (progress.until - Date.now()) / 1000 : Infinity;
-  const cap = left <= 0 ? GLANCE_S : left;
+  // Without the lend this wait could be in vain. One short read instead, and a second look behind it: a program that hands its work on is away for a moment.
+  const over = lendOver(progress), cap = left <= 0 || over ? GLANCE_S : left;
   const result = await run(line.argv.slice(1, -1), cap < (io.waitCapS ?? Infinity) ? { ...io, waitCapS: cap } : io);
   const data = result.data as { start_state?: string; start_unconfirmed?: boolean; last_check?: string; started?: boolean; id?: string; settled?: boolean; waiting_for?: string; last_press?: string; opened_at?: string };
   const follow = result.next?.find(n => n.argv[1] === "run" && n.arguments.wait && n.arguments.until === "done");
@@ -377,6 +382,9 @@ async function watchPage(book: Book, io: Io, run: Run, lines: Lines, progress = 
   else if (pending && data.opened_at && progress.ready) progress.ready = withOpening(progress.ready, data.opened_at);
   if (data.settled) progress.over = true;
   book.save(progress);
+  if (over && pending && !data.waiting_for && !data.last_press && !result.human && lendOver(progress)) {
+    return { ...result, command: "prepare", data: { ...data, say: LEND_OVER, next_step: LEND_OVER }, text: LEND_OVER, exit: undefined, exitMeans: undefined, next: [lines.again()] };
+  }
   const waiting = pending || (follow && progress.run === follow.arguments), long = Date.now() - (book.since() ?? 0) > HAND_OVER_MS;
   return { ...result, command: "prepare",
     // The wait goes on and nothing failed. A coding agent shows any other exit of a background task as a failure.
@@ -385,6 +393,14 @@ async function watchPage(book: Book, io: Io, run: Run, lines: Lines, progress = 
     ...(waiting && !result.human && { next: [long && follow ? follow : lines.watch] }) };
 }
 
+const LEND_OVER = "This computer is no longer lent, and Start was not pressed. Repeat the same prepare command without --watch: it asks before this computer is lent again.";
+/** The offer that a page without any press was opened for is gone from this computer. A run, or what cannot be read here, is no end of it. */
+function lendOver(progress: Progress): boolean {
+  const own = progress.ready && progress.code && !progress.plain && !progress.run ? ownCommand() : undefined;
+  if (!own) return false;
+  const lent = own.lentHere(process.env);
+  return !lent || (lent.what === "offer" && !lent.works);
+}
 const LEND_GONE = "This computer is no longer lent. First check the original workspace for a run. If one started, follow its run ID. Only if none started, repeat the same prepare command without --watch to ask again.";
 const OTHER_PAGE = "This computer's offer or run may belong to another page. Keep waiting on the original Start page for the result.";
 /** How often a wait looks at this computer's own files for the run that began on it. */
@@ -597,6 +613,10 @@ async function prepareCall(p: Parsed, io: Io, run: Run, model: string, watch: bo
   if (watch || ((kept?.wait || kept?.run) && !kept.ready && !kept.over)) return watchPage(book, Object.assign(inner, { onEvent: (e: AgentEvent) => event(io, e) }), run, lines);
   if (theirs(p)) {
     validatePreparation(copyParsed(p, { flags: new Map(settings(asPerson(p))) }));
+    // Said before a sign-in and before RightNow hears of the model.
+    if (!kept && str(p, "gpu") === "here") await ownCommand()?.askOpens(process.env, signal);
+    const root = !kept && str(p, "gpu") === "here" ? await rootFirst(undefined, undefined, signal) : undefined;
+    if (root) return stopped(root.reason, root.says.join(" "), { command: "prepare", data: { resume: lines.again() } });
     if (!kept) {
       if (io.json) event(io, { event: "progress", say: LOOKS_HERE });
       else io.err(LOOKS_HERE);
@@ -667,10 +687,12 @@ type PrepareIo = Io & { signed?: ReturnType<typeof signInDay> };
 
 async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope: string, book: Book, lines: Lines,
   askCopy: (copy: ConvertedCopy, workspace: Workspace | null) => Promise<Result>): Promise<Result | typeof ANEW> {
-  const pin = pinOf(p), pinned = expectedWorkspace(p), agreed = str(p, "agreed"), again = lines.again;
+  const pin = pinOf(p), pinned = expectedWorkspace(p), given = str(p, "agreed"), again = lines.again;
   const check = settings(asPerson(p));
   const here = theirs(p);
   const own = here ? ownCommand() : null;
+  // A no to the compiler goes on as if nothing had been asked. It is no answer to a question of this command.
+  const agreed = given !== undefined && own?.goesWithoutCompiler(process.env, given) ? undefined : given;
   const step = (n: Next) => { io.signal?.throwIfAborted(); return run(n.argv.slice(1, -1), io); };
   let progress = book.read();
   if (progress?.over) return ANEW;
@@ -682,7 +704,7 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
   if (checkSaved && !firstLook) await current();
   // The yes to the lend was brought a moment ago, and the program that it started gets ready. Its code comes with its offer.
   const comes = await own?.offerComes(process.env, io.signal, Math.min(60, (io.waitCapS ?? 120) / 2) * 1000);
-  if (comes) return lendComes(comes, again(agreed));
+  if (comes) return lendComes(comes, again(agreed), again);
   let lookedHere = false, container = false;
   const preflight = async (): Promise<Result | undefined> => {
     lookedHere = true;
@@ -692,7 +714,7 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
       return away ? onAnotherComputer(stop, lines.there) : stop;
     };
     const warning = machine.checks?.find(c => c.id === "compiler" && c.result === "warn");
-    // Doctor leaves out own_wall when a compiler is missing. No trial is needed to tell the person about a container.
+    // Doctor leaves out own_wall where something refuses this computer. No trial is needed to tell the person about a container.
     container = !!own && (machine.own_wall === own.IN_CONTAINER || (!!warning && own.wallWarning() === own.IN_CONTAINER));
     const wall = container && own?.IN_CONTAINER;
     const standsHere = gpuStandsHere(machine);
@@ -702,26 +724,26 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
       return ["No GPU was read on this computer.", why && why.replace(/^No GPU was read on this computer\.\s*/, ""),
         "Run the same line on the computer that has it.", RENT_GPU].filter(Boolean).join(" ");
     };
+    // Doctor asks nobody. Where RightNow's own word is no to root here, what the person could mend would open nothing.
+    const word = own && (machine.own_run || !machine.gpu) ? await own.wordShut(process.env, io.signal) : null, contained = word?.reason === "container_not_open";
+    if (word && word.reason !== "word_unread" && (machine.gpu || contained)) return elsewhere(word.reason, word.says.join(" "), contained);
     // A local refusal applies before the workspace lookup, even if doctor grades it as a warning.
     if (machine.own_run) {
       // On a system or a processor that takes no run a GPU would change nothing, and its own line names the right computer.
       const nowhere = ["system_not_open", "wsl_not_open", "processor_not_open"].includes(machine.own_run.reason);
       const seen = machine.gpu_driver?.state === "no_tool" && machine.gpu && !machine.gpu.mixed && `Read on this computer: ${machine.gpu.count}x ${machine.gpu.name}.`;
       const says = [seen, machine.gpu === null && !nowhere && noGpu(), wall,
-        machine.own_run.says.replaceAll(hereLine(), awayLine(lines.there)),
-        warning && !machine.own_run.says.includes(warning.why) && warning.why].filter(Boolean).join(" ");
+        machine.own_run.says.replaceAll(hereLine(), awayLine(lines.there))].filter(Boolean).join(" ");
       return elsewhere(machine.own_run.reason, says, nowhere || machine.own_run.reason === "gpu_not_open" || (machine.gpu === null && p.flags.get("gpu") !== "here") ||
         machine.own_run.reason.startsWith("container_") || (machine.own_run.reason === "kernel_too_old" && container));
     }
     if (checkSaved && firstLook) await current();
     // Another type is no way on here: such a run is on their own GPU.
     if (!machine.gpu) {
-      const other = await own?.refusesHere(process.env, null, { missingGpu: true, starts: "system" }) ?? [];
-      return elsewhere("no_gpu", [noGpu(), wall, ...other.map(r => r.says),
-        warning && !other.some(r => r.reason === "no_compiler") && warning.why].filter(Boolean).join(" "),
+      const other = word ? [] : await own?.refusesHere(process.env, null, { missingGpu: true, starts: "system" }) ?? [];
+      return elsewhere("no_gpu", [noGpu(), wall, ...other.map(r => r.says)].filter(Boolean).join(" "),
         !standsHere && (p.flags.get("gpu") !== "here" || machine.gpu_driver?.state !== "no_access"));
     }
-    if (warning) return stopped("no_compiler", [wall, warning.why].filter(Boolean).join(" "), { command: "prepare", data: { resume: again(agreed) } });
     if (!own) return stopped("not_open", "This installation cannot lend a GPU. Use the released CLI on the computer with your GPUs.");
     requireVisibleCount(p, machine.gpu.count);
     await own.publicCard(machine.gpu, process.env, io.signal);
@@ -736,10 +758,10 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
         : own.connectHere(parse(["connect"]), local, { ...own.apartHere(), prepare: "look", person: false, one_window: true });
       const result = await look.catch(backToPrepare(again(agreed)));
       if (result.command === "prepare" && (result.data as { resume?: Next }).resume) return result;
-      if (!(result.data as { looked?: boolean }).looked) return lendComes(result, again(agreed));
+      if (!(result.data as { looked?: boolean }).looked) return lendComes(result, again(agreed), again);
     }
   };
-  // A question from an older CLI may have allowed a missing compiler. Recheck it before using its answer.
+  // An answer from an older CLI says nothing of this computer as it is now. It is looked at again before that answer is used.
   if (firstLook) {
     const stop = await preflight();
     if (stop) return stop;
@@ -978,7 +1000,7 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
     const waiting = pendingWatch(checked);
     if (waiting) return waiting;
     const c = checked.data as Check;
-    if (c.this_computer && here) return stopped("this_computer", c.this_computer.says, { command: "prepare", data: { resume: againStep() } });
+    if (c.this_computer && here) return stopped(c.this_computer.reason, c.this_computer.says, { command: "prepare", data: { resume: againStep() } });
     if (c.resume && !c.startable && !named.recordFirst && !checked.human) return no({ ...checked, data: { ...c, resume: againStep() } });
     const start = (checked.ifYes ? [checked.ifYes] : checked.next)?.find(n => n.tool === "rightnow_optimize" && n.arguments["start-only"] === true && n.arguments["workspace-id"] === w!.id);
     if (checked.human?.action === "start_run" && checked.next?.some(n => n.arguments["start-attempt"])) {
@@ -1016,9 +1038,9 @@ async function prepare(p: Parsed, io: PrepareIo, run: Run, model: string, scope:
       const resume = state.wait || page ? again() : againStep();
       const lend = await own.prepareHere(io, repo, { workspace: w.id, count, gpus: state.gpus, between: d.for_start_page?.between, revision: d.body.hf_revision }).catch(backToPrepare(resume));
       if (lend.command === "prepare" && (lend.data as { resume?: Next }).resume) return lend;
-      const q = lend.data as { question?: string; card?: string; says?: string; until_utc?: string };
+      const q = lend.data as { question?: string; card?: string; says?: string; until_utc?: string; missing?: object };
       const next = lend.ifYes ?? lend.next?.[0];
-      if (!q.question || next?.argv[1] !== "connect" || !next.arguments.agreed) return lendComes(lend, resume);
+      if (q.missing || !q.question || next?.argv[1] !== "connect" || !next.arguments.agreed) return lendComes(lend, resume, again);
       if (q.card) {
         state.shownGpus = typeof next.arguments.gpus === "string" ? next.arguments.gpus : undefined;
         save();

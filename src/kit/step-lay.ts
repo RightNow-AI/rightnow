@@ -54,10 +54,11 @@ function sameFile(path: string, was: string | undefined): boolean {
     return now.isFile() && identity(now) === was;
   } catch { return false; }
 }
-/** Compare the open file with its path again after the last file has been read. */
-export function confirmFiles(files: ReadonlyMap<string, string>): void {
+/** Compare the open file with its path again after the last file has been read. `theirs`: a kit for a person's own program, so these are the files of its copy. */
+export function confirmFiles(files: ReadonlyMap<string, string>, theirs?: string): void {
   for (const [path, was] of files) {
-    if (!sameFile(path, was)) throw new CliError("model_revision_differs", "A file of the model changed while it was being checked.", "usage", "Keep the folder unchanged and run the check again.");
+    if (!sameFile(path, was)) throw theirs === undefined ? new CliError("model_revision_differs", "A file of the model changed while it was being checked.", "usage", "Keep the folder unchanged and run the check again.")
+      : new CliError("model_revision_differs", "A file of your program changed while it was being checked.", "usage", "Leave the copy of your program as it is and run the check again.");
   }
 }
 /** Under the home lock, reuse the earlier comparison only while the file still has that identity. */

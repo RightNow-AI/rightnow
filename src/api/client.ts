@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { arch, networkInterfaces, platform } from "node:os";
+import { sentGone } from "../brief/sent.ts";
 import { checkedError, readChecks } from "../checked.ts";
 import { ERRORS, notBuilt, ORDER_SETTINGS_HINT, SIGN_IN_HINT, START_CLOSED, type ErrorCode } from "../core/codes.ts";
 import { blockedHere, CliError, OPTIMIZATIONS_PAGE, runPage, UnreadReply, writeLast } from "../core/errors.ts";
@@ -21,7 +22,7 @@ import { separateKitSale } from "../kit/delivery.ts";
 import { MAKE_COPY, takesCopy } from "../converted-copy.ts";
 import { PAY_PLACE, payFirst, payHow, payStep, readPayWays, type PayWays } from "../pay-ways.ts";
 import { GATED, licenceSay, readLicence, readSignature, SIGNATURE_WORDS } from "../signature.ts";
-import { asNamed, COMPARE_MODEL, exactFact, exactStep, MISSING_MODEL, MODEL_STEP, whyExact } from "../why-exact.ts";
+import { asNamed, COMPARE_MODEL, exactFact, exactStep, MISSING_MODEL, modelStep, orPrivate, whyExact } from "../why-exact.ts";
 import { isFileCause } from "../packed-copy.ts";
 import { upgradeLine, type UpgradeLine } from "../leave-tool.ts";
 import { newerThan } from "../newer.ts";
@@ -493,7 +494,7 @@ function modelNotRun(why: unknown): string | null {
     return "The cause was not confirmed. Review the original settings before checking a change.";
   }
   if (why === "gated_model") return GATED.refused;
-  if (why === "private_model") return MODEL_STEP;
+  if (why === "private_model") return modelStep();
   return null;
 }
 
@@ -1034,6 +1035,7 @@ function refusal(status: number, body: unknown, path: string, method: string, re
     return gpuCountNotRun(data?.counts, request, data?.instead);
   }
   // A fact about the card. Its own words stand alone: no sign-in, no other spelling and no later hour changes it.
+  if (status === 409 && raw === "brief_gone" && method === "POST" && path === "/check") return sentGone();
   if (status === 409 && raw === "card_not_built" && method === "POST") {
     const no = notBuilt((e as { data?: { why?: unknown } } | undefined)?.data?.why);
     return new CliError("card_not_built", no.says, ERRORS.card_not_built.exit, no.hint, no.why === undefined ? {} : { data: { why: no.why } });
@@ -1157,14 +1159,14 @@ function refusal(status: number, body: unknown, path: string, method: string, re
   }
   if (method === "POST" && (path === "/look" || path === "/check") && (status === 404 || status === 422) &&
       (raw === "private_or_missing" || raw === "model_not_found" || raw === "private_model" || (status === 404 && raw === "model_unreadable")))
-    return new CliError("model_unreadable", MISSING_MODEL, "refused", COMPARE_MODEL, { retry: false });
+    return new CliError("model_unreadable", MISSING_MODEL, "refused", orPrivate(COMPARE_MODEL), { retry: false });
   // Both order endpoints use 422 for a model that Hugging Face did not give. Without RightNow's exact word the cause is
   // not known: a revision is named only where one was asked for.
   if (method === "POST" && (path === "/look" || path === "/check" || path === "/optimizations") && status === 422 && raw === "model_unreadable") {
     const pinned = typeof (request as { hf_revision?: unknown } | undefined)?.hf_revision === "string";
     const exact = whyExact((e as { data?: { why_exact?: unknown } } | undefined)?.data?.why_exact);
     const fact = exact ? exactFact(exact) : pinned ? "Hugging Face gave no model for this name and revision." : MISSING_MODEL;
-    const step = exact ? exactStep(exact) : pinned ? "Check both on its Hugging Face page. The answer does not say which of the two is wrong." : COMPARE_MODEL;
+    const step = exact ? exactStep(exact) : orPrivate(pinned ? "Check both on its Hugging Face page. The answer does not say which of the two is wrong." : COMPARE_MODEL);
     return Object.assign(new CliError("model_unreadable", fact, "refused",
       `Nothing was asked or charged. Show the person this: ${step} Do not submit again or change the ${pinned ? "revision" : "model"} automatically.`,
       exact ? { data: { why_exact: exact } } : {}), { person: step });
@@ -1404,6 +1406,15 @@ export function neverSent(cause: NetCause, e: unknown, method: string): boolean 
     ((closedOff() || method === "GET") && ["EACCES", "EPERM"].includes(code)) ||
     (method === "GET" && ["ENETDOWN", "ENETUNREACH", "EHOSTUNREACH"].includes(code)));
 }
+
+/**
+ * The addresses that heard this process, or may have. The runtime keeps the connection of an answer and uses it again: a request can
+ * leave on it, and where it breaks, the runtime opens a new one by itself. So "no connection could be opened" is no proof there any more.
+ * Nor is it behind a change that may have arrived: the next try of the same one speaks for both.
+ */
+const heardBefore = new Set<string>();
+/** Said of a change where no connection was ever opened to that address. */
+const NOTHING_SENT = "Nothing was sent.";
 
 /** The look at this network, as a person types it: the first thing under "RightNow is not reached". */
 const LOOK = "Run: rightnow doctor --network";
@@ -1652,12 +1663,13 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
   // reached RightNow says so (lostAnswer), with cause answer_lost once its answer began (`begun`). A call its caller
   // stopped tries no more and names no cause. `last` is the words once no try is left, when the cause has its own (a
   // large answer that stopped arriving).
-  const notReached = async (cause: NetCause, begun: boolean, last?: CliError): Promise<Answer<T>> => {
+  // `unsent`: no connection was ever opened, so a change is told as not sent.
+  const notReached = async (cause: NetCause, begun: boolean, last?: CliError, unsent = false): Promise<Answer<T>> => {
     clearTimeout(deadline);
     if (signal?.aborted) throw unreachable();
     const tries = (cause === "offline" && closedOff()) || cause === "tls" || cause === "redirect" ? 0 : cause === "timeout" ? 1 : 2;
     if (c.method === "GET" && c.retry !== false && attempt < tries && room(1500 * 2 ** attempt)) return again();
-    if (c.method !== "GET" && (begun || cause === "timeout" || cause === "reset")) {
+    if (c.method !== "GET" && !unsent && (begun || cause === "timeout" || cause === "reset")) {
       const why = begun ? "answer_lost" : cause;
       throw mark(change ? uncertainChange(c.path, null, why) : lostAnswer(c, why, waited()), "maybe");
     }
@@ -1665,6 +1677,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     const problem = !begun && cause !== "offline" && networkProblem(new URL(base));
     if (problem) Object.assign(failure, { title: undefined, person: problem,
       hint: `Stop and tell the person. ${problem} Never change these settings yourself.` });
+    if (c.method !== "GET" && unsent) Object.assign(failure, { hint: `${NOTHING_SENT} ${failure.hint}`, person: `${NOTHING_SENT} ${(failure as { person?: string }).person ?? failure.hint}` });
     throw failure;
   };
   let res: Response;
@@ -1684,8 +1697,11 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     res = await fetch(base + c.path, { method: c.method, headers, body, redirect: "error", signal: signal ? AbortSignal.any([timeout, signal]) : timeout, verbose: false });
   } catch (e) {
     const cause = causeOf(e, timeout);
-    return notReached(neverSent(cause, e, c.method) && noNetwork(base) ? "offline" : cause, false);
+    const none = neverSent(cause, e, c.method);
+    if (!none && c.method !== "GET") heardBefore.add(base);
+    return notReached(none && noNetwork(base) ? "offline" : cause, false, undefined, none && !heardBefore.has(base));
   }
+  heardBefore.add(base);
   // The wait asked for: a whole number of seconds the CLI parsed and bounded itself, never the server's text.
   const asked = retryAfterS(res.headers.get("Retry-After"), watch ? Number.MAX_SAFE_INTEGER : RETRY_MOST_S);
   c.received?.(res.status, asked);

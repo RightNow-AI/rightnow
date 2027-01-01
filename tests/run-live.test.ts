@@ -178,7 +178,7 @@ describe("runLiveLines", () => {
     };
     for (const now of LIVE_NOW) {
       expect(liveNow(live({ now })), now).toBe(said[now]!);
-      expect(runLiveLines(live({ now }))[0], now).toBe(`  now            ${said[now]}`);
+      expect(runLiveLines(live({ now }), { now: Date.parse("2026-12-15T12:31:00Z") })[0], now).toBe(`  now            ${said[now]}`);
     }
     // No word of its own: the stage's phrase.
     for (const [stage, phrase] of [["queued", "Getting a GPU ready"], ["measuring_stock", "Measuring the original"], ["serving_setup", "Optimizing"], ["confirming", "Repeating the result"], ["packaging", "Finishing"]] as const) {
@@ -264,6 +264,18 @@ describe("runLiveLines", () => {
     expect(ours).toContain("returned | USD 175.50 (our fault)");
     expect(ours).toContain("This run stopped on our side.");
     expect(ours).toContain("The whole amount is back on your balance.");
+    // What an older amount took of a return is not on the balance. The row stays what was returned, and the sentence says the rest.
+    const took = (more: object, money: object) => flat(runLiveLines(live({ phase: "ended", stage: "done", now: null, ...more, money: { ...SETTLED, balance_withheld_cents: 2000, ...money } })));
+    const REST = "USD 20.00 of the return settled an older amount that was open.", free = { charged_cents: 0, returned_cents: 17550 };
+    const good = took({ result: "gain_confirmed", best: { ...RUNNING.best, confirmed: true } }, {});
+    expect(good).toContain("returned | USD 55.50 (unused)");
+    expect(good).toContain(`USD 35.50 is back on your balance. ${REST}`);
+    expect(took({ result: "ended_ours" }, { ...free, return_reason: "our_fault" })).toContain(`USD 155.50 is back on your balance. ${REST}`);
+    const could = took({ result: "could_not_run" }, free).join("\n");
+    expect(could).toContain(`USD 155.50 is back on your balance. ${REST}`);
+    expect(could).not.toMatch(/whole amount|Everything you paid/);
+    // It belongs to a return that is there. Without one nothing is said of it.
+    expect(live({ money: { ...SETTLED, charged_cents: null, returned_cents: null, return_reason: null, balance_withheld_cents: 2000 } }).money).not.toHaveProperty("balance_withheld_cents");
     // No money in the view (the account's owner alone reads it): no money line at all.
     expect(runLiveLines(live({ money: null })).join("\n")).not.toMatch(/(?:\$|USD)|at most|charged|returned/);
   });

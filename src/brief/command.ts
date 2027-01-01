@@ -17,6 +17,7 @@ import { upstreamBase } from "../trace/record.ts";
 import { beforeOurs, forgetBefore, noteBefore } from "./asked.ts";
 import { briefSha, briefText, check, complete, FORM, handed, LOCAL_BYTES, localBrief, localText, lookFor, modelSha, newBrief, put, readBrief, saidLoad, sayOf, valueOf, type Brief, type Fact, type LocalBrief } from "./form.ts";
 import { flagsOf, propose, type Evidence } from "./order.ts";
+import { SENDING_OPEN, sentText } from "./sent.ts";
 import { readsStartLines } from "./server.ts";
 
 /**
@@ -25,11 +26,7 @@ import { readsStartLines } from "./server.ts";
  * its result stands beside their numbers. Every fact, its bounds and its question are the form's (brief.json), never this file's.
  */
 
-/**
- * Whether these numbers may be sent. Closed: `check` and the Start link do not carry the reference that a sent file gets, so
- * no run would use it. While it is closed nobody is asked about sending, and --send says so before anything else happens.
- */
-export const SENDING_OPEN: boolean = false;
+export { SENDING_OPEN };
 const NOT_YET = "RightNow does not take the whole file";
 
 /** What a server says of itself. Null: it was looked for and not found. */
@@ -149,7 +146,8 @@ export function briefRows(brief: Brief): [string, string][] {
 const inMinutes = (m: number): string => `${m} minute${m === 1 ? "" : "s"}`;
 interface Workspace { id: string; slug: string | null }
 const nameOf = (w: Workspace): string => w.slug === null ? w.id : `${w.slug} (${w.id})`;
-const SEND_ASK = (file: string, to: Workspace): string => `May I send RightNow these numbers about your server, into the workspace ${nameOf(to)}? I would send exactly the file ${file}, as you just read it: numbers and words from a fixed list. No prompt, no answer, no address and no name is in it. Your run then measures at your load, and its result shows your server beside it. RightNow deletes the file within 24 hours if no run starts with it, and otherwise 28 days after that run has ended. The load and the lengths that your run was measured with stay with the order.`;
+/** The question holds every number itself, so whoever says yes to it has them all in front of them. */
+const SEND_ASK = (file: string, to: Workspace, shown: readonly [string, string][]): string => `May I send RightNow these numbers about your server, into the workspace ${nameOf(to)}?\n${shown.map(([name, says]) => `  ${name}: ${says}`).join("\n")}\nThat is all of it. I would send exactly the file ${file}, as you just read it: numbers and words from a fixed list. No prompt, no answer, no address and no name is in it, and nothing in it is named after your computer, your files or the people who use your server. If one number changes, I ask you again. Your run then measures at your load, and its result shows your server beside it. RightNow deletes the file within 24 hours if no run starts with it, and otherwise 28 days after that run has ended. The load and the lengths that your run was measured with stay with the order.`;
 
 function lookQuestion(url: string | undefined, bench: { most: number; minutes: number } | null, lines: boolean, open: boolean): string {
   return `May I look at ${url === undefined ? "how your model is served today" : `the server that runs your model today, at ${url},`} and write its numbers into a file on this computer? I read which engine it is, how many requests are open at once, and how long prompts and answers are. I read no prompt and no answer. ` +
@@ -181,10 +179,16 @@ export function seenWords(seen: Seen | null): string | null {
 const openFacts = (brief: Brief) => complete(brief)[1].filter(a => !BY_PROGRAM.has(a.fact)).map(a => FORM.facts.find(f => f.fact === a.fact)!)
   .map(f => ({ fact: f.fact, asks: f.asks, ...(f.hint && { hint: f.hint }), find: lookFor(f) }));
 
-async function write(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise<Result> {
+/** The model and the GPUs that the person named, for the line of the check. Nothing is read or sent for them here. */
+function setupOf(p: Parsed): { model?: string; gpu?: string; count?: number } {
   const model = str(p, "model"), gpu = str(p, "gpu"), count = num(p, "count", 1, MAX_GPUS);
   if (model !== undefined && (model.length > 193 || !isModelId(model))) throw usage("--model takes the model's repository as ORG/NAME.");
   if (gpu !== undefined && !GPU_KIND.test(gpu) || count !== undefined && (!gpu || !Number.isInteger(count))) throw usage("For the preview, give --gpu KIND and a whole --count N.");
+  return { model, gpu, count };
+}
+
+async function write(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise<Result> {
+  const { model, gpu, count } = setupOf(p);
   const at = str(p, "url"), url = at === undefined ? undefined : upstreamBase(at, "--url").replace(/\/v1\/?$/u, ""), told = toldOf(str(p, "say") ?? ""), bench = bool(p, "bench"), most = num(p, "most-open", 1, 1024), minutes = num(p, "minutes", 1, MINUTES) ?? MINUTES;
   const id = expectedWorkspace(p), slug = pinOf(p), to: Workspace | null = id === undefined ? null : { id, slug };
   if (slug !== null && id === undefined) throw usage("--workspace goes with --workspace-id.", "Both stand in rightnow whoami --json. Nothing was read.");
@@ -290,16 +294,16 @@ async function write(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise
   const unknown = ["traffic.prompt", "traffic.answer"].every(f => valueOf(brief, f).value === null);
   const shown = briefRows(brief), from = [lengthsRead ? seenWords(seen) : null, ours?.repeats ? REPEATS(ours.up_s !== null) : ours && (lengthsRead || unknown) ? OURS(lengthsRead) : null, ...few].filter(Boolean).join(" ") || null;
   const notes = [...words, ...made.says, ...check(made.brief).map(sayOf)], not_measured = missed.sort((a, b) => a.open - b.open);
-  const ask = sending && to ? SEND_ASK(file, to) : null, send = ask ? nextStep(["brief"], null, { send: file, sha256, workspace: slug ?? undefined, "workspace-id": id }) : sending ? nextStep(["whoami"], null) : null;
+  const ask = sending && to ? SEND_ASK(file, to, shown) : null, send = ask ? nextStep(["brief"], null, { send: file, sha256, model, gpu, count, workspace: slug ?? undefined, "workspace-id": id }) : sending ? nextStep(["whoami"], null) : null;
   const fill = "First try to answer data.open from the project, and ask the person for what is left. Add it with --say and the same --out: what stands in the file stays, so nothing has to be said or measured twice. Then show the person every row of data.shown, data.seen and data.notes";
   return { command: "brief", ...(send && { next: [send], ...(ask && { ifYes: send }) }),
     data: { state: "written", file, sha256, sent: false, brief, shown, ...(from && { seen: from }), ...(notes.length && { notes }), open: openFacts(brief), ...(not_measured.length && { not_measured }), ...(ask && { ask }),
       ...(!sending && { proposals, gaps, preview, reusable: !!local }),
-      next_step: ask ? `${fill}, and ask data.ask word for word. Only after a yes run data.if_yes.`
+      next_step: ask ? `${fill}, and ask data.ask word for word: it holds the same rows. Only after a yes run data.if_yes.`
         : sending ? `${fill}. Sending needs the workspace: with the person's permission run next, then the same command again with --workspace-id and --workspace. The question for the person comes with it.`
         : "Show data.shown, data.seen, data.notes, each proposal and each gap. The file stays here. " +
           (local ? "Preview the check with --from-brief and data.file. Typed settings win. Show the settings and ask data.ask before sharing." : "Use data.preview with the model and GPUs they named. Check the catalog first.") },
-    text: [`${marks().done} Your server today, written to ${file}. Nothing was sent.`, ...rows(shown), ...(from ? [`  ${from}`] : []), ...notes.map(x => `  ${x}`), ...not_measured.map(x => `  With ${n(x.open)} open nothing new is written: ${x.why.replaceAll("_", " ")}.`), "",
+    text: [`${marks().done} Your server today, written to ${file}. Nothing was sent.`, ...(ask ? [] : rows(shown)), ...(from ? [`  ${from}`] : []), ...notes.map(x => `  ${x}`), ...not_measured.map(x => `  With ${n(x.open)} open nothing new is written: ${x.why.replaceAll("_", " ")}.`), "",
       ...(ask ? [ask, `Yes: ${nextLine(send!)}`] : sending ? ["To send it, name your workspace: the same command with --workspace-id and --workspace, from rightnow whoami --json."] :
         ["The file stays here. The catalog decides which settings the order takes.", ...gaps, ...proposals.map(p => p.says), preview])].join("\n") };
 }
@@ -334,7 +338,8 @@ const SHORT = { idleMs: 15_000, maxBytes: 64_000 }, CATALOG = { ...SHORT, maxByt
 
 async function send(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise<Result> {
   if (!sending) throw refused("not_open", `${NOT_YET}.`, "They stay on this machine, in your file. A run starts without them. Nothing was read or sent.");
-  only(p, ["send", "sha256", "workspace", "workspace-id"]);
+  only(p, ["send", "sha256", "model", "gpu", "count", "workspace", "workspace-id"]);
+  const setup = setupOf(p);
   const file = resolve(d.cwd ?? process.cwd(), pathArg(str(p, "send")!)), want = str(p, "sha256"), id = expectedWorkspace(p), pin = pinOf(p);
   if (want === undefined || !/^[0-9a-f]{64}$/.test(want)) throw usage("--send needs --sha256 with the digest of the file that the person read.", "It stands in data.sha256 of rightnow brief. Nothing was sent.");
   if (id === undefined) throw usage("--send needs --workspace-id with the workspace that the person read in the question.", "Write the file again with --workspace-id and --workspace, and ask its question. Nothing was sent.");
@@ -372,8 +377,11 @@ async function send(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise<
   }
   const { ref, sha256, waits_until_utc } = r.body ?? {}, until = utcTime(waits_until_utc);
   if (typeof ref !== "string" || !/^[0-9a-f]{32}$/.test(ref) || sha256 !== want || until === null) throw new CliError("server", "RightNow's answer about the file could not be read.", "network", "It may have arrived. Do not send it again before you asked the person.");
-  return { command: "brief", data: { state: "sent", sent: true, sha256: want, workspace: to, ref, waits_until_utc: until, next_step: "Keep data.ref private. It is used by the next check and its Start in the same workspace, until data.waits_until_utc. Tell the person that it was sent, and to which workspace." },
-    text: `${marks().done} Sent to the workspace ${nameOf(to)}. It waits for a Start until ${whenHere(until)}. Its reference: ${ref}` };
+  // The check of the same workspace takes the reference and the digest together, and hands both to the Start page.
+  const sent = sentText(ref, want), check = setup.model && setup.gpu ? nextStep(["check"], { name: "model", value: setup.model }, { gpu: setup.gpu, count: setup.count, brief: sent, workspace: to.slug ?? undefined, "workspace-id": id, "dry-run": true }) : null;
+  return { command: "brief", ...(check && { next: [check] }), data: { state: "sent", sent: true, sha256: want, workspace: to, ref, brief: sent, waits_until_utc: until,
+    next_step: `Tell the person that it was sent, and to which workspace. ${check ? "Then run next: it shows the check, with these numbers in --brief." : "Then add --brief with data.brief to rightnow check of this model, in the same workspace."} The numbers wait for one Start until data.waits_until_utc. Keep data.brief private.` },
+    text: [`${marks().done} Sent to the workspace ${nameOf(to)}. It waits for a Start until ${whenHere(until)}.`, check ? `Next: ${nextLine(check)}` : `Add this to rightnow check: --brief ${sent}`].join("\n") };
 }
 
 /** `rightnow brief`, with what reads and measures a server handed in, so a test needs none. */

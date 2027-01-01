@@ -82,7 +82,7 @@ export function deviceMemory(cards: Device[]) {
 }
 
 /** A board need not have PCI. DRM and the kernel accelerator class also point straight at platform devices. */
-async function discover(f: Reads, entries: string[], boards: string[], classes: string[]) {
+async function discover(f: Reads, entries: string[], boards: string[], classes: string[], inWindows: boolean) {
   const sites = new Map<string, Site>();
   const add = (at: string, bus: string | null, classCode: string | null) => {
     const key = bus ?? at;
@@ -114,6 +114,8 @@ async function discover(f: Reads, entries: string[], boards: string[], classes: 
   for (const { b, code } of codes) if (acceleratorClass(code)) add(pci + b, busKey(b), code);
   for (const at of attached) if (at) add(at, null, null);
   for (const { at, node, path, bus } of nodes) {
+    // The kernel that Windows brings has a display of its own making on the bus for devices that no hardware stands behind.
+    if (inWindows && path?.startsWith("/sys/devices/faux/")) continue;
     const board = last(path);
     // The class entry may be visible in a container even when the PCI directory is hidden.
     // An already discovered PCI site still wins by its bus key in add().
@@ -202,9 +204,9 @@ async function observe(f: Reads, site: Site, connectors: string[], privateNames:
   return { device: d, bus, parent, bridge, compute: open };
 }
 
-export async function systemDevices(f: Reads): Promise<SystemDevices> {
+export async function systemDevices(f: Reads, /** A Linux inside Windows that RightNow's word opened. */ inWindows = false): Promise<SystemDevices> {
   const [buses, boards, cards, accelerators] = await Promise.all([f.names(pci), f.names(platform), f.names(drm), f.names(accel)]);
-  const { sites, incomplete } = await discover(f, buses ?? [], boards ?? [], [...cards ?? [], ...accelerators ?? []]);
+  const { sites, incomplete } = await discover(f, buses ?? [], boards ?? [], [...cards ?? [], ...accelerators ?? []], inWindows);
   const privateNames = namesHere(), connectors = (cards ?? []).filter(n => /^card\d+-/.test(n));
   const observations = await Promise.all(sites.map(s => observe(f, s, connectors, privateNames)));
   return { observations, known: [buses, boards, cards, accelerators].some(x => x !== null), incomplete, timedOut: f.late };

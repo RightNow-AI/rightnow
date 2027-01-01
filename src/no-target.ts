@@ -35,13 +35,13 @@ export const PYTHON_ASK = `${IN_PYTHON} With a yes, ask: "Does it pass the model
 export const oneOnOwn = (kit = true): string => `A run on your own GPUs is measured with one in a call today${kit ? ", so the kit is fast for one in a call and any other number runs as before" : ""}.`;
 /** That, for an agent to say before Start. `typed`: the number that they named all the same. */
 export const oneOnOwnStep = (typed: number | undefined, later = false): string =>
-  `Before ${later ? "that check" : "the Start page"} tell the person: "${oneOnOwn()}"${(typed ?? 1) > 1 ? ` Their ${typed} in one call ${later ? "is no part of that check: leave usual-load out." : "does not go to that page."}` : ""}`;
+  `Before ${later ? "that check" : "the Start page"} tell the person: "${oneOnOwn()}"${(typed ?? 1) > 1 ? ` Their ${typed}, at the same time or in one call, ${later ? "are no part of that check: leave usual-load out." : "do not go to that page."}` : ""}`;
 
 /**
  * What an agent does before Start where RightNow has the record of a real call: that call says how many go in it and what is passed
  * besides the plain input, so neither is asked for, and nobody hears that the run is measured with one or without a mask.
  */
-export const CALL_MEASURED = "This run is measured with the call that you had recorded, with as many inputs as your program put into it.";
+export const CALL_MEASURED = "This run is measured with the call that you had recorded, with as many inputs as your program put into it, unless you allow the model's standard call on the Start page.";
 export const recordedStep = `Before the Start page tell the person: "${CALL_MEASURED}" ${IN_PYTHON}`;
 
 /** The kinds of model without a target, from RightNow's list of what can be ordered. None named, or a list that is no list, is no word of it. */

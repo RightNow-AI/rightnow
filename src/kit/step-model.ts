@@ -12,7 +12,8 @@ import { bad, list, MODEL_FILE, obj, SHA, TB, text, whole, type StepManifest } f
  * with plain files that a closed reader took out of it. No repository holds those, so the kit brings that reader along and
  * says of which files it made them.
  */
-export interface StepModel { repo: string; revision: string; files: { path: string; sha256: string; bytes: number }[]; read?: ReadOut }
+export interface StepModel { repo: string; revision: string; files: { path: string; sha256: string; bytes: number }[]; read?: ReadOut;
+  /** The digest of a program of the person's own, which has no name and no list of files here (own/program-kit.ts). */ theirs?: string }
 export interface ReadOut {
   reader: number;
   programs: { path: string; sha256: string }[];

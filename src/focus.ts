@@ -27,6 +27,27 @@ const WORDS: Readonly<Record<string, { none: string | null; with: (n: string, on
 };
 /** The goals that this version has words for. RightNow may take others: its catalog says which stand today. */
 export const GOALS: readonly string[] = Object.keys(WORDS);
+/** What people call these goals. It only names the goal in a refusal, and nothing is ever set by it. */
+const CALLED: Readonly<Record<string, readonly string[]>> = {
+  whole_answer: ["latency", "answer_time", "response_time"],
+  first_word: ["ttft", "first_token", "time_to_first_token", "first_output"],
+  words_after: ["tpot", "itl", "inter_token_latency"],
+  at_once: ["concurrency", "concurrent_users", "concurrent_requests", "users"],
+  all_together: ["throughput", "rps", "qps", "requests_per_second", "requests_per_sec"],
+  cost: ["price", "lower_cost", "cheaper"],
+  longest_text: ["context", "context_length", "long_context"],
+  less_memory: ["memory", "vram", "gpu_memory"],
+  ready_sooner: ["cold_start", "startup"],
+};
+/** The goal that such a word stands for, with or without its unit behind it. */
+export const goalMeant = (word: string): string | undefined => {
+  const w = word.trim().toLowerCase().replaceAll("-", "_").replace(/_(?:ms|s|gb)$/, "");
+  return Object.keys(CALLED).find(goal => goal === w || CALLED[goal]!.includes(w));
+};
+/** Which goals stand today is the catalog's to say. */
+export const GOALS_LISTED = "rightnow catalog --json names in data.focus_offered the goals that a run takes today, and none where that line is missing.";
+/** Behind the list of goals. One that nothing here has a word for is told as it is. */
+export const GOALS_TODAY = `What none of these says, no option sets: tell the person. ${GOALS_LISTED}`;
 const plain = (goal: string): string => goal.replaceAll("_", " ");
 export function goalWords(g: Goal): string {
   const w = Object.hasOwn(WORDS, g.goal) ? WORDS[g.goal]! : null;
@@ -72,7 +93,7 @@ export function parseFocus(text: string | undefined): Goal[] | null {
   if (text === undefined) return null;
   const goals = text.split(",").map(item => {
     const m = /^\s*([a-z][a-z_]{2,23})(?::(\d{1,9}(?:\.\d{1,3})?))?\s*$/.exec(item);
-    if (!m) throw new CliError("usage", "--focus takes goals with a number or none, the most important first: whole_answer,at_once:32.", "usage", "rightnow catalog --json shows the goals in data.focus_offered. It takes no sentence: turn the person's words into goals, and tell them what has no goal.");
+    if (!m) throw new CliError("usage", "--focus takes goals with a number or none, the most important first: whole_answer,at_once:32.", "usage", `${(meant => meant ? `Did you mean ${meant}? ` : "")(goalMeant(item.split(":")[0]!))}It takes no sentence. The goals are ${GOALS.join(", ")}. ${GOALS_TODAY}`);
     return { goal: m[1]!, value: m[2] === undefined ? null : Number(m[2]) };
   });
   if (goals.length > MOST_GOALS) throw notTaken("too_many", `A run takes at most ${MOST_GOALS} goals.`);

@@ -6,6 +6,7 @@ import { openAnyKit, peekAnyKit, type LocalKit, type StepKit } from "./local.ts"
 import { ID } from "./manifest.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "./pull.ts";
 import { ownModel } from "./step-model.ts";
+import { programOf } from "../own/road.ts";
 import { shownSelection, UK_MANIFEST } from "./uk.ts";
 
 // The home records only two selections. A third folder may be an interrupted
@@ -19,11 +20,12 @@ const MAX_BYTES = 256 * 1024 * 1024;
 
 /** A kit of either kind, as openAnyKit gives it. */
 export type Opened = { kit: LocalKit; step?: undefined } | { step: StepKit; kit?: undefined };
-export type ShownModel = ReturnType<typeof shownSelection> | { repo: string; revision: string | null; own?: true };
+export type ShownModel = ReturnType<typeof shownSelection> | { repo: string; revision: string | null; own?: true } | { theirs: string; says: string };
 /** What a kit says of its model: the revision that it pins, and the model where that alone does not name it. */
 export function modelOfKit(o: Opened): { model_revision: string | null; model?: ShownModel } {
   if (o.step) {
-    const m = o.step.step.model, own = ownModel(m);
+    const m = o.step.step.model, own = ownModel(m), program = programOf(o.step);
+    if (program) return { model_revision: null, model: program.modelData(m.theirs!) };
     return { model_revision: own ? null : m.revision, model: own ? { repo: m.repo, revision: null, own } : { repo: m.repo, revision: m.revision } };
   }
   const own = o.kit.uk.private_model;

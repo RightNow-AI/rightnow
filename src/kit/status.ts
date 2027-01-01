@@ -8,7 +8,7 @@ import { CliError, usage } from "../core/errors.ts";
 import { homeFolder, inHome, pathArg, positional } from "../core/files.ts";
 import { nextLine, nextStep, type Next, type Result } from "../core/output.ts";
 import { rows } from "../core/style.ts";
-import { ownPythonRoot } from "../own/road.ts";
+import { notCompared, ownPythonRoot, programOf } from "../own/road.ts";
 import { readingFigure, readVerifySnapshot } from "../verify/report.ts";
 import { observeDeploy, selectionOf, type DeployObservation, type DeployReader } from "./deploy-start.ts";
 import { kitHistory, modelOfKit, type Opened, type ShownModel } from "./history.ts";
@@ -139,7 +139,7 @@ async function localKits(keys: typeof KIT_KEYS, reader: DeployReader | undefined
     const kit = opened.step ?? opened.kit, { run_id, kit_id, order } = kit.manifest;
     if (kit.dir !== dir) continue;
     const model = modelOfKit(opened).model ?? opened.kit?.uk.model ?? null;
-    const name = !model ? "model unknown" : "alias" in model ? "selection " + model.alias : model.repo;
+    const name = !model ? "model unknown" : "alias" in model ? "selection " + model.alias : "theirs" in model ? model.says : model.repo;
     const gpu_type = opened.step ? opened.step.step.chip.target : opened.kit.uk.fit.gpu;
     // A step kit's own server leaves no deploy record, so nothing here says whether it runs. One without a server has none.
     const running = !opened.step ? serving(opened.kit, reader) : opened.step.step.serve || opened.step.step.engine ? "unconfirmed" : null;
@@ -206,11 +206,16 @@ function savedStep(kit: StepKit) {
 function soldSlot(kit: LocalKit, ref?: ModelRef, remember?: (pair: string) => void) {
   return { kit_id: kit.manifest.kit_id, ...modelOfKit({ kit }), saved_check: savedCheck(kit, ref, remember) };
 }
+/** A kit for the person's own program: its lines and its way back. */
+function programSlot(kit: StepKit, saved: ReturnType<typeof savedStep>) {
+  const program = programOf(kit);
+  return program && { order: program.orderData(kit.manifest.order), ...program.linesData(kit.dir, program.linesAfter(saved?.verdict)) };
+}
 /** What a step kit says of itself, by the names that `kit check` gives it. Every file was compared with its signed list. */
 function stepSlot(kit: StepKit) {
-  const s = kit.step;
+  const s = kit.step, saved = savedStep(kit);
   return { kit_id: kit.manifest.kit_id, kit_kind: "step" as const, ...modelOfKit({ step: kit }), kind: s.kind, files: kit.files, bytes: kit.bytes,
-    order: kit.manifest.order, answers: s.answers.grade, ...(s.answers.sets !== undefined && { answer_rows: s.answers.sets }), judged: judgedOf(s.judged, s.kind), saved_check: savedStep(kit) };
+    order: kit.manifest.order, answers: s.answers.grade, ...(s.answers.sets !== undefined && { answer_rows: s.answers.sets }), judged: judgedOf(s.judged, s.kind), saved_check: saved, ...programSlot(kit, saved) };
 }
 type Slot = { sold: ReturnType<typeof soldSlot>; kit?: undefined } | { sold?: undefined; kit: StepKit; step: ReturnType<typeof stepSlot> };
 const slot = (o: Opened, ref?: ModelRef, remember?: (pair: string) => void): Slot => o.step ? { kit: o.step, step: stepSlot(o.step) } : { sold: soldSlot(o.kit, ref, remember) };
@@ -219,7 +224,7 @@ const slot = (o: Opened, ref?: ModelRef, remember?: (pair: string) => void): Slo
 function modelRows(value: { model_revision: string | null; model?: ShownModel }): [string, string][] {
   const m = value.model;
   return !m ? [["Revision", value.model_revision ?? "unknown"]] : "alias" in m ? [["Model", `your own files, selection ${m.alias} (${m.files_sha256_prefix})`]]
-    : m.own ? [["Model", `your own, which this kit calls ${m.repo}`]] : [["Model", m.repo], ["Revision", m.revision ?? "unknown"]];
+    : "theirs" in m ? [["Model", m.says]] : m.own ? [["Model", `your own, which this kit calls ${m.repo}`]] : [["Model", m.repo], ["Revision", m.revision ?? "unknown"]];
 }
 
 /** Rows whose words go on in the next line before they pass 80 columns. A name or an address is never cut. */
@@ -236,17 +241,17 @@ function folded(pairs: readonly (readonly [string, string | null])[]): string[] 
 }
 
 function describeStep(name: string, { kit, step: value }: Extract<Slot, { kit: StepKit }>, created?: string | null) {
-  const s = kit.step, o = value.order, saved = value.saved_check;
-  return folded([[name, value.kit_id], ["Created", created === undefined ? null : created ?? "unknown"],
-    ["Kit", s.kind === "server" ? "a faster server for this model" : "a faster way to compute this model"],
+  const s = kit.step, o = value.order, saved = value.saved_check, program = programOf(kit);
+  return [...folded([[name, value.kit_id], ["Created", created === undefined ? null : created ?? "unknown"],
+    ["Kit", program ? program.KIT_IS : s.kind === "server" ? "a faster server for this model" : "a faster way to compute this model"],
     ["Files", `${kit.files.toLocaleString("en-US")}, all as RightNow signed them, nothing added`],
-    ...modelRows(value), ["Made for", `${o.gpu_count}x ${o.gpu_name} (${s.chip.target}), ${o.engine} ${o.engine_version}`],
+    ...modelRows(value), ["Made for", program ? program.madeFor(kit) : `${o.gpu_count}x ${o.gpu_name} (${s.chip.target}), ${o.engine} ${o.engine_version}`],
     ...measuredWords(s.judged).map((l, at): [string, string] => [at === 0 ? "Gain" : "", l]), ["", askedWords(s.judged)],
-    ...rivalWords(s.judged).map((l): [string, string] => ["", l]),
+    ...rivalWords(s.judged).map((l): [string, string] => ["", l]), ["", notCompared(kit.manifest.run_id, process.env)],
     ["", s.judged.measured === "theirs" ? "by our judge, from what the run measured on a computer of yours" : "by our judge, on our machine"],
     ["Answers", gradeWords(s.answers.grade)], ["", setWords(s.answers)],
-    ["Check here", saved === null ? "none found" : saved.verdict === "unknown" ? "unconfirmed" : saved.says],
-    ["", saved === null ? "Only a check here says what it is on this machine" : saved.verdict === "unknown" ? null : `${saved.quick ? "a first look" : "the whole test"}, started ${saved.started_utc}`]]);
+    ...([["Check here", saved === null ? "none found" : saved.verdict === "unknown" ? "unconfirmed" : saved.says],
+    ["", saved === null ? "Only a check here says what it is on this machine" : saved.verdict === "unknown" ? null : `${saved.quick ? "a first look" : "the whole test"}, started ${saved.started_utc}`]] as [string, string | null][])]), ...(program && name !== "Previous" ? program.linesText(kit.dir, program.linesAfter(saved?.verdict)) : [])];
 }
 
 function describe(name: string, given: Slot | null, created?: string | null) {
@@ -335,7 +340,7 @@ const LONE = "No kit home names this kit folder, so it has no kit before it.";
 // This is the CLI's environment. A running program may have started with another one.
 function kitSetting(kit?: StepKit) {
   const off = kit?.step.inputs && process.env.RIGHTNOW_KIT === "off";
-  const note = "RIGHTNOW_KIT=off is set here. The new lines load the original on restart.";
+  const note = (kit && programOf(kit)?.SET_OFF) ?? "RIGHTNOW_KIT=off is set here. The new lines load the original on restart.";
   return off ? { data: { kit_off: true, kit_setting: note }, lines: [note] } : { data: {}, lines: [] };
 }
 

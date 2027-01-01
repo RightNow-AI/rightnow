@@ -23,7 +23,7 @@ import { readStep, STEP_SCHEMA, type StepManifest } from "./step.ts";
 import { RETRY_MOST_S, sleep } from "../core/clock.ts";
 import { beside, liveLine } from "../core/live.ts";
 import { clock } from "./step-time.ts";
-import { sharedGpuFile, systemHere, WSL_ROAD } from "../own/able.ts";
+import { sharedGpuFile, systemHere } from "../own/able.ts";
 import { gpuIdentity, gpuNumbers, gpuUuid, heldOnly, programsUnread, runtimeCards, runtimeOrderRead, selectedGpu, toolLeft, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
 import { runtimeSays } from "../machine/driver-files.ts";
@@ -61,7 +61,9 @@ export interface LocalKit {
 }
 
 /** A step kit as its folder holds it, every file checked against its signed list (kit/step.ts). Only the commands that know this kind open one. */
-export interface StepKit extends Pick<LocalKit, "dir" | "manifest_sha256" | "files" | "bytes" | "beside"> { manifest: StepList; step: StepManifest }
+export interface StepKit extends Pick<LocalKit, "dir" | "manifest_sha256" | "files" | "bytes" | "beside"> { manifest: StepList; step: StepManifest;
+  /** The copy of the person's own program that lies where rightnow made it (own/program-kit.ts): a line leaves it out, since the command finds it by itself. */
+  copy?: string }
 
 /** A command that is for another kind of kit. Nothing of the kit is read or run, and the same line again ends the same way. */
 const notThisKind = (at: Origin): unknown => forRun(new CliError("kit_not_ready", "This command is not for this kind of kit.", "refused",
@@ -2016,6 +2018,17 @@ function dropStale(path: string, text: string, minAgeMs?: number): boolean {
   }
 }
 
+/**
+ * Take away the lock that a program of another container left here. Its process number says nothing here, so that lock would
+ * hold everybody back until it is old. Only for whoever knows by something else that this very program is gone.
+ */
+export function dropLeft(path: string, gone: { pid: number; start: string }): void {
+  try {
+    const text = readFileSync(path, "utf8"), [pid, start] = text.trim().split(" ");
+    if (foreignLock(text) && pid === String(gone.pid) && start === gone.start) dropStale(path, text);
+  } catch { /* None is there. One that cannot be read or removed goes by its age. */ }
+}
+
 /** How old a stale lock's take-over file (dropStale) is when the process that made it died before removing it. */
 const TAKEOVER_STALE_MS = 5_000;
 
@@ -2542,7 +2555,7 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus" | "gpu_tool">, nee
   // A screen holds memory all day, and at home nearly every card has one. Nobody but the person can tell it from an engine in
   // a container. A machine with enough other free GPUs is sent to those, as before.
   const held = (chosen?.cards ?? gpus).filter(g => g.busy);
-  if (free.length < need && held.every(heldOnly) && !(WSL_ROAD.open && systemHere().inWindows)) {
+  if (free.length < need && held.every(heldOnly) && !systemHere().inWindows) {
     if (allowUnread) return;
     const most = held.reduce((a, b) => (b.memory_used_mib > a.memory_used_mib ? b : a));
     throw new CliError("gpu_unread", !most.memory_used_mib ? "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them." : `GPU ${most.index} already holds ${(most.memory_used_mib / 1024).toFixed(1)} GB, and nothing says what holds it. A screen does that, and so does an engine in a container.`, "machine", unreadHint(again), { data: { free_gpus: free, busy_gpus: busy, needs: need } });

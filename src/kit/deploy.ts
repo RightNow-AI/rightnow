@@ -1,5 +1,5 @@
 import { callWords, everyLength, type Called, type Lengths, type SizeData } from "./step-papers.ts";
-import { useData, useText, type UseIn } from "./step.ts";
+import { type Calls, DECODES, useData, useText, type UseIn } from "./step.ts";
 import { passedHere } from "./step-check.ts";
 import { timeData, timeWords, type CheckTime } from "./step-time.ts";
 import { ROWS_ASK, ROWS_FORM, ROWS_SAYS } from "./step-rows.ts";
@@ -14,6 +14,7 @@ import { kitPayHint } from "../api/client.ts";
 import { kitKeySet } from "../auth/session.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { hfStart } from "../hf-line.ts";
+import { programKit } from "../own/road.ts";
 import { runUntilDone, suppliedOrderPage } from "../core/human.ts";
 import { downloadCommand, DOWNLOAD_WORKSPACE_PARAMS, observedSettings } from "../core/read-workspace.ts";
 import { checkRunFiles } from "../core/run-settings.ts";
@@ -157,12 +158,12 @@ function stepDeploy({ data, next: after }: Result, kitDir: string, ask: string, 
   }
   if (c.serve === null) {
     // kit check looked which Python the kit works in here.
-    const at: UseIn = { ...(typeof c.use_python === "string" && { use_python: c.use_python }), ...(typeof c.use_needs === "string" && { use_needs: c.use_needs }) }, called = c.called as Called[] | undefined;
+    const at: UseIn = { ...(typeof c.use_python === "string" && { use_python: c.use_python }), ...(typeof c.use_needs === "string" && { use_needs: c.use_needs }) }, called = c.called as Called[] | undefined, calls: Calls = existsSync(join(kitDir, DECODES)) ? "writes" : called;
     const sizes = Object.fromEntries(["sizes", "sizes_say", "sizes_not_judged", "mix"].filter(k => c[k] !== undefined).map(k => [k, c[k]])) as SizeData;
     return end("ready", { ...kind, lines: {}, kit_dir: kitDir, inputs: c.inputs, ...sizes, ...(called && { called }), ...(c.other_rows !== undefined && { other_rows: c.other_rows }), ...(c.lengths !== undefined && { lengths: c.lengths }),
-      ...selection, ...useData(kitDir, model, at, called), ...(open !== null && { checked_here: c.checked_here, not_measured: open }) },
+      ...selection, ...useData(kitDir, model, at, calls), ...(open !== null && { checked_here: c.checked_here, not_measured: open }) },
       [...(open !== null ? [`${m.going} The kit is here and as signed. It has no server.`, open.replaceAll(". ", ".\n")] : [`${m.done} The kit is here, and its own check passed on this machine. It has no server.`]),
-        ...(typeof gpu.says === "string" ? [gpu.says] : []), ...useText(kitDir, model, at, called, sizes), ...everyLength(c.lengths as Lengths | undefined), ...callWords(c as Parameters<typeof callWords>[0])].join("\n"));
+        ...(typeof gpu.says === "string" ? [gpu.says] : []), ...useText(kitDir, model, at, calls, sizes), ...everyLength(c.lengths as Lengths | undefined), ...callWords(c as Parameters<typeof callWords>[0])].join("\n"));
   }
   const line = nextStep(["kit", "serve"], dir, { model });
   // It needs the memory of its GPUs, and 8000 is often the port of the server that stands on them.
@@ -640,6 +641,24 @@ async function deployOnce(o: { id: string; expectKit?: string; backgroundWarm?: 
   const { result: kitSaid, report: checked, folder: checkedDir } = await check(o.model, o.expectKit, o.io);
   log.push({ step: "check", result: "done" });
   if (checkedDir) kitDir = checkedDir;
+  const program = checked.kit_kind === "step" && checked.program_fits !== undefined ? programKit() : null;
+  if (program) {
+    if (o.start || polling || o.backgroundWarm) throw program.noStart(checked, kitDir);
+    // On a computer that cannot run it: the same way to its machine as for every kit.
+    if (checked.runs_here === false) return stepDeploy(kitSaid, kitDir, "", model => repeat(checkedDir ?? o.dir, model), end);
+    // The kit's own check can start only beside the copy of their program. At their own terminal they are asked for it here, as for every kit.
+    const looked = checked.program_fits === "same" ? await lookHere(checked, steps, system.person?.(o.io) === true, kitDir, o.io) : null;
+    if (looked === null) {
+      const said = program.programDeploy(checked, kitDir, kitSaid.next?.[0]);
+      return end(said.state, said.data, said.text, said.more);
+    }
+    log.push({ step: "verify", result: "done" });
+    const first = record(looked.data);
+    if (first.usable_here !== true) return end("not_verified", { ...first, state: "not_verified" }, looked.text ?? "", { exit: looked.exit, next: looked.next });
+    const said = program.programDeploy((await check(o.model, String(checked.kit_id), o.io)).report, kitDir);
+    // The look's own words hold the gain, and the lines for their program too.
+    return end(said.state, said.state === "ready" ? { ...said.data, first_look: { verdict: first.verdict, ...record(first.here) } } : said.data, said.state === "ready" ? looked.text ?? said.text : said.text, said.more);
+  }
   if (checked.kit_kind === "step") {
     if (o.start || polling || o.backgroundWarm) throw new CliError("start_refused", checked.serve === null ? "This kit has no server to start: your own program uses it." : "This kind of kit is started in your own terminal, with rightnow kit serve.", "refused",
       `Nothing was started. Run the same deploy without its start options for the ${checked.serve === null ? "lines that go into your program" : "line"}.`, { retry: false });

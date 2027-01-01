@@ -1,4 +1,5 @@
 import { store } from "./auth/store.ts";
+import { splitSent, withSent } from "./brief/sent.ts";
 import type { Session } from "./auth/session.ts";
 import { pageOf } from "./person-order.ts";
 import { startRef, validStartAttempt } from "./start-return.ts";
@@ -78,9 +79,15 @@ export async function keepPage(session: Session, page: OpenPage, now = Date.now(
 }
 
 /** The page of a link without the reference behind its #: two of the same address open with the same settings. */
-export const addressOf = (link: string): string => link.replace(/([#&])start_ref=[0-9a-f]{32}$/, "");
-/** The address with that reference. The digest of a person's own files stands before it, as the page reads them. */
-export const registeredPage = (address: string, ref: string): string => `${address}${address.includes("#") ? "&" : "#"}start_ref=${ref}`;
+export const addressOf = (link: string): string => {
+  const [page, sent] = splitSent(link);
+  return withSent(page.replace(/([#&])start_ref=[0-9a-f]{32}$/, ""), sent);
+};
+/** The address with that reference. The digest of a person's own files stands before it and the numbers of their server behind it, as the page reads them. */
+export const registeredPage = (address: string, ref: string): string => {
+  const [page, sent] = splitSent(address);
+  return withSent(`${page}${page.includes("#") ? "&" : "#"}start_ref=${ref}`, sent);
+};
 const SETTINGS = { answers: "the rule for the answers", sizes: "the sizes of the requests", focus: "the goals", at: "the usual number of requests at once", hours: "the hours in which the computer may be used" } as const;
 /** What the page of one link opens with differently, in words. */
 export function differs(a: string, b: string): string {

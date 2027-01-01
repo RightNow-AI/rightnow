@@ -55,7 +55,9 @@ export function requestsForm(kit: Pick<StepKit, "dir" | "step" | "manifest">): R
   if (said === undefined) return "none";
   if (typeof said !== "object" || said === null || Array.isArray(said) || !only(said, FORM)) return "unknown";
   const o = said as Record<string, unknown>, seen = new Set<string>(), parts: Part[] = [];
-  if (o.form !== 1 || !count(o.most, 10_000) || !count(o.judges, o.most) || !count(o.total_bytes, 2 ** 40) || !count(o.start_s, 86_400)) return "unknown";
+  if (o.form !== 1 || !count(o.most, 10_000) || !count(o.judges, o.most) || !count(o.total_bytes, 2 ** 40)) return "unknown";
+  // The engine writes both times as it measured them.
+  if (typeof o.start_s !== "number" || !(o.start_s > 0) || o.start_s > 86_400) return "unknown";
   if (typeof o.example_s !== "number" || !(o.example_s > 0) || o.example_s > 3600 || !Array.isArray(o.parts) || o.parts.length < 1 || o.parts.length > 8) return "unknown";
   for (const p of o.parts as unknown[]) {
     if (typeof p !== "object" || p === null || !only(p, ["is", "endings", "file_bytes", "needed"])) return "unknown";
